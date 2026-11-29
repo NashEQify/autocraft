@@ -4,4 +4,5 @@ export * from "./liveness.ts";
 export * from "./pass.ts";
 export * from "./plans.ts";
 export * from "./stages.ts";
+export * from "./status.ts";
 export * from "./types.ts";

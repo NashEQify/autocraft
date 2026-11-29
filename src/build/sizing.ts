@@ -10,9 +10,10 @@
 //   environment  neither: the environment's memoryRequest and memoryLimit.
 // Pods cap every size at maxPodMemory (pods.ts stepMemory).
 //
-// Warm target (src/build/warm-mount.ts): an operator's choice, or automatic from the size of the repository's last
-// published warm version: in memory (`tmpfs`) when its memory-backed target needs at most AUTO_TMPFS_MAX_BYTES, on the
-// task's volume (`pvc`) when larger, and `none` until a version is published.
+// Warm target (src/build/warm-mount.ts): an operator's choice, or automatic from the repository's last published warm
+// version and the nodes' reflink probes (loadWarmReflink): on the task's volume (`pvc`) where the nodes reflink, else in
+// memory (`tmpfs`) when its memory-backed target needs at most AUTO_TMPFS_MAX_BYTES and `pvc` when larger, and `none` until
+// a version is published.
 import type { Db } from "../db/index.ts";
 import { loadSizings, setSizes } from "../data/build/index.ts";
 import { BuildError } from "./envs.ts";

@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import { dbEnv, dbLockName, dbTarget } from "../db/open.ts";
 import { advancePreapprovals, preapprovalInputs } from "../preapproval/index.ts";
 import { applyProposals, AUTOPILOT_USER, isEnabled, KEY_ENABLED, loadPlanDue, planDue, type Detected } from "./autopilot.ts";
+import { guardPass, type GuardState } from "../workflow/stall-guard.ts";
 import { pruneRuns } from "../agents/runs.ts";
 import { pruneJevUnsure } from "../agents/step.ts";
 import { pruneTasks, reapLost } from "../build/tasks.ts";
@@ -37,7 +38,8 @@ import { queueRoomPass } from "../agents/call.ts";
 import { TRY_STEP } from "../build/workspace-session.ts";
 import { pruneWorkspaceImages } from "../build/workspace-relay.ts";
 import { noTakerFor } from "../remote/takers.ts";
-import { JOB_DEADLINE_ENV, RUNNER_FAILING_MS, stepDeadlineMin, stepNoProgressMin } from "./deadlines.ts";
+import { JOB_DEADLINE_ENV, RUNNER_FAILING_MS, SESSION_VARIANT_STEPS, stepDeadlineMin, stepNoProgressMin, type StepVariant } from "./deadlines.ts";
+import { fixSessionsOn } from "../fixsession/switch.ts";
 import { envVar } from "../env.ts";
 import { anyRepinDue } from "../repin/due.ts";
 import { REMOTE_WAIT_CAP_MS } from "../remote/calls.ts";
@@ -65,6 +67,8 @@ export const TICK_FAILURE_MARK = "tick_failure";
 export const WEBHOOK_DRAIN_MS = 5_000;
 /** How often the runner checks for a repo due for its daily reconcile. */
 export const RECONCILE_CHECK_MS = 5 * 60_000;
+/** How often the runner sweeps GitHub questions whose answer was lost. */
+const ASKED_SWEEP_MS = 60_000;
 const CLI = fileURLToPath(new URL("../cli.ts", import.meta.url));
 
 /**
@@ -91,9 +95,9 @@ export type RunnerOptions = {
   /** The planner's detection pass (default: a worker thread on its own connection to `dbTarget`). Tests pass a fake. */
   detect?: (nowMs: number) => Promise<Detected>;
   /** Longest run of a job of a step in minutes, given the job's `limit` param (default: stepDeadlineMin). Tests pass a short one. */
-  maxMin?: (step: string, items?: number) => number;
+  maxMin?: (step: string, items?: number, variant?: StepVariant) => number;
   /** Minutes a job may show no progress, by step (default: stepNoProgressMin). */
-  noProgressMin?: (step: string) => number;
+  noProgressMin?: (step: string, variant?: StepVariant) => number;
   /** How long past its deadline a job may finish its current item before the runner stops its process (default 10 minutes). */
   graceMs?: number;
 };
@@ -158,6 +162,8 @@ export class Runner {
   private repinning: Promise<void> | null = null;
   private webhookClient: import("../mirror.ts").Client | null = null;
   private reconcileAt = 0;
+  private askedSweepAt = 0;
+  private askedSweeping: Promise<void> | null = null;
   private reconciling: Promise<void> | null = null;
   private reconcileClient: import("../mirror.ts").Client | null = null;
   private planning: Promise<void> | null = null;
@@ -176,12 +182,16 @@ export class Runner {
   private readonly failedWorkflows = new Map<number, FailedCheck>();
   /** Planner passes that failed in a row (their detection, or queueing what it found), and when the planner runs again for it. */
   private planRetry: { times: number; at: number } | null = null;
+  /** The stall guard's entries between planner passes (src/workflow/stall-guard.ts); undefined until its first pass. */
+  private stallGuard: GuardState | undefined;
+  /** The stall guard wrote a re-plan: the planner passes again at once. */
+  private replanDue = false;
   private readonly planThread: OffThread;
   private readonly o: Required<Omit<RunnerOptions, "db" | "lockFile" | "detect" | "maxMin" | "graceMs" | "noProgressMin">> & { lockFile: string | null };
   private readonly detect: (nowMs: number) => Promise<Detected>;
-  private readonly maxMin: (step: string, items?: number) => number;
+  private readonly maxMin: (step: string, items?: number, variant?: StepVariant) => number;
   private readonly graceMs: number;
-  private readonly noProgressMin: (step: string) => number;
+  private readonly noProgressMin: (step: string, variant?: StepVariant) => number;
 
   constructor(opts: RunnerOptions) {
     this.db = opts.db;
@@ -279,6 +289,7 @@ export class Runner {
       }
     } catch (e) { this.fault("webhooks", e); }
     this.reconcileTick();
+    this.askedSweepTick();
     await this.pruneTick();
     this.workerUpdateTick();
     await this.autopilot(read);
@@ -383,6 +394,21 @@ export class Runner {
   }
 
   /**
+   * GitHub questions whose turn ended LOST_ANSWER_MS ago without their answer settled get the pointer (src/conversations/ask.ts),
+   * off the tick, at most once a minute. An `asked` command is no command work, so this does not wait for the comment drain; the rows
+   * it settles are, and the drain posts them.
+   */
+  private askedSweepTick(): void {
+    if (this.askedSweeping || Date.now() - this.askedSweepAt < ASKED_SWEEP_MS) return;
+    this.askedSweepAt = Date.now();
+    this.askedSweeping = (async () => {
+      const { sweepAskedCommands } = await import("../conversations/ask.ts");
+      const k = await sweepAskedCommands(this.db);
+      if (k) this.o.log(`github commands: ${k} questions whose answer was lost get the pointer to the item's chat`);
+    })().catch((e) => this.o.log(`github commands: asked sweep: ${(e as Error).message}`)).finally(() => (this.askedSweeping = null));
+  }
+
+  /**
    * The daily reconcile of one tracked repo (mirror.ts reconcileNext), off the tick, one at a time. Its reads give way to
    * the minute sync and a full re-sync: before each one it waits while either holds its lock, and it keeps the sync's reserve.
    * Sync is not pipeline work, so this runs with the pipeline off too.
@@ -411,7 +437,7 @@ export class Runner {
       try {
         // Detection read the database a moment ago; the switch may have been turned off since.
         if (await isEnabled(this.db)) {
-          await applyProposals(this.db, found.proposals, { log: this.o.log, wakeAt: found.wakeAt ?? null, ...(found.status ? { status: found.status } : {}) });
+          await applyProposals(this.db, found.proposals, { log: this.o.log, wakeAt: found.wakeAt ?? null, ...(found.status ? { status: found.status } : {}), ...(found.obsolete ? { obsolete: found.obsolete } : {}), ...(found.inline ? { inline: found.inline } : {}) });
           // A private fix that a switch-off cancelled is queued again once the pipeline is on.
           const fixes = await autoFixConfirmed(this.db);
           if (fixes) this.o.log(`autopilot: started the private fix of ${fixes} confirmed security findings`);
@@ -419,6 +445,16 @@ export class Runner {
         this.planRetry = null;
         this.passed("autopilot");
       } catch (e) { this.planFault("autopilot", e); }
+      // With the switch off nothing is expected to move, so nothing counts as stalled.
+      if (found.stalls) {
+        try {
+          const on = await isEnabled(this.db);
+          const g = await guardPass(this.db, this.stallGuard, on ? found.stalls : { at: found.stalls.at, idle: [] }, this.o.log);
+          this.stallGuard = g.state;
+          if (g.replan) this.replanDue = true;
+          this.passed("stall guard");
+        } catch (e) { this.fault("stall guard", e); }
+      }
     }
     // What a part reads while nothing wrote since the wave.
     const wave = (): TickReads["wave"] => (read.stale ? null : read.wave);
@@ -445,7 +481,8 @@ export class Runner {
     try {
       const due = await planDue(this.db, read.at, wave()?.plan ?? undefined);
       this.passed("planner reads");
-      if (!due && (!this.planRetry || read.at < this.planRetry.at)) return;
+      if (!due && !this.replanDue && (!this.planRetry || read.at < this.planRetry.at)) return;
+      this.replanDue = false;
     } catch (e) {
       this.fault("planner reads", e);
       return;
@@ -727,12 +764,29 @@ export class Runner {
     return this.capacity.c.max;
   }
 
+  /**
+   * The job's variant: fix-session when its step works in fix sessions on its repo now (the job reads the same setting when it
+   * starts). A setting that cannot be read leaves the step's own bound.
+   */
+  private async variantOf(q: QueuedJob): Promise<StepVariant | undefined> {
+    const step = SESSION_VARIANT_STEPS[q.step];
+    if (!step) return undefined;
+    try {
+      const repo = (JSON.parse(q.params) as { repo?: unknown }).repo;
+      return typeof repo === "string" && await fixSessionsOn(this.db, step, repo) ? "fix-session" : undefined;
+    } catch (e) {
+      this.o.log(`runner: job ${q.id}: the fix_sessions setting was not read (${(e as Error).message}); the step's own deadline applies`);
+      return undefined;
+    }
+  }
+
   /** The job's claim, then its process; null when another job holds the step or the claim failed. */
   private async start(q: QueuedJob, step: StepDef, steps: Map<string, StepDef>, cap: number, cursor: LogCursor | undefined): Promise<{ pid: number | null } | null> {
     const id = q.id, stepName = step.name;
     const logPath = join(this.o.logs, `job-${id}.log`);
     const logCopy = JobLogCopy.open(id, logPath, cursor);
-    const deadlineMin = this.maxMin(stepName, q.limit ?? undefined);
+    const variant = await this.variantOf(q);
+    const deadlineMin = this.maxMin(stepName, q.limit ?? undefined, variant);
     const mutexSteps = step.exclusive ? [...steps.values()].filter((x) => x.exclusive === step.exclusive).map((x) => x.name) : [];
     // One guarded statement: a command-line run cannot take the step in between.
     const claimed = await claimJob(this.db, { id, step: stepName, repo: q.repo, number: numberOfParams(q.params), lane: laneOf(q.params), cap: cap === Infinity ? null : cap, mutexSteps, logPath });
@@ -766,14 +820,14 @@ export class Runner {
           });
       });
     });
-    this.running.set(id, { child, termAt: null, exited, startedAt: Date.now(), deadlineMin, logPath, logCopy, flaggedAt: null, noProgressMin: this.noProgressMin(stepName), stopMsg: null, remoteWaitMs: 0, remoteSeen: null });
+    this.running.set(id, { child, termAt: null, exited, startedAt: Date.now(), deadlineMin, logPath, logCopy, flaggedAt: null, noProgressMin: this.noProgressMin(stepName, variant), stopMsg: null, remoteWaitMs: 0, remoteSeen: null });
     this.o.log(`job ${id}: started (pid ${child.pid})`);
     return { pid: child.pid ?? null };
   }
 
   private async finish(id: number, code: number | null, signal: NodeJS.Signals | null, spawnError: string | null): Promise<void> {
     const r = await endJob(this.db, id, code, signal, spawnError, this.stopping);
-    if (r) this.o.log(`job ${id}: ${r.state === "queued" ? "queued to resume after the restart" : r.state}${r.state === "failed" && r.error ? `: ${r.error}` : ""}`);
+    if (r) this.o.log(`job ${id}: ${r.state === "queued" ? "queued to resume" : r.state}${r.state === "failed" && r.error ? `: ${r.error}` : ""}`);
   }
 
   /** True when it recorded one. */

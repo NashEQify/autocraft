@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { DEFAULT_OWNER, slugOf } from "../owners.ts";
+import { slugOf } from "../owners.ts";
 // The CI gate of a repo, read from its default branch so a task's environment matches upstream CI
 // on Linux: apt packages, the craft-fonts and craft-i18n checkouts, and the gate's extra env.
 // The inputs come from the workflow at the task's BASE commit, never from the PR being tested:
@@ -7,6 +7,8 @@ import { DEFAULT_OWNER, slugOf } from "../owners.ts";
 // handles only what the gate call and gate.yml use (nested maps, quoted and plain scalars,
 // block scalars); there is no YAML dependency.
 
+/** The owner of craft-common-actions, whose gate workflow a repo's CI calls (GATE_USES). */
+const GATE_OWNER = "storytold";
 const GATE_USES = /^storytold\/craft-common-actions\/\.github\/workflows\/gate\.yml@([A-Za-z0-9._/-]+)$/;
 const PACKAGE = /^[a-z0-9][a-z0-9+.-]{0,99}$/;
 const SHA = /^[0-9a-f]{40}$/;
@@ -199,7 +201,7 @@ export async function resolveGate(repo: string, sha: string, fetchImpl: typeof f
   const ci = await getText(`${RAW}/${slugOf(repo)}/${sha}/.github/workflows/ci.yml`, fetchImpl);
   const call = ci === null ? null : parseGateCall(ci);
   if (!call) return null;
-  const gate = await getText(`${RAW}/${DEFAULT_OWNER}/craft-common-actions/${call.ref}/.github/workflows/gate.yml`, fetchImpl);
+  const gate = await getText(`${RAW}/${GATE_OWNER}/craft-common-actions/${call.ref}/.github/workflows/gate.yml`, fetchImpl);
   if (gate === null) throw new Error(`craft-common-actions gate.yml not found at ${call.ref}`);
   return { ...gateEnv(call, parseGateDefaults(gate), repo), gateSha256: createHash("sha256").update(gate).digest("hex") };
 }

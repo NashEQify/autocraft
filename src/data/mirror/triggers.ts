@@ -9,9 +9,11 @@ registerTriggerSource("sync",
   { table: "sync_runs" },
 );
 
+// A PR's changed files decide which approved PRs land together (src/core/decide.ts overlapHolds).
 registerTriggerSource("items",
   { table: "items" },
   { table: "comments" },
+  { table: "pr_files" },
 );
 
 // An operator's comment may become an owner statement (src/data/conversations/statements.ts).

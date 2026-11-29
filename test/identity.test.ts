@@ -15,6 +15,7 @@ import type { Querier } from "../src/mirror.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import * as kx from "../src/db/kx.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 const grant = (as: string): GuardedItem => ({ scope: "item", action: { kind: "act" }, repo: "app", number: 7, as }) as unknown as GuardedItem;
 const q: Querier = { query: async () => ({}) } as unknown as Querier;
@@ -29,6 +30,7 @@ test("the audit row records legacy until the identity is switched, then the gran
   mkdirSync(SCRATCH, { recursive: true });
   const db = await connectDb(join(SCRATCH, `identity-audit-${process.pid}.db`));
   await db.run(db.k.insertInto("tracked_repos").values({ name: "app" }).onConflict((oc) => oc.doNothing()));
+  await putRepos(db, { name: "app", owner: "example-org" });
   const w = { db, login: "act", mint: async () => "ghs_test", appClient: () => q };
   const item = { repo: "app", number: 7, id: "I_1", pr: false };
   const last = async () => JSON.parse((await db.get(db.k.selectFrom("audit").select("details").where("action", "=", "act-close").orderBy(kx.rowid("audit"), "desc").limit(1)))!.details!) as { identity: string };
@@ -74,6 +76,7 @@ test("switching to the app is refused with the uncovered repos listed, and a swi
   mkdirSync(SCRATCH, { recursive: true });
   const db = await connectDb(join(SCRATCH, `identity-switch-${process.pid}.db`));
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "covered" }, { name: "outside" }]));
+  await putRepos(db, [{ name: "covered", owner: "example-org" }, { name: "outside", owner: "example-org" }]);
   const mint = async (_owner: string, repo: string) => { if (repo === "outside") throw new RepoNotInInstallationError("o", repo); return "t"; };
   await assert.rejects(setGithubIdentityChecked(db, "op", "app", { registered: () => false, mint }), (e: unknown) => e instanceof IdentityRefused && e.repos.length === 0);
   await assert.rejects(setGithubIdentityChecked(db, "op", "app", { registered: () => true, mint }), (e: unknown) => e instanceof IdentityRefused && e.repos.join() === "outside" && /outside/.test(e.message));

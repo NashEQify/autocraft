@@ -12,6 +12,7 @@ import type { ExecOptions, ExecResult, KPod, KubeApi } from "../src/build/kube-a
 import { WorkspaceSession } from "../src/build/workspace-tools.ts";
 import { createWorkspace, moveWorkspace } from "../src/build/workspaces.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 import { SCRATCH } from "./scratch.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
@@ -70,6 +71,7 @@ const settings = { image: "autocraft:test", toolchainImages: { "rust-stable": "t
 await createEnv(db, { id: "plain", label: "Plain", kind: "kubernetes", slots: 2, settings }, "op");
 await createEnv(db, { id: "mirrored", label: "Mirrored", kind: "kubernetes", slots: 2, settings: { ...settings, crateMirror: "10.43.0.9" } }, "op");
 await db.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('open-app', 1)");
+await putRepos(db, { name: "open-app" });
 
 const workspace = async (envId: string): Promise<number> => {
   const id = await createWorkspace(db, { repo: "open-app", baseSha: base, envId, owner: "test" });

@@ -38,7 +38,7 @@ export async function leaseCall(db: Db, req: LeaseRequest): Promise<Lease | "lim
       if (!req.live()) return "gone";
       const s = req.source;
       const runId = await openRun(db, { jobId: s.jobId, step: s.step, stage: s.stage, promptId: s.promptId, promptVersion: s.promptVersion, provider: "claude", model: s.askedModel,
-        items: s.items, prompt: req.prompt, remote: { callId: req.id, userLogin: login, harness: claim.harness, reportedModel: req.model } });
+        items: s.items, prompt: req.prompt, remote: { callId: req.id, userLogin: login, tokenId: caller.tokenId, harness: claim.harness, reportedModel: req.model } });
       const r = await q.get(q.k.updateTable("main.remote_calls").set((eb) => ({
         state: "leased", token_id: caller.tokenId, user_login: login, harness: claim.harness, harness_version: claim.harnessVersion, model: req.model, root: claim.root ?? null,
         lease_secret_hash: sha256hex(secret), leased_at: now, heartbeat_at: now, started_at: null, lease_timeout_ms: req.timeoutMs ?? null, claim_id: claim.requestId ?? null, run_id: runId,
@@ -53,7 +53,7 @@ export async function leaseCall(db: Db, req: LeaseRequest): Promise<Lease | "lim
         .where((eb) => eb.or([eb("for_login", "is", null), eb("for_login", "=", login), boundTakeAllows(db, eb, login, { now, tierTokens: req.tierTokens ?? [] })]))
         // A call whose items all merged or closed meanwhile is no one's work any more (sync withdraws it).
         .where((eb) => eb.not(itemsGoneExpr(eb, "remote_calls.id", { promptId: "remote_calls.prompt_id", forLogin: "remote_calls.for_login", step: "remote_calls.step" })))
-        .where((eb) => (req.started ? startedWorkAllows(db, eb, login, "remote_calls.id", { stepRef: "remote_calls.step", now, tierTokens: req.tierTokens ?? [] })
+        .where((eb) => (req.started ? startedWorkAllows(db, eb, login, "remote_calls.id", { stepRef: "remote_calls.step", repoRef: "remote_calls.repo", now, tierTokens: req.tierTokens ?? [] })
           : eb.or([eb.not(manualOnlyExpr(eb, eb.val(login))), eb("parent_id", "is not", null), eb("picked_by", "=", login), eb("for_login", "is not", null)])))
         .where((eb) => eb.exists(schemaEb(eb).selectFrom("main.mcp_tokens as lt").select(eb.lit(1).as("one")).where("lt.id", "=", caller.tokenId).where("lt.kind", "=", "runner").where("lt.expires_at", ">", new Date(now).toISOString())))
         .$if(caps.perLogin !== null, (b) => b.where((eb) => eb(leasedCountExpr(db, eb, eb.val(login)), "<", caps.perLogin!)))

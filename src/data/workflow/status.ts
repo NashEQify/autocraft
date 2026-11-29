@@ -56,6 +56,12 @@ export async function markQuestionShown(db: Db, repo: string, number: number, ke
   });
 }
 
+/** The question key (`<workflow id>:<rec_at>`) last pinged or shown on the item's status comment; null when none. */
+export async function loadPingedKey(db: Db, repo: string, number: number): Promise<string | null> {
+  const q = queryDb(db);
+  return (await q.get(q.k.selectFrom(T).select("pinged").where("repo", "=", repo).where("number", "=", number)))?.pinged ?? null;
+}
+
 /** The earliest end of a failure backoff of each repo's comments after `nowMs`, as epoch milliseconds; a repo without one is absent. */
 export async function loadStatusRetriesAt(db: Db, repos: readonly string[], nowMs: number): Promise<Map<string, number>> {
   if (!repos.length) return new Map();

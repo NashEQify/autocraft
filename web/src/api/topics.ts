@@ -7,7 +7,7 @@
  */
 export type Topic =
   | "repos" | "sync" | "items" | "ranks" | "stages" | "checks" | "classify" | "dupes" | "reviews" | "queue" | "workflows" | "workflow-events" | "jobs" | "usage" | "agents"
-  | "envs" | "tasks" | "workspaces" | "actions" | "fixes" | "verify" | "postmerge" | "access" | "settings" | "trace" | "github" | "outside" | "plans" | "conversations" | "steps" | "mainci" | "limits" | "preapprovals" | "security" | "discord" | "discord-links" | "downloads" | "build-features" | "pr-builds" | "nightly" | "remote-helpers" | "remote-queue" | "chat";
+  | "envs" | "tasks" | "workspaces" | "actions" | "fixes" | "verify" | "postmerge" | "access" | "settings" | "trace" | "github" | "outside" | "plans" | "conversations" | "steps" | "mainci" | "limits" | "preapprovals" | "security" | "discord" | "discord-links" | "downloads" | "build-features" | "pr-builds" | "nightly" | "remote-helpers" | "remote-queue" | "chat" | "prompts";
 
 /** What moves an item's queue position (src/rank/position.ts), for every query that carries the badge. */
 const withSlot = (...topics: Topic[]): Topic[] => [...new Set<Topic>([...topics, "steps", "repos"])];
@@ -35,10 +35,13 @@ const RULES: [prefix: string, topics: Topic[]][] = [
   // The item page: the workflow row and its events, signals, findings, holds and breakers.
   ["maintain-item:", ["workflows", "trace", "items", "workflow-events", "dupes", "security", "outside", "plans", "limits", "preapprovals", "access", "settings", "repos"]],
   ["maintain-repos", ["workflows", "items", "repos", "limits", "settings", "access"]],
+  // A repo's one switch: its row in the repos table.
+  ["repo-switch:", ["repos", "access"]],
   ["maintain-stats:", withSlot("items", "stages", "reviews", "usage", "repos")],
   // The list of the pull requests AutoCraft merged: each merge moves the queue topic.
   ["maintain-items:merged:", ["queue", "access", "repos"]],
   ["maintain-browse:", ["workflows", "workflow-events", "items", "checks", "ranks", "classify", "dupes", "discord", "reviews", "outside", "access", "security", "repos"]],
+  ["author-stats:", ["items", "access", "repos"]],
   ["maintain-items:", ["workflows", "workflow-events", "items", "plans", "ranks", "classify", "dupes", "outside", "access", "security", "repos"]],
   ["maintain-home", ["workflows", "workflow-events", "chat", "items", "remote-helpers", "access", "settings", "plans", "jobs", "limits", "security", "repos", "actions", "outside", "mainci", "envs", "sync"]],
   // One opened event row: its detail reads what the timeline does; the run and the task behind it read one table each.
@@ -70,7 +73,9 @@ const RULES: [prefix: string, topics: Topic[]][] = [
   ["runner-pending:", ["access"]],
   ["model-queue", ["remote-queue"]],
   ["audit:", ["access"]],
-  ["prompts", []],
+  // Prompts, their revisions and the repos' guidance; the list also says who may edit, which follows access.
+  ["prompt", ["prompts", "access"]],
+  ["guidance:", ["prompts", "access"]],
   ["pipeline-state", ["settings", "jobs", "limits", "outside"]],
   ["outside-held", ["outside", "items", "repos"]],
   ["pipeline-jobs:", ["jobs", "usage"]],
@@ -95,6 +100,8 @@ const RULES: [prefix: string, topics: Topic[]][] = [
   ["workspace:", ["workspaces"]],
   ["workspace-output:", []],
   // The caches report: the runner's node reads (envs), warm tasks, default-branch heads and the warm producer's settings.
+  // The person's own settings: their own changes come back with the write; the repo choices follow tracked repos and access.
+  ["my-settings", ["repos", "access"]],
   ["envs-caches", ["envs", "tasks", "mainci", "settings"]],
   ["envs", ["envs", "tasks"]],
   ["tasks:", ["tasks", "envs"]],

@@ -17,8 +17,8 @@ const SECRET = "hook-secret";
 const OP_ID = 101;
 
 let current: World | null = null;
-const fresh = async (off: Parameters<World["repo"]>[0] = []): Promise<World> => {
-  const w = (current = await (await world()).repo(off));
+const fresh = async (on = true): Promise<World> => {
+  const w = (current = await (await world()).repo(on));
   await w.db.run(w.db.k.updateTable("access").set({ github_id: OP_ID }).where("login", "=", OPERATOR));
   await w.db.run(w.db.k.insertInto("settings").values({ key: "github_identity", value: "app" }).onConflict((oc) => oc.column("key").doUpdateSet({ value: "app" })));
   return w;
@@ -451,16 +451,16 @@ describe("comment-time checks", () => {
     assert.equal(await started(w, 1), "review");
   });
 
-  test("a refused person's answer needs the repo's comment approval; the operator's own does not", async () => {
-    const w = await (await fresh(["comment"])).pr(1);
+  test("in a repo whose automatic work is off a command runs as anywhere else and its answer is posted as the commenter", async () => {
+    const w = await (await fresh(false)).pr(1);
     await w.db.run(w.db.k.insertInto("access").values({ login: "maint", role: "maintainer", github_id: 202 }));
-    await deliver(w, payload({ body: `@${SLUG} review`, comment: 5001 }));
     await deliver(w, payload({ body: `@${SLUG} review`, login: "maint", id: 202, comment: 5002 }));
     const gh = ghFake();
-    await drained(w, { exec: gh.exec, perm: "no" });
-    // The operator's refusal is answered (the act rule allows them to act where they write); the other person's needs the repo's comment approval.
-    assert.equal((await rows(w))[0]!.state, "refused");
-    assert.equal(gh.posted.length, (await rows(w)).filter((r) => r.reply === "posted").length);
+    await drained(w, { exec: gh.exec });
+    assert.deepEqual((await rows(w)).map((r) => [r.state, r.reply]), [["done", "posted"]]);
+    assert.ok(await started(w, 1), "the review started");
+    const replies = await w.db.all(w.db.k.selectFrom("audit").select("login").where("action", "=", "github-command-reply"));
+    assert.deepEqual(replies.map((r) => r.login), ["maint"]);
   });
 
   test("prSince sees a force push, a later commit or a later first check suite on the head; a head without a check suite is unknown", async () => {

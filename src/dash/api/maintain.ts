@@ -17,7 +17,7 @@ import * as control from "../../data/control/index.ts";
 import { healthOptions } from "../../health-checks.ts";
 import { mainCiRepos } from "../../mainci/index.ts";
 import { DEFAULT_PER_DAY, LIMIT_STEPS } from "../../runner/autopilot.ts";
-import { loadLastEntries, loadMineRefs, type LastEntry } from "../../data/chat/index.ts";
+import { loadLastEntries, loadMineRefs, loadSaidRefs, type LastEntry } from "../../data/chat/index.ts";
 import { loadItems, loadRecentRefs } from "../../data/mirror/index.ts";
 import { listWorkflows } from "../../data/workflow/index.ts";
 import { loadMaintainHome } from "../../data/views/home.ts";
@@ -63,10 +63,11 @@ const clip = (text: string): string => (text.length > LAST_TEXT ? `${text.slice(
 async function homeRows(db: Db, refs: string[], opts: { login: string | null; staff: boolean }): Promise<MaintainRow[]> {
   if (!refs.length) return [];
   const parts = refs.map(refParts);
-  const [items, wfs, lasts] = await db.together(() => Promise.all([
+  const [items, wfs, lasts, said] = await db.together(() => Promise.all([
     loadItems(db, parts, "card"),
     workflowsOf(db, parts),
     opts.login ? loadLastEntries(db, refs as never[]) : Promise.resolve(new Map<string, LastEntry>()),
+    opts.login ? loadSaidRefs(db, opts.login) : Promise.resolve(new Set<string>()),
   ]));
   const quiet = await quietFor(db, opts.staff, [...wfs.values()]);
   const me = opts.login?.toLowerCase() ?? null;
@@ -74,7 +75,8 @@ async function homeRows(db: Db, refs: string[], opts: { login: string | null; st
     const it = items.get(ref), wf = wfs.get(ref) ?? null, { repo, number } = refParts(ref);
     const open = openQuestion(wf) !== null;
     const last = lasts.get(ref);
-    const asked = me !== null && wf !== null && isAsked(wf, me);
+    // A question for the reader: it names them, or they wrote in the item's conversation (askedRefs).
+    const asked = me !== null && wf !== null && (isAsked(wf, me) || (openRecommendation(wf) !== null && said.has(ref)));
     const state = it?.state === "MERGED" ? "merged" : it?.state === "CLOSED" ? "closed" : undefined;
     return {
       repo, number, kind: it?.kind === "pr" ? "pr" : "issue", title: it?.title ?? ref, author: it?.author ?? null, entry: wf?.entry ?? "review",
@@ -93,14 +95,14 @@ export async function home(db: Db, req: Req): Promise<MaintainHome> {
   const viewer = req.user.role === "viewer";
   const [facts, ci] = await Promise.all([
     loadMaintainHome(db, { repos, hidden, staff, login: req.user.login }, { nowMs, withRunner: staff, health: healthOptions(), limits: { steps: LIMIT_STEPS, defaults: DEFAULT_PER_DAY } }),
-    mainCiRepos(db, hidden),
+    mainCiRepos(db, hidden, nowMs),
   ]);
   const live = new Set([...facts.rows, ...facts.attention.closesFailed].map((w) => w.repo));
   const may = viewer ? [] : await Promise.all([...live].map((r) => mayRunRepo(req.user, r)));
   const acting = new Set([...live].filter((_, i) => may[i]));
-  const stops = await stoppedRows(facts.attention.stops, hidden);
+  const stops = await stoppedRows(db, facts.attention.stops, hidden, { role: req.user.role, canWrite: (r) => req.user.canWrite(r), staff });
   const [attention, runner] = await Promise.all([
-    problems(db, { hidden, staff, nowMs, ci, stops, facts: facts.attention, acting }),
+    problems(db, { hidden, staff, nowMs, ci, stops, facts: facts.attention, acting, operator: req.user.role === "operator" }),
     Promise.resolve(facts.runner ? runnerLine(facts.runner, req.user.login) : null),
   ]);
   if (viewer) {
@@ -113,13 +115,22 @@ export async function home(db: Db, req: Req): Promise<MaintainHome> {
   return { mine: await homeRows(db, mineRefs.slice(0, MINE_ROWS), { login: req.user.login, staff }), mineTotal: mineRefs.length, recent: [], runner, attention };
 }
 
-/** The items whose open question is addressed to the reader (askedLogins of the open workflows), in the repos they see, oldest question first. */
+/**
+ * The reader's inbox: open questions, in the repos they see, that name them (askedLogins of the open workflows) or whose item's
+ * conversation they wrote in; oldest question first. Any maintainer with write access may answer any question of the repo; the rest
+ * find them through the Items filter "Waiting on a person".
+ */
 async function askedRefs(db: Db, req: Req): Promise<string[]> {
   if (req.user.role === "viewer") return [];
   const me = req.user.login.toLowerCase();
-  const visible = new Set(await visibleRepos(db, req));
-  const wfs = await listWorkflows(db, { states: [...ASKING_STATES], logins: [req.user.login] });
-  return wfs.filter((w) => visible.has(w.repo) && isAsked(w, me)).sort((a, b) => ((a.recAt ?? "") < (b.recAt ?? "") ? -1 : 1)).map((w) => `${w.repo}#${w.number}`);
+  const [repos, named, said] = await db.together(() => Promise.all([
+    visibleRepos(db, req), listWorkflows(db, { states: [...ASKING_STATES], logins: [req.user.login] }), loadSaidRefs(db, req.user.login),
+  ]));
+  const visible = new Set(repos), have = new Set(named.map((w) => `${w.repo}#${w.number}`));
+  const others = [...said].filter((r) => !have.has(r) && visible.has(refParts(r).repo)).map(refParts);
+  const wfs = [...named, ...(others.length ? await listWorkflows(db, { states: [...ASKING_STATES], refs: others }) : [])];
+  return wfs.filter((w) => visible.has(w.repo) && openRecommendation(w) !== null && (isAsked(w, me) || said.has(`${w.repo}#${w.number}`)))
+    .sort((a, b) => ((a.recAt ?? "") < (b.recAt ?? "") ? -1 : 1)).map((w) => `${w.repo}#${w.number}`);
 }
 
 /** GET /api/maintain/asked: how many open questions are addressed to the reader. */
@@ -323,7 +334,7 @@ export async function repos(db: Db, req: Req): Promise<MaintainRepo[]> {
     }
     const live = f.live.get(r.name);
     out.push({
-      name: r.name, automatic: r.pipeline, canRun: await mayRunRepo(req.user, r.name),
+      name: r.name, on: r.on, canRun: await mayRunRepo(req.user, r.name),
       open: f.open.get(r.name) ?? 0, started: live?.started ?? 0, waiting: live?.waiting ?? 0, mergedWeek: f.mergedWeek.get(r.name) ?? 0, trips: stops,
     });
   }

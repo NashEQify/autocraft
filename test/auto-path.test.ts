@@ -19,7 +19,7 @@ afterEach(() => current?.close());
 async function fresh(): Promise<{ w: World; calls: string[] }> {
   const calls: string[] = [];
   process.env.AUTOCRAFT_DIFF_CACHE = join(tmpdir("auto-path"), "cache");
-  const w = current = await (await (await world()).repo()).models((input) => { calls.push(input); return JSON.stringify({ ref: "app#1", findings: [], searched: "callers" }); });
+  const w = current = await (await (await world()).repo()).models((input) => { calls.push(input); return JSON.stringify({ ref: "app#1", findings: [], searched: "callers", decision: null, doubts: [] }); });
   return { w, calls };
 }
 const deps = (diff: DiffResult): OpusDeps => ({ fetchDiff: async () => diff, fetchDelta: async () => ({ ok: false, tooLarge: false, error: "unused" }), model: "opus", maxChars: 120_000 });

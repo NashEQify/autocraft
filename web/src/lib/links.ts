@@ -1,22 +1,40 @@
 // Readable URLs for items, batches, scans and findings. No framework imports: the server and the tests load this file directly.
 import type { ItemKind } from "../api/types.ts";
 
-/** The owner of repos the API does not list as owned by someone else. */
-export const GITHUB_ORG = "storytold";
-
-// Owners of the repos that are not storytold's, from `/api/repos/owners`, set before the app renders and after a repo is tracked. Repo names are unique across owners.
+// Owner of each visible repo, from `/api/repos/owners`, set before the app renders and after a repo is tracked. Repo names are
+// unique across owners. A repo the API names no owner for gets no GitHub link.
 let owners: Record<string, string> = {};
 export const setRepoOwners = (next: Record<string, string>): void => { owners = next; };
-export const ownerOfRepo = (repo: string): string => (repo.includes("/") ? repo.slice(0, repo.indexOf("/")) : owners[repo] ?? GITHUB_ORG);
-/** `owner/name` of a repo given bare or as `owner/name`. */
-export const repoSlug = (repo: string): string => `${ownerOfRepo(repo)}/${shortRepo(repo)}`;
+/** The owner of a repo given as `owner/name`, or bare with an owner the API named; null otherwise. */
+export const ownerOfRepo = (repo: string): string | null => (repo.includes("/") ? repo.slice(0, repo.indexOf("/")) : owners[repo] ?? null);
+/** `owner/name` of a repo given bare or as `owner/name`; null when its owner is not known. */
+export const repoSlug = (repo: string): string | null => { const o = ownerOfRepo(repo); return o === null ? null : `${o}/${shortRepo(repo)}`; };
 
-/** The issue or PR on GitHub. Without a known `kind` the issue URL is used; GitHub redirects /issues/N to the PR when N is one. */
-export const githubItemUrl = (repo: string, number: number, kind?: ItemKind | null): string =>
-  `https://github.com/${ownerOfRepo(repo)}/${encodeURIComponent(shortRepo(repo))}/${kind === "pr" ? "pull" : "issues"}/${number}`;
+/** The issue or PR on GitHub, or null when the repo's owner is not known. Without a known `kind` the issue URL is used; GitHub redirects /issues/N to the PR when N is one. */
+export const githubItemUrl = (repo: string, number: number, kind?: ItemKind | null): string | null => {
+  const o = ownerOfRepo(repo);
+  return o === null ? null : `https://github.com/${o}/${encodeURIComponent(shortRepo(repo))}/${kind === "pr" ? "pull" : "issues"}/${number}`;
+};
 
 /** `/items/<repo>/<n>`; the repo is the short name the dashboard shows. */
 export const itemPath = (repo: string, number: number): string => `/items/${encodeURIComponent(shortRepo(repo))}/${number}`;
+
+const readableQuery = (q: string): string => encodeURIComponent(q).replace(/%3A/gi, ":").replace(/%2C/gi, ",").replace(/%2F/gi, "/").replace(/%20/g, "+");
+
+/** The Items list of a query, `/items?q=is:outside-held+author:eve`; `open` shows that item beside the list. */
+export const itemsPath = (q: string, open?: { repo: string; number: number }): string =>
+  `/items?q=${readableQuery(q)}${open ? `&open=${encodeURIComponent(shortRepo(open.repo))}/${open.number}` : ""}`;
+
+/** A GitHub account's profile; an app's `name[bot]` login is the app's page. */
+export const githubProfileUrl = (login: string): string =>
+  login.endsWith("[bot]") ? `https://github.com/apps/${encodeURIComponent(login.slice(0, -"[bot]".length))}` : `https://github.com/${encodeURIComponent(login)}`;
+
+/** An author's page, `/authors/<login>`. */
+export const authorPath = (login: string): string => `/authors/${encodeURIComponent(login)}`;
+
+/** The Items list of exactly these items; a single one also opens beside the list. */
+export const itemsListPath = (items: readonly { repo: string; number: number }[]): string =>
+  itemsPath(`items:${items.map((i) => `${shortRepo(i.repo)}/${i.number}`).join(",")}`, items.length === 1 ? items[0] : undefined);
 
 /** `/batches/<id>`: the detail page of an integration batch. */
 export const batchPath = (id: number): string => `/batches/${id}`;
@@ -39,9 +57,9 @@ export function decisionItem(id: string): { repo: string; number: number } | nul
   return m ? { repo: m[1]!, number: Number(m[2]) } : null;
 }
 
-/** A file at a commit on GitHub, at the given line. */
-export const githubBlobUrl = (repo: string, sha: string, path: string, line?: number): string =>
-  `https://github.com/${encodeURIComponent(ownerOfRepo(repo))}/${encodeURIComponent(shortRepo(repo))}/blob/${encodeURIComponent(sha)}/${path.split("/").map(encodeURIComponent).join("/")}${line ? `#L${line}` : ""}`;
+/** A file at a commit on GitHub, at the given line, or null when the repo's owner is not known. */
+export const githubBlobUrl = (repo: string, sha: string, path: string, line?: number): string | null => ownerOfRepo(repo) === null ? null :
+  `https://github.com/${encodeURIComponent(ownerOfRepo(repo)!)}/${encodeURIComponent(shortRepo(repo))}/blob/${encodeURIComponent(sha)}/${path.split("/").map(encodeURIComponent).join("/")}${line ? `#L${line}` : ""}`;
 
 /** `/security/scans` or `/security/scans/<id>`: the deep scan list and one scan. */
 export const scanPath = (id?: number): string => (id === undefined ? "/security/scans" : `/security/scans/${id}`);

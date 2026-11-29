@@ -45,12 +45,16 @@ export async function queueTasks(db: Db, plan: Planned, c: { repo: string; numbe
  * store, which the warm producer fills (src/build/warm-queue.ts).
  */
 export async function queueWarmBuild(db: Db, repo: string, mainSha: string, nowMs: number = Date.now()): Promise<number | null> {
-  const [envs, seen] = await db.together(() => Promise.all([loadEnvs(db, { enabled: true }), hasWarmBuild(db, repo, mainSha, new Date(nowMs - WARM_EVERY_MS).toISOString())]));
-  if (seen || !envs.some((e) => e.kind !== "kubernetes")) return null;
-  return (await createTaskSet(db, [{
-    step: "verify", repo, headSha: mainSha, baseSha: mainSha, requires: { ...REQUIRES, toolchains: [...REQUIRES.toolchains] }, priority: WARM_PRIORITY,
-    plan: warmBuildPlan(), warm: { key: warmKeyOf(repo), role: "build" },
-  }]))[0] ?? null;
+  const envs = await loadEnvs(db, { enabled: true });
+  if (!envs.some((e) => e.kind !== "kubernetes")) return null;
+  // Checked and queued in one write, so parallel per-item Verify jobs of one repo queue one warm build of the head.
+  return await db.write(async () => {
+    if (await hasWarmBuild(db, repo, mainSha, new Date(nowMs - WARM_EVERY_MS).toISOString())) return null;
+    return (await createTaskSet(db, [{
+      step: "verify", repo, headSha: mainSha, baseSha: mainSha, requires: { ...REQUIRES, toolchains: [...REQUIRES.toolchains] }, priority: WARM_PRIORITY,
+      plan: warmBuildPlan(), warm: { key: warmKeyOf(repo), role: "build" },
+    }]))[0] ?? null;
+  });
 }
 
 /** The worker's warm build: the units a whole-workspace plan builds and tests, as the cluster's warm producer builds them. */

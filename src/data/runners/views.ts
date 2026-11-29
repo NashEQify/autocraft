@@ -8,7 +8,7 @@ import { loadQueue } from "./calls-read.ts";
 import { manualOnlyExpr } from "./fragments.ts";
 import { runnerCredentials, runnerRowOf, STATUS_FRESH_MS } from "./helpers.ts";
 import { loadRunnerSnapshot } from "./runner-snapshot.ts";
-import type { LowerLogin, QueuedCall, ReadyRunner, RunnerHealth, RunnerRow, RunnerSnapshot, Tier } from "./types.ts";
+import type { LowerLogin, Machine, QueuedCall, ReadyRunner, RunnerHealth, RunnerRow, RunnerSnapshot, Tier } from "./types.ts";
 
 /**
  * The runners that may take calls now, one per credential, from a snapshot: live, fresh, ready, their login not cooling off. `tiersOf` gives
@@ -60,6 +60,36 @@ export async function loadRunnerBoard(db: Db, now: number, windowMs: number): Pr
   };
 }
 
+type RunnerNameRow = { login: string; label: string | null; machine: Machine | null; private: boolean };
+
+/**
+ * Runner credentials by id, expired ones included (revoked ones are gone): owner, label, machine, and whether the owner keeps their runners
+ * private on the Live board. 2 statements, 1 RT.
+ */
+export async function loadRunnerNames(db: Db, ids: readonly number[]): Promise<Map<number, RunnerNameRow>> {
+  const out = new Map<number, RunnerNameRow>();
+  if (!ids.length) return out;
+  const q = queryDb(db);
+  const [rows, kept] = await db.together(() => Promise.all([
+    q.all(runnerCredentials(db, 0, false).where(kx.inList(db, "t.id", [...new Set(ids)], "bigint"))),
+    q.all(q.k.selectFrom("main.user_settings").select("login").where("key", "=", "runner_private").where("value", "=", "1")),
+  ]));
+  const hidden = new Set(kept.map((r) => r.login.toLowerCase()));
+  for (const r of rows.map(runnerRowOf)) out.set(r.tokenId, { login: r.login, label: r.label, machine: r.machine, private: hidden.has(r.login.toLowerCase()) });
+  return out;
+}
+
+/** Runner credentials (expired ones included) labelled `label`, of `login` when given, shaped as loadRunnerNames. 2 statements, 1 RT. */
+export async function loadRunnersByLabel(db: Db, label: string, login?: string): Promise<({ id: number } & RunnerNameRow)[]> {
+  const q = queryDb(db);
+  const [rows, kept] = await db.together(() => Promise.all([
+    q.all(runnerCredentials(db, 0, false).where("t.label", "=", label).$if(login !== undefined, (s) => s.where("t.login", "=", login!))),
+    q.all(q.k.selectFrom("main.user_settings").select("login").where("key", "=", "runner_private").where("value", "=", "1")),
+  ]));
+  const hidden = new Set(kept.map((r) => r.login.toLowerCase()));
+  return rows.map(runnerRowOf).map((r) => ({ id: r.tokenId, login: r.login, label: r.label, machine: r.machine, private: hidden.has(r.login.toLowerCase()) }));
+}
+
 /** The reads of the runner health checks. The thresholds are the caller's (scaled windows live in feature code). */
 export type HealthThresholds = { queuedMs: number; tierWaitMs: Record<Tier, number>; interactiveWaitMs: number; callerStaleMs: number; noTakerMs: number };
 
@@ -97,7 +127,7 @@ export async function loadRunnerHealth(db: Db, now: number, th: HealthThresholds
   return {
     queued: { total: total.n, oldestMs: total.oldestMs, byTier: Object.fromEntries(tiers.map((t) => [t, bucket(`tier_${t}`)])), interactive: bucket("interactive") },
     lastLeaseAt: last?.at == null ? null : Number(last.at), ready: Number(ready!.n), manualOnly: Number(ready!.manual),
-    noTakerRepos: noTaker.filter((r) => tracked.get(r.repo)?.pipeline).map((r) => ({ repo: r.repo, since: Number(r.since) })),
+    noTakerRepos: noTaker.filter((r) => tracked.get(r.repo)?.on).map((r) => ({ repo: r.repo, since: Number(r.since) })),
     operatorRunners: operators.map((o) => ({ login: o.login, interactiveSlots: slotsOf(o.slots) })),
   };
 }

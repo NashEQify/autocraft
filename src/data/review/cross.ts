@@ -6,7 +6,7 @@ import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import { resolveKeys, type KeySource } from "../keys.ts";
-import { inMergeEntry } from "../workflow/fragments.ts";
+import { everHadWorkflow, inMergeEntry } from "../workflow/fragments.ts";
 import { reviewWindow } from "./rows.ts";
 
 const MAINTAINER_ASSOCIATIONS = ["OWNER", "MEMBER", "COLLABORATOR"];
@@ -101,4 +101,14 @@ export function followupFixLinks(db: Db, keys: KeySource) {
     .innerJoin("main.postmerge_followups as pf", (j) => j.onRef("pf.repo", "=", "im.repo").onRef("pf.issue_number", "=", "im.number"))
     .innerJoin(resolveKeys(db, keys, "kk"), (j) => j.onRef("kk.repo", "=", "im.repo").onRef("kk.number", "=", "im.pr_number"))
     .select(["im.repo as repo", "im.pr_number as number"]).distinct();
+}
+
+/** Filed follow-ups whose issue is open in the mirror and has never had a workflow: work nobody started on them yet. */
+export function unstartedFollowups(db: Db) {
+  const q = queryDb(db);
+  return q.k.selectFrom("main.postmerge_followups as pf")
+    .innerJoin("main.items as fi", (j) => j.onRef("fi.repo", "=", "pf.repo").onRef("fi.number", "=", "pf.issue_number"))
+    .where("pf.state", "=", "filed").where("fi.kind", "=", "issue").where("fi.state", "=", "OPEN")
+    .where((eb) => eb.not(everHadWorkflow(eb, "pf.repo", "pf.issue_number")))
+    .select(kx.cols("postmerge_followups", "pf"));
 }

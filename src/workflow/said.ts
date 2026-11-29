@@ -6,15 +6,19 @@
 // where they may write in the chat (`by`): items in the mirror, in repos they see, as an operator or a maintainer with write access
 // (the chat's rule, dash/api/conversations.ts canTalk). A command that ran nothing and wrote no event keeps its reply on its message
 // (`payload.refusal`), so the chat shows the answer after a reload.
+//
+// A command for a list of items is each item's own command: the message on an item the list names holds the command words without
+// the list, so no item's chat carries the other items. A GitHub comment is stored as written, as it stands on GitHub.
 import * as access from "../data/access/index.ts";
-import { linkMessage, loadCommentMessage, recordMessages, setMessageRefusal } from "../data/chat/index.ts";
+import { linkMessage, linkNewestSaid, loadCommentMessage, recordMessages, setMessageRefusal } from "../data/chat/index.ts";
 import type { ChatVia } from "../data/chat/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { loadLastEventId, loadNewestEventBy } from "../data/workflow/index.ts";
 import type { Db } from "../db/index.ts";
-import { ownerOf } from "../owners.ts";
+import { ownedBy } from "../owners.ts";
 import type { CommandResult } from "./apply.ts";
+import { listForm, parse } from "./parse.ts";
 import type { ItemRef } from "./types.ts";
 
 /** A stored message and the item it is on. */
@@ -33,7 +37,7 @@ export type SaidInput = { login: string; via: ChatVia; text: string; items: read
 const trackedName = (tracked: ReadonlyMap<string, unknown>, written: string): string | null => {
   const [owner, name] = written.includes("/") ? written.split("/", 2) as [string, string] : [null, written];
   if (!tracked.has(name)) return null;
-  return owner === null || owner.toLowerCase() === ownerOf(name).toLowerCase() ? name : null;
+  return owner === null || ownedBy(name, owner) ? name : null;
 };
 
 /** The items the message may be stored on, each once, by tracked repo name. */
@@ -58,6 +62,24 @@ async function storable(db: Db, o: SaidInput): Promise<ItemRef[]> {
   return out;
 }
 
+/** `name#n` or `owner/name#n` in a list names the tracked item `item` (an owner written must be the repo's). */
+const names = (i: ItemRef, item: ItemRef): boolean => i.number === item.number && trackedName(new Map([[item.repo, null]]), i.repo) === item.repo;
+
+/**
+ * The text as a message on `item`: only the command words before the colon when the text is a list-form command the parser reads, its
+ * items are the list (the words name none), and the list names the item. Any other text is stored as written.
+ */
+function ownBody(text: string, item: ItemRef): string {
+  const list = listForm(text, item.repo);
+  if (!list?.words) return text;
+  const read = parse(text, { repo: item.repo });
+  const head = parse(list.words, { repo: item.repo });
+  if (read.kind === "ambiguous" || head.kind !== "ambiguous" && head.items?.length) return text;
+  const all = read.items ?? [];
+  const same = all.length === list.items.length && list.items.every((l) => all.some((a) => a.number === l.number && a.repo.toLowerCase() === l.repo.toLowerCase()));
+  return same && list.items.some((l) => names(l, item)) ? list.words : text;
+}
+
 /** Stores the text as one message on each item it may be stored on (`storable`). Failures are logged, not thrown. */
 export async function recordSaid(db: Db, o: SaidInput): Promise<Said[]> {
   const body = o.text.trim();
@@ -66,7 +88,7 @@ export async function recordSaid(db: Db, o: SaidInput): Promise<Said[]> {
     const refs = await storable(db, o);
     if (!refs.length) return [];
     const rows = await recordMessages(db, refs.map((r) => ({
-      repo: r.repo, number: r.number, author: o.login, via: o.via, kind: "said" as const, body,
+      repo: r.repo, number: r.number, author: o.login, via: o.via, kind: "said" as const, body: o.githubCommentId === undefined ? ownBody(body, r) : body,
       ...(o.payload !== undefined ? { payload: o.payload } : {}), ...(o.githubCommentId !== undefined ? { githubCommentId: o.githubCommentId } : {}),
     })));
     // Rows come back in input order, so row i is on item i.
@@ -141,4 +163,20 @@ export async function linkingComment<T>(db: Db, commentId: number, login: string
     const m = await saidByComment(db, commentId);
     if (m) await linkSaid(db, [m], { login, via: "github", after });
   }
+}
+
+/**
+ * Links the message a question came in to the Opus turn it was put as (src/conversations/ask.ts), so the chat shows the answer under it
+ * and the Conversation step knows where the question came from. Runs in the transaction that stores the turn (askQuestion `linked`):
+ * a failure throws, and nothing is asked. False when no message was found to link.
+ */
+export async function linkAskTurn(db: Db, o: { repo: string; number: number; login: string; via: ChatVia; turnId: number; commentId?: number }): Promise<boolean> {
+  if (o.commentId !== undefined) {
+    // A comment's own stored message, never another message of the asker's.
+    const m = await loadCommentMessage(db, o.commentId);
+    if (!m) return false;
+    await linkMessage(db, m.id, { turnId: o.turnId });
+    return true;
+  }
+  return await linkNewestSaid(db, { repo: o.repo, number: o.number, author: o.login, via: o.via, turnId: o.turnId }) !== null;
 }

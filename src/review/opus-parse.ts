@@ -8,7 +8,8 @@ import type { LintProblem } from "../replylint.ts";
 import { safePath } from "../fixup/patch.ts";
 import { REPO_PATH } from "../sandbox/command.ts";
 import { dropMarkup } from "./public-text.ts";
-import { BLOCKING_CLASSES, blockingOf, type Blocking } from "../premerge/types.ts";
+import { BLOCKING_CLASSES, BLOCKING_WHY_CHARS, blockingOf, notBlocking, type Blocking } from "../premerge/types.ts";
+import type { ReviewRecommendation } from "../data/review/types.ts";
 
 export type EarlierOpus = { head: string; verdict: string; sure: boolean; reason: string; fixes: { file: string; change: string }[] };
 
@@ -53,6 +54,8 @@ export type OpusPr = {
   repo_dir?: string;
   /** Set when the repo's reference folder is mounted at /reference; not part of the quoted JSON. */
   reference?: boolean;
+  /** Set when the call works in the pull request's workspace pod (askClaude's WorkspaceAsk); not part of the quoted JSON. */
+  workspace?: boolean;
   /** Set for an item on the maintainer workflow: the prompt asks for titled parts, `major`, `outside_purpose` and `recommendation`. Not part of the quoted JSON. */
   workflow?: boolean;
   /** Set when a maintainer approved the PR for merge: a delta after only our own commits looks for blocking problems only. Not part of the quoted JSON. */
@@ -111,10 +114,128 @@ export function parseBlockedBy(v: unknown, self: string): string[] {
   return out.slice(0, 5);
 }
 
+/** What a person must decide that a review cannot: whether the change is wanted, a project rule, a design choice, or reference-app behaviour the documentation does not establish. */
+export const DECISION_KINDS = ["scope", "policy", "architecture", "reference"] as const;
+export type DecisionKind = (typeof DECISION_KINDS)[number];
+/** The one question a review leaves to a person, with the options a maintainer chooses between. `kind` null: the reply gave none that is valid. */
+export type ReviewDecision = { kind: DecisionKind | null; question: string; options: string[] };
+/** A correctness question about the code the review could not settle by reading, building or testing: a risk, filed as a follow-up when the PR merges. `tried`: what it read or ran. */
+export type Doubt = { doubt: string; tried: string };
+
+export const DECISION_QUESTION_CHARS = 400;
+export const DECISION_OPTION_CHARS = 120;
+export const DECISION_MAX_OPTIONS = 4;
+export const MAX_DOUBTS = 8;
+export const DOUBT_CHARS = 300;
+export const DOUBT_TRIED_CHARS = 400;
+/** What a stored question says in place of one the reply checks did not clear. */
+export const NEUTRAL_QUESTION = "The review leaves a decision to a person; its question did not pass the checks for posted text.";
+const NEUTRAL_DOUBT = "a question about the code the review could not settle";
+
+const oneLineOf = (v: unknown, n: number): string => (typeof v === "string" ? squashText(stripSandboxPath(v)).slice(0, n) : "");
+const leaky = (s: string, drop: ReadonlySet<string>) => REFERENCE_LEAK.test(s) || drop.has(s);
+
+/**
+ * The `decision` of a reply: null when it is null, missing or has no question text. A question or option the checks flagged (`drop`, a reference
+ * mention) is replaced by a neutral line or left out; the decision itself stays, since a person must still answer it. `keep`: leave the texts, for the lint.
+ */
+export function parseDecision(v: unknown, drop: ReadonlySet<string> = new Set(), keep = false): ReviewDecision | null {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const o = v as Record<string, unknown>;
+  const question = oneLineOf(o.question, DECISION_QUESTION_CHARS);
+  if (!question) return null;
+  const kind = typeof o.kind === "string" && (DECISION_KINDS as readonly string[]).includes(o.kind) ? (o.kind as DecisionKind) : null;
+  const options = (Array.isArray(o.options) ? o.options : []).map((x) => oneLineOf(x, DECISION_OPTION_CHARS)).filter((x) => x && (keep || !leaky(x, drop))).slice(0, DECISION_MAX_OPTIONS);
+  return { kind, question: !keep && leaky(question, drop) ? NEUTRAL_QUESTION : question, options };
+}
+
+/** A doubt of a reply with the blocking class it gave: one of the four, or a missing or invalid class, stops the merge as a blocking finding does; an explicit null is a risk. `index`: its place in the reply. */
+export type ParsedDoubt = Doubt & { blocking?: Blocking; index: number };
+
+/**
+ * The `doubts` of a reply (at most MAX_DOUBTS); an entry without doubt text is left out. The blocking ones go first, so the cut never drops
+ * one for a risk. Texts the checks flagged are replaced by a neutral line unless `keep`.
+ */
+export function parseDoubts(v: unknown, drop: ReadonlySet<string> = new Set(), keep = false): ParsedDoubt[] {
+  const all = (Array.isArray(v) ? v : []).flatMap((x, index): ParsedDoubt[] => {
+    const o = x as Record<string, unknown> | null;
+    const doubt = o && typeof o === "object" ? oneLineOf(o.doubt, DOUBT_CHARS) : "";
+    if (!doubt) return [];
+    const tried = oneLineOf(o!.tried, DOUBT_TRIED_CHARS), blocking = blockingOf(o!.blocking);
+    const clean = (s: string, neutral: string) => (!keep && leaky(s, drop) ? neutral : s);
+    const b = blocking && !keep && leaky(blocking.why, drop) ? { ...blocking, why: "" } : blocking;
+    return [{ doubt: clean(doubt, NEUTRAL_DOUBT), tried: clean(tried, ""), ...(b ? { blocking: b } : {}), index }];
+  });
+  return [...all.filter((d) => !notBlocking(d)), ...all.filter(notBlocking)].slice(0, MAX_DOUBTS);
+}
+
+/** A doubt as a risk note: what is unsettled and what was tried. */
+export const doubtRisk = (d: Doubt): string => `unsettled: ${d.doubt}${d.tried ? ` (tried: ${d.tried})` : ""}`.slice(0, 300);
+
+/**
+ * What a reply must give for the review to count as sure: a `decision` key (null when no person must decide, else an object with question
+ * text) and a `doubts` array, and no `sure: false` with a null decision. A reply that still fails after the fix turn does not parse: it is never
+ * read as sure.
+ */
+export function decisionShapeProblems(r: Record<string, unknown>): LintProblem[] {
+  const out: LintProblem[] = [];
+  if (!("decision" in r)) out.push({ field: "decision", message: `is missing; give null when no person must decide, or {"kind", "question", "options"} for the one question a person must answer` });
+  else if (r.decision !== null && !parseDecision(r.decision, new Set(), true)) out.push({ field: "decision", message: `is neither null nor {"kind", "question", "options"} with question text` });
+  else if (r.decision === null && r.sure === false) out.push({ field: "decision", message: "is null while sure is false; name the one question a person must answer as the decision, or list what you could not settle in doubts", fix: ["decision", "doubts"] });
+  if (!Array.isArray(r.doubts)) out.push({ field: "doubts", message: "is missing; give [] when you settled everything, or the correctness questions you could not settle" });
+  return out;
+}
+
+/**
+ * The lint problems of a reply's `decision` and `doubts`: the shape problems above, a decision without a valid kind or with fewer than two
+ * options, a doubt without a valid blocking class (after the fix turn such a doubt blocks).
+ */
+export function lintDoubtsAndDecision(r: Record<string, unknown>): LintProblem[] {
+  const out = decisionShapeProblems(r);
+  const d = parseDecision(r.decision, new Set(), true);
+  if (d && !d.kind) out.push({ field: "decision.kind", message: `is missing or not one of ${DECISION_KINDS.join(", ")}; a question about what the code does is a doubt, not a decision` });
+  if (d && d.options.length < 2) out.push({ field: "decision.options", message: "needs the two to four options a maintainer chooses between" });
+  for (const x of parseDoubts(r.doubts, new Set(), true)) if (!x.blocking) out.push({ field: `doubts[${x.index}].blocking`, message: `is missing or not valid; give {"class": ${BLOCKING_CLASSES.map((c) => `"${c}"`).join(" | ")} | null, "why": "<one sentence>"}` });
+  return out;
+}
+
+/** The texts of a reply's decision and doubts for the reference checks: a question can be posted with the recommendation, a doubt is filed in the follow-up issue. */
+export function doubtAndDecisionTexts(r: Record<string, unknown> | null | undefined): { field: string; text: string }[] {
+  if (!r) return [];
+  const d = parseDecision(r.decision, new Set(), true);
+  const opts = d?.options.map((x, i) => ({ field: `decision.options[${i}]`, text: x })) ?? [];
+  return [
+    ...(d ? [{ field: "decision.question", text: d.question }, ...opts] : []),
+    ...parseDoubts(r.doubts, new Set(), true).flatMap((x) => [
+      { field: `doubts[${x.index}].doubt`, text: x.doubt },
+      ...(x.tried ? [{ field: `doubts[${x.index}].tried`, text: x.tried }] : []),
+      ...(x.blocking?.why ? [{ field: `doubts[${x.index}].blocking.why`, text: x.blocking.why }] : []),
+    ]),
+  ];
+}
+
+const safeJson = (s: string): unknown => { try { return JSON.parse(s); } catch { return null; } };
+/** Stored doubts, read again for their shape only. */
+export function storedDoubts(v: unknown): Doubt[] {
+  const a = typeof v === "string" ? safeJson(v) : v;
+  return (Array.isArray(a) ? a : []).filter((d): d is Doubt => !!d && typeof d === "object" && typeof d.doubt === "string" && typeof d.tried === "string");
+}
+/** A stored decision, read again for its shape only. */
+export function storedDecision(v: unknown): ReviewDecision | null {
+  const o = (typeof v === "string" ? safeJson(v) : v) as ReviewDecision | null;
+  return o && typeof o === "object" && typeof o.question === "string" && Array.isArray(o.options)
+    ? { kind: o.kind ?? null, question: o.question, options: o.options.filter((x) => typeof x === "string") } : null;
+}
+
 export type OpusReview = {
   ref: string;
   verdict: ReviewVerdict;
+  /** No decision is left to a person (`decision` is null). Stored as the `sure` column, which the merge rule, the dashboard and the stats read. */
   sure: boolean;
+  /** The one question a person must answer; absent or null: none. */
+  decision?: ReviewDecision | null;
+  /** The correctness questions the review could not settle: risks, filed as follow-ups on a PR approved for merge. Absent: none. */
+  doubts?: Doubt[];
   reason: string;
   fixes: ReviewFix[];
   risks: string[];
@@ -241,11 +362,11 @@ export function parsePublic(v: unknown, drop: ReadonlySet<string> = new Set()): 
  * `blocking`: whether it stops the merge of a PR a maintainer approved (class null: it does not, and is filed as a follow-up instead of made); absent counts as blocking.
  */
 export type ReviewFix = { file: string; change: string; title?: string; major?: boolean; blocking?: Blocking };
-/** What the review recommends: one sentence, and what a yes runs (the fixes it makes, by number from 1; whether it then merges or closes). */
-export type ReviewRecommendation = { text: string; fix: number[]; merge: boolean; close: boolean };
+export type { ReviewRecommendation };
 /** Lines the change has outside what the pull request sets out to do, and the review's one recommendation. */
 export type ReviewWorkflow = {
-  outside_purpose: { lines: number; note: string } | null; recommendation: ReviewRecommendation | null;
+  /** `checked`: the note passed the reference and reply checks when it was parsed; a note stored without it is never filed. */
+  outside_purpose: { lines: number; note: string; checked?: true } | null; recommendation: ReviewRecommendation | null;
   /** Asked only when the author pushed after a person approved the merge (`OpusPr.author_commits`): whether those commits stay within what was approved. */
   author_commits?: AuthorCommits | null;
   /** A hold's blocking class: whether its reason stops the merge of a PR a maintainer approved (class null: it does not, and the reason is filed as a follow-up). Absent counts as blocking. */
@@ -264,20 +385,25 @@ export const RECOMMENDATION_CHARS = 300;
  * dropped (the workflow builds one from the verdict). When the stored numbers differ from the model's, `text` is empty: the sentence
  * named other numbers, so the workflow writes it again.
  */
-export function parseReviewWorkflow(r: Record<string, unknown>, partOf: (n: number) => number | null = (n) => n, keepRec = true, hold?: Blocking): ReviewWorkflow | null {
+export function parseReviewWorkflow(r: Record<string, unknown>, partOf: (n: number) => number | null = (n) => n, keepRec = true, hold?: Blocking, drop: ReadonlySet<string> = new Set()): ReviewWorkflow | null {
   const o = r.outside_purpose as { lines?: unknown; note?: unknown } | null | undefined;
   const lines = o && typeof o === "object" && typeof o.lines === "number" && Number.isFinite(o.lines) && o.lines > 0 ? Math.round(o.lines) : 0;
-  const note = lines && typeof o!.note === "string" ? o!.note : "";
-  const outside = lines ? { lines, note: note.replace(/\s+/g, " ").trim().slice(0, OUTSIDE_NOTE_CHARS) } : null;
-  const x = r.recommendation as { text?: unknown; fix?: unknown; merge?: unknown; close?: unknown } | null | undefined;
+  // The note may be filed in the PR's public follow-up issue: one that leaks the reference or that the reply checks flagged (`drop`) is not kept.
+  const note = lines && typeof o!.note === "string" && !REFERENCE_LEAK.test(o!.note) && !drop.has(o!.note) ? o!.note : "";
+  const outside = lines ? { lines, note: note.replace(/\s+/g, " ").trim().slice(0, OUTSIDE_NOTE_CHARS), checked: true as const } : null;
+  const x = r.recommendation as { text?: unknown; fix?: unknown; merge?: unknown; close?: unknown; backlog?: unknown; author?: unknown; scope?: unknown } | null | undefined;
   const text = x && typeof x === "object" && typeof x.text === "string" && x.text.trim() && !REFERENCE_LEAK.test(x.text) ? firstSentence(x.text.replace(/\s+/g, " ").trim()).slice(0, RECOMMENDATION_CHARS) : null;
   const named = text && Array.isArray(x!.fix) ? [...new Set(x!.fix)] : [];
   const fix = named.map((n) => (Number.isInteger(n) ? partOf(n as number) : null));
   const close = !!text && x!.close === true && !named.length;
-  const merge = !!text && !close && x!.merge === true;
-  const usable = keepRec && !!text && fix.every((n) => n !== null) && (fix.length > 0 || merge || close);
+  const backlog = !!text && !close && x!.backlog === true && !named.length;
+  // The author's turn runs no fix and no merge of ours; a scope question about it goes to a maintainer first.
+  const asks = !!text && !close && !backlog && x!.author === true && !named.length;
+  const scope = asks && x!.scope === true;
+  const merge = !!text && !close && !backlog && !asks && x!.merge === true;
+  const usable = keepRec && !!text && fix.every((n) => n !== null) && (fix.length > 0 || merge || close || backlog || asks);
   const exact = fix.every((n, i) => n === named[i]);
-  const rec = usable ? { text: exact ? text! : "", fix: fix as number[], merge, close } : null;
+  const rec = usable ? { text: exact ? text! : "", fix: fix as number[], merge, close, ...(backlog ? { backlog: true as const } : {}), ...(asks ? { author: true as const } : {}), ...(scope ? { scope: true as const } : {}) } : null;
   const a = r.author_commits as { in_scope?: unknown; note?: unknown } | null | undefined;
   const author = a && typeof a === "object" && typeof a.in_scope === "boolean"
     ? { in_scope: a.in_scope, note: typeof a.note === "string" ? a.note.replace(/\s+/g, " ").trim().slice(0, OUTSIDE_NOTE_CHARS) : "" } : null;
@@ -306,17 +432,24 @@ function replyObject(text: string): unknown {
  * Claims rule: the code is what merges, not the description. A claim with impact "code-wrong" means the PR is not a take:
  * take-fix when every such claim names a fix, hold otherwise. A "code-incomplete" claim's fix is added as a fix that does not block (a take
  * becomes take-fix); one without a fix is a risk note. "description-only" changes nothing. An "unknown" impact, or no
- * `claims` list for a PR with a body (`body`), makes a take or take-fix unsure.
+ * `claims` list for a PR with a body (`body`), is a doubt of a take or take-fix.
+ * Doubts and decision: a reply without a `decision` key or a `doubts` array, or with `sure: false` and no decision, is no review; otherwise
+ * it is sure unless it names a decision for a person. A doubt with a blocking class, or with no valid class, turns a take or take-fix into
+ * a hold (of that class, or with none); the doubts of class null are stored as doubts and risk notes.
  * `files`: the PR's changed files, accepted as evidence paths. `drop`: see parsePublic. `keepLeaky`: keep fixes that mention the reference (the lint checks validity this way, so the fix turn can handle them; the stored review always drops them).
  */
 export function parseOpusReply(text: string, ref: string, last = true, drop: ReadonlySet<string> = new Set(), keepLeaky = false, known: readonly OwnerStatement[] = [], body = "", files: readonly string[] = []): OpusReview | null {
   const o = replyObject(text);
-  if (!o || typeof o !== "object") return null;
-  const r = o as Record<string, unknown>;
+  if (!o || typeof o !== "object" || decisionShapeProblems(o as Record<string, unknown>).length) return null;
+  return readOpusReply(o as Record<string, unknown>, ref, last, drop, keepLeaky, known, body, files);
+}
+
+/** parseOpusReply without the decision and doubts shape check, for the lint, which reports that shape as problems for the fix turn. */
+function readOpusReply(r: Record<string, unknown>, ref: string, last = true, drop: ReadonlySet<string> = new Set(), keepLeaky = false, known: readonly OwnerStatement[] = [], body = "", files: readonly string[] = []): OpusReview | null {
   if (r.ref !== ref) return null;
   const verdict = r.verdict;
   if (typeof verdict !== "string" || !(VERDICTS as readonly string[]).includes(verdict)) return null;
-  if (typeof r.reason !== "string" || !r.reason.trim() || typeof r.sure !== "boolean") return null;
+  if (typeof r.reason !== "string" || !r.reason.trim()) return null;
   // `src`: the model's own number of each kept fix, for the recommendation's fix numbers.
   const kept = (Array.isArray(r.fixes) ? r.fixes : [])
     .map((f, i) => (f && typeof f.file === "string" && typeof f.change === "string" ? { file: stripSandboxPath(f.file.trim()).replace(/^\.\//, ""), change: f.change, title: f.title, major: f.major, blocking: blockingOf(f.blocking), src: i + 1 } : null))
@@ -339,7 +472,11 @@ export function parseOpusReply(text: string, ref: string, last = true, drop: Rea
   // A take-fix needs a fix: its own list, the fix of every claim that shows wrong code, or the fix of an incomplete claim.
   if (verdict === "take-fix" && !fixes.length && !(bad.length ? bad.every((c) => c.fix) : incompleteFixes.length)) return null;
   const unproven = parsed === null ? !!body.trim() : parsed.rejected > 0 || !!unknownClaim;
-  let outVerdict = verdict as ReviewVerdict, outFixes: ReviewFix[] = verdict === "take-fix" ? fixes : [], outReason = r.reason, sure = r.sure, shift = 0;
+  const decision = parseDecision(r.decision, drop, keepLeaky), asked = parseDoubts(r.doubts, drop, keepLeaky);
+  const doubts: Doubt[] = asked.filter(notBlocking).map(({ doubt, tried }) => ({ doubt, tried }));
+  const blockingDoubt = asked.find((d) => !notBlocking(d));
+  // `doubtHold`: the hold a blocking doubt made, with the doubt's class; a doubt with no valid class holds with no class, which blocks.
+  let outVerdict = verdict as ReviewVerdict, outFixes: ReviewFix[] = verdict === "take-fix" ? fixes : [], outReason = r.reason, shift = 0, doubtHold: { hold: Blocking | undefined } | null = null;
   const notes: string[] = [];
   if (bad.length && (outVerdict === "take" || outVerdict === "take-fix")) {
     const withFix = bad.filter((c) => c.fix);
@@ -354,18 +491,27 @@ export function parseOpusReply(text: string, ref: string, last = true, drop: Rea
     if (incompleteFixes.length) { outFixes = [...outFixes.slice(0, at), ...incompleteFixes, ...outFixes.slice(at)].slice(0, OPUS_MAX_FIXES); shift = at + incompleteFixes.length; outVerdict = "take-fix"; }
     notes.push(...incomplete.map((c) => `claim ${c.status}, change incomplete: ${c.claim}: ${c.evidence}`.slice(0, 300)));
   }
+  // A doubt the model could not rule out that would stop the merge if true is a blocking finding with no small fix: a hold of its class.
+  if (blockingDoubt && (outVerdict === "take" || outVerdict === "take-fix")) {
+    const b = blockingDoubt.blocking;
+    outVerdict = "hold"; outFixes = []; doubtHold = { hold: b ? { class: b.class, why: b.why || blockingDoubt.doubt.slice(0, BLOCKING_WHY_CHARS) } : undefined };
+    outReason = `Unsettled ${b?.class ?? "problem"}: ${blockingDoubt.doubt} ${r.reason}`;
+    notes.push(doubtRisk(blockingDoubt));
+  }
+  // Claims the review could not settle are doubts like its own: risks and follow-ups, never a question for a person.
   if (unproven && (outVerdict === "take" || outVerdict === "take-fix")) {
-    sure = false;
-    notes.push(parsed === null ? "the PR description's claims were not checked" : unknownClaim ? `claim ${unknownClaim.status}, impact unknown: ${unknownClaim.claim}`.slice(0, 300) : `${parsed.rejected} entries of the claims list were not read`);
+    doubts.push(parsed === null ? { doubt: "the claims of the pull request's description were not checked", tried: "" }
+      : unknownClaim ? { doubt: `claim ${unknownClaim.status}, impact unknown: ${unknownClaim.claim}`.slice(0, DOUBT_CHARS), tried: unknownClaim.evidence.slice(0, DOUBT_TRIED_CHARS) }
+      : { doubt: `${parsed.rejected} entries of the claims list were not read`, tried: "" });
   }
   // A take that only code-incomplete fixes made a take-fix keeps the model's recommendation: those fixes do not block.
-  // A hold the claims rule made is off-purpose; the model's own hold carries the class it gave, or none (blocking).
-  const holdClass = outVerdict !== "hold" ? undefined : verdict === "hold" ? blockingOf(r.blocking) : CLAIM_BLOCKING;
+  // A hold the claims rule made is off-purpose, one a blocking doubt made has the doubt's class; the model's own hold carries the class it gave, or none (blocking).
+  const holdClass = outVerdict !== "hold" ? undefined : verdict === "hold" ? blockingOf(r.blocking) : doubtHold ? doubtHold.hold : CLAIM_BLOCKING;
   const hold = holdClass && (REFERENCE_LEAK.test(holdClass.why) || drop.has(holdClass.why)) ? { ...holdClass, why: "" } : holdClass;
-  return { ref, verdict: outVerdict, sure, reason: words(outReason, OPUS_REASON_WORDS), fixes: outFixes, risks: [...risks, ...notes], workflow: parseReviewWorkflow(r, (n) => {
+  return { ref, verdict: outVerdict, sure: decision === null, decision, doubts, reason: words(outReason, OPUS_REASON_WORDS), fixes: outFixes, risks: [...risks, ...notes, ...doubts.map(doubtRisk)], workflow: parseReviewWorkflow(r, (n) => {
     const i = verdict === "take-fix" ? src.indexOf(n) : -1;
     return i < 0 || i + shift >= outFixes.length ? null : i + shift + 1;
-  }, outVerdict === verdict || !bad.length, hold), summary: summary.text, why: oneSentence(why.text), public: parsePublic(r.public, drop), conflicts: parseStatementConflicts(r.conflicts, known), claims: listed, blocked_by: outVerdict === "hold" ? parseBlockedBy(r.blocked_by, ref) : [] };
+  }, outVerdict === verdict || (!bad.length && !doubtHold), hold, drop), summary: summary.text, why: oneSentence(why.text), public: parsePublic(r.public, drop), conflicts: parseStatementConflicts(r.conflicts, known), claims: listed, blocked_by: outVerdict === "hold" ? parseBlockedBy(r.blocked_by, ref) : [] };
 }
 
 /** The reply's reason before the word cut that the stored review applies. */
@@ -391,11 +537,13 @@ const squash = (s: string) => s.replace(/\s+/g, " ").trim();
  */
 /** `classed`: the prompt asked for blocking classes (the maintainer-workflow rule was sent), so a missing one is a problem. */
 export function lintOpusReply(text: string, ref: string, unapplied: readonly UnappliedFix[] = [], body = "", classed = false): LintProblem[] | null {
-  const parsed = parseOpusReply(text, ref, true, new Set(), true);
-  if (!parsed) return null;
-  const r = replyObject(text) as Record<string, unknown>;
+  const o = replyObject(text);
+  const r = o && typeof o === "object" ? o as Record<string, unknown> : null;
+  const parsed = r && readOpusReply(r, ref, true, new Set(), true);
+  if (!r || !parsed) return null;
   const out: LintProblem[] = [];
   if (body.trim() && !Array.isArray(r.claims)) out.push({ field: "claims", message: "is missing; list every behavioural claim of the title and body with its status and file:line evidence" });
+  out.push(...lintDoubtsAndDecision(r));
   // A take-fix keeps the list the model chose; a hold or close makes the old fixes moot. Only a take that ignores them is a problem.
   if (parsed.verdict === "take" && !parsed.fixes.length) {
     unapplied.forEach((u, i) => {
@@ -421,10 +569,10 @@ export function lintOpusReply(text: string, ref: string, unapplied: readonly Una
 /**
  * The texts of a reply that can reach GitHub, for the reference and owner-statement checks, with the field each is in (the
  * index is the position in the reply's array): public text and claims are posted with the review, a fix's change is
- * posted in the comment that lists the fixes when they cannot be pushed, and a title and blocking reason in the review post and the follow-up issue.
+ * posted in the comment that lists the fixes when they cannot be pushed, and a title, blocking reason and outside-purpose note in the review post and the follow-up issue.
  */
 export function publicTexts(text: string): { field: string; text: string }[] {
-  const r = replyObject(text) as { public?: { summary?: unknown; points?: unknown }; claims?: unknown; fixes?: unknown } | null;
+  const r = replyObject(text) as { public?: { summary?: unknown; points?: unknown }; claims?: unknown; fixes?: unknown; outside_purpose?: { note?: unknown } | null } | null;
   const pc = parseClaims(r?.claims, new Set(), true);
   const claimTexts = (pc?.claims ?? []).flatMap((c, k) => { const i = pc!.indexes[k]!; return [{ field: `claims[${i}].claim`, text: c.claim }, ...(c.evidence ? [{ field: `claims[${i}].evidence`, text: c.evidence }] : [])]; });
   const claimFixes = (Array.isArray(r?.claims) ? r.claims : []).flatMap((c: { fix?: { change?: unknown } } | null, i) => (typeof c?.fix?.change === "string" && c.fix.change.trim() ? [{ field: `claims[${i}].fix.change`, text: c.fix.change }] : []));
@@ -439,6 +587,10 @@ export function publicTexts(text: string): { field: string; text: string }[] {
   ]);
   const hw = whyOf((r as { blocking?: unknown } | null)?.blocking);
   if (hw) fixes.push({ field: "blocking.why", text: hw });
+  // The note of lines outside the purpose is filed in the follow-up issue.
+  const on = r?.outside_purpose && typeof r.outside_purpose === "object" ? r.outside_purpose.note : undefined;
+  if (typeof on === "string" && on.trim()) fixes.push({ field: "outside_purpose.note", text: on });
+  fixes.push(...doubtAndDecisionTexts(r as Record<string, unknown> | null));
   const p = r?.public;
   if (!p || typeof p !== "object") return [...claimTexts, ...claimFixes, ...fixes];
   return [

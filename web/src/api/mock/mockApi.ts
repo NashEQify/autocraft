@@ -8,16 +8,18 @@ import { createTraceMock } from "./traceMock";
 import { createChatMock } from "./chatMock";
 import { createHealthMock } from "./healthMock";
 import { createMaintainMock } from "./maintainMock";
+import { createRepoSwitchMock } from "./repoSwitchMock";
 import { createMaintainItemMock } from "./maintainItemMock";
 import { createActivityMock } from "./activityMock";
 import { createAreasMock } from "./areasMock";
 import { createSecurityMock } from "./securityMock";
 import { createItemPagesMock, type ItemPagesApi } from "./itemPagesMock";
+import { authorStatsFor } from "./browseMock";
 import { createBuildMock } from "./buildMock";
 import { createWorkspacesMock } from "./workspacesMock";
 import { createNightlyMock } from "./nightlyMock";
 import { createPipelineMock } from "./pipelineMock";
-import { promptsReport } from "../../../../src/prompts/index.ts";
+import { createPromptsMock } from "./promptsMock";
 import { semanticHits } from "./similarFixtures";
 import { downloadsReport } from "./downloadsMock";
 import { classifierReport, costReport, disagreementList } from "./insightFixtures";
@@ -28,8 +30,7 @@ import { nextPageFixture } from "./nextMock";
 import { batchDetailMock } from "./batchMock";
 import { createQueueMock } from "./queueMock";
 import { mainCi } from "./mainCiMock";
-import { stuckItems } from "./stuckMock";
-import { MOCK_USERS, MOCK_REPO_OWNERS, NOW, REPOS, SEARCH_POOL, itemFor, progress, type MockRole } from "./fixtures";
+import { MOCK_USERS, mockOwnerOf, NOW, REPOS, SEARCH_POOL, itemFor, progress, type MockRole } from "./fixtures";
 
 const wait = <T>(v: T, ms = 60) => new Promise<T>((r) => setTimeout(() => r(structuredClone(v)), ms));
 const nowIso = () => new Date(NOW).toISOString();
@@ -66,7 +67,8 @@ export function createMockApi(): Api {
   const me: User = MOCK_USERS[mockRole()];
   const listeners = new Set<() => void>();
   const changed = () => listeners.forEach((fn) => fn());
-  let discordLinked = true;
+  // `?discord=unlinked` starts without a linked account, for screenshots of the setup steps.
+  let discordLinked = new URLSearchParams(location.search).get("discord") !== "unlinked";
   const discord: DiscordSetup = {
     state: "connected", detail: null, at: nowIso(), repos: ["photocraft", "pdfcraft", "wordcraft"],
     offer: {
@@ -125,7 +127,8 @@ export function createMockApi(): Api {
       settings: mcpMock.meSettings,
     }),
     repos: () => wait(REPOS, 10),
-    repoOwners: () => wait(MOCK_REPO_OWNERS, 10),
+    repoOwners: () => wait(Object.fromEntries(REPOS.map((r) => [r, mockOwnerOf(r)])), 10),
+    authorStats: (login) => wait(authorStatsFor(login)),
     item: (repo, number) => {
       const it = itemFor(repo, number);
       const postmerge = postmergeFor(number, it.kind, mockRole() !== "viewer");
@@ -231,7 +234,6 @@ export function createMockApi(): Api {
     },
     progress: () => wait(progress()),
     mainCi: () => wait(mainCi()),
-    stuckItems: () => wait(stuckItems()),
     ...createAreasMock(me, changed),
     ...createAdminMock(me, changed),
     mcp: mcpMock.mcp,
@@ -255,11 +257,12 @@ export function createMockApi(): Api {
     ...createSecurityMock(me, changed),
     ...createQueueMock(me, changed),
     ...createMaintainMock(me),
+    ...createRepoSwitchMock(me, changed),
     ...createMaintainItemMock(me, changed),
     ...createChatMock(me, changed),
-    prompts: () => wait(promptsReport(null), 60),
+    ...createPromptsMock(me, changed, wait),
     next: () => wait(nextPageFixture(), 60),
-    mention: () => wait({ mention: "autocraft" }, 20),
+    mention: () => wait({ mention: "autocraftbot" }, 20),
     batch: (id) => wait(batchDetailMock(id), 60),
     signOut: () => wait(undefined),
     subscribe(fn) {

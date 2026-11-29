@@ -3,7 +3,6 @@
 // kept only for the length of the call: it is not stored, logged or sent anywhere.
 import type { Embedder } from "../embed/model.ts";
 import type { VectorIndex } from "../embed/vectors.ts";
-import { DEFAULT_OWNER } from "../owners.ts";
 import { isPublicRepo, publicRepoNames } from "../public/status.ts";
 import { loadRepos, loadItems } from "../data/mirror/index.ts";
 import { loadPublicItems } from "../data/views/public-status.ts";
@@ -115,9 +114,9 @@ export class Search {
     ]));
     const facts = new Map<string, Fact>();
     for (const [key, x] of items) {
-      if ((x.kind !== "issue" && x.kind !== "pr") || !visible.has(key)) continue;
-      const owner = repos.get(x.repo)?.owner ?? DEFAULT_OWNER;
-      facts.set(key, { ...x, url: x.url ?? `https://github.com/${owner}/${x.repo}/${x.kind === "pr" ? "pull" : "issues"}/${x.number}` });
+      const owner = repos.get(x.repo)?.owner;
+      if ((x.kind !== "issue" && x.kind !== "pr") || !visible.has(key) || (!x.url && !owner)) continue;
+      facts.set(key, { ...x, url: x.url ?? `https://github.com/${owner!}/${x.repo}/${x.kind === "pr" ? "pull" : "issues"}/${x.number}` });
     }
     for (const h of hits) {
       const r = facts.get(`${h.repo}#${h.number}`);

@@ -187,3 +187,52 @@ export async function setMessageRefusal(db: Db, id: number, refusal: string): Pr
     await q.run(q.k.updateTable("main.chat_messages").set({ payload: JSON.stringify(payload) }).where("id", "=", id));
   });
 }
+
+/** The person's message a question turn was put from (linkMessage turnId): where it came from, or null. */
+export async function loadTurnMessage(db: Db, turnId: number): Promise<{ id: number; via: ChatVia; author: string; githubCommentId: number | null; payload: unknown } | null> {
+  const q = queryDb(db);
+  const m = await q.get(q.k.selectFrom("main.chat_messages").select(["id", "via", "author", "github_comment_id", "payload"]).where("turn_id", "=", turnId).orderBy("id").limit(1));
+  return m ? { id: Number(m.id), via: m.via as ChatVia, author: m.author, githubCommentId: m.github_comment_id === null ? null : Number(m.github_comment_id), payload: parse(m.payload as string | null) } : null;
+}
+
+/** Links the person's newest message on the item from `via` that is linked to nothing yet to the question turn it was put as; returns its id, or null. */
+export async function linkNewestSaid(db: Db, o: { repo: string; number: number; author: string; via: ChatVia; turnId: number }): Promise<number | null> {
+  const q = queryDb(db);
+  return await db.write(async () => {
+    const m = await q.get(q.k.selectFrom("main.chat_messages as m").innerJoin("main.chat_conversations as c", "c.id", "m.conversation_id").select("m.id as id")
+      .where("c.repo", "=", o.repo).where("c.number", "=", o.number).where("m.author", "=", o.author).where("m.via", "=", o.via).where("m.kind", "=", "said")
+      .where("m.turn_id", "is", null).where("m.workflow_event_id", "is", null).orderBy("m.id", "desc").limit(1));
+    if (!m) return null;
+    await q.run(q.k.updateTable("main.chat_messages").set({ turn_id: o.turnId }).where("id", "=", Number(m.id)));
+    return Number(m.id);
+  });
+}
+
+/** Sets fields of a message's payload, beside what it holds already; false when there is no such message. Joins the caller's `db.write`. */
+export async function setPayloadFields(db: Db, id: number, fields: Record<string, unknown>): Promise<boolean> {
+  const q = queryDb(db);
+  return await db.write(async () => {
+    const row = await q.get(q.k.selectFrom("main.chat_messages").select("payload").where("id", "=", id));
+    if (!row) return false;
+    const was = parse(row.payload as string | null);
+    const payload = was && typeof was === "object" && !Array.isArray(was) ? { ...(was as Record<string, unknown>), ...fields } : { ...fields };
+    await q.run(q.k.updateTable("main.chat_messages").set({ payload: JSON.stringify(payload) }).where("id", "=", id));
+    return true;
+  });
+}
+
+/**
+ * The question messages from Discord written after `since` (linked to a turn), with their items, payloads and the state and end time
+ * of their Opus turn (null: the turn is gone), oldest first.
+ */
+export async function loadDiscordQuestions(db: Db, since: string): Promise<{ id: number; repo: string; number: number; at: string; payload: unknown; turnStatus: string | null; turnError: string | null; turnEndedAt: string | null }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.chat_messages as m").innerJoin("main.chat_conversations as c", "c.id", "m.conversation_id")
+    .leftJoin("main.conversation_turns as t", "t.id", "m.turn_id")
+    .select(["m.id as id", "c.repo as repo", "c.number as number", "m.at as at", "m.payload as payload", "t.status as status", "t.error as error", "t.ended_at as ended_at"])
+    .where("m.via", "=", "discord").where("m.kind", "=", "said").where("m.turn_id", "is not", null).where("m.at", ">=", since).orderBy("m.id"));
+  return rows.flatMap((r) => (r.repo === null || r.number === null ? [] : [{
+    id: Number(r.id), repo: String(r.repo), number: Number(r.number), at: String(r.at), payload: parse(r.payload as string | null), turnStatus: r.status ?? null, turnError: r.error ?? null,
+    turnEndedAt: r.ended_at ?? null,
+  }]));
+}

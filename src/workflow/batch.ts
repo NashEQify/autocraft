@@ -9,7 +9,7 @@ import { loadItems } from "../data/mirror/index.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
 import { activeBatch, batchOf, ControlError, endStoppedBatch, removeFromBatch } from "../merge/controls.ts";
-import { ownerOf } from "../owners.ts";
+import { ownedBy } from "../owners.ts";
 import { inActiveBatch } from "../preapproval/index.ts";
 import { runCommand, type Actor, type ItemOutcome } from "./apply.ts";
 import { saying } from "./said.ts";
@@ -77,7 +77,7 @@ function parseRef(text: string | undefined): { repo: string; number: number } {
   const m = /^https?:\/\/github\.com\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)\/(?:pull|issues)\/([1-9][0-9]*)(?:[/?#].*)?$/.exec(t)
     ?? /^(?:([A-Za-z0-9._-]+)\/)?([A-Za-z0-9._-]+)#([1-9][0-9]*)$/.exec(t);
   if (!m) throw new ControlError("not an item: use a GitHub URL, repo#number or owner/repo#number", 400);
-  if (m[1] && m[1].toLowerCase() !== ownerOf(m[2]!).toLowerCase()) throw new ControlError(`${m[1]}/${m[2]} is not a tracked repo of ${m[1]}`, 400);
+  if (m[1] && !ownedBy(m[2]!, m[1])) throw new ControlError(`${m[1]}/${m[2]} is not a tracked repo of ${m[1]}`, 400);
   return { repo: m[2]!, number: Number(m[3]) };
 }
 

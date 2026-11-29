@@ -12,6 +12,7 @@ import { connectDb } from "./helpers/raw-db.ts";
 import { excluded } from "../src/db/kx.ts";
 import { sqliteOnly } from "./test-db.ts";
 import { saveSyncState, loadSyncState } from "../src/data/mirror/index.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 async function scratchDb() {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "synchealth-")), "m.db"));
@@ -23,10 +24,10 @@ async function scratchDb() {
 test("a repo that no longer resolves is skipped and recorded; failures and recoveries keep per-repo reads right", { skip: sqliteOnly("per-repo sync writes in src/mirror.ts are raw SQL with an untyped parameter") }, async () => {
   await recoveryScenarios();
   const db = await scratchDb();
-  await db.run(db.k.insertInto("repos").values([
+  await putRepos(db, [
     { name: "a", synced_at: "2026-11-02T09:00:00Z", high_water: "2026-11-02T09:00:00Z", reconciled_at: "2026-11-01T00:00:00Z" },
     { name: "b", synced_at: "2026-11-02T09:00:00Z", high_water: "2026-11-02T09:00:00Z", reconciled_at: "2026-11-02T00:00:00Z" },
-  ]));
+  ]);
   await saveSyncState(db, { org_high_water: "2026-11-02T09:30:00Z", repos_refreshed_at: "2999-01-01T00:00:00Z", search_catchup_at: "2999-01-01T00:00:00Z" });
   const client = {
     spent: 0, remaining: 4000 as number | null,
@@ -59,7 +60,7 @@ const conn = (nodes: unknown[]) => ({ nodes, pageInfo: { hasNextPage: false, end
 async function recoveryScenarios(): Promise<void> {
   // A new repo whose first read fails with a plain error is retried per repo, not marked synced by a search.
   const db = await scratchDb();
-  await db.run(db.k.insertInto("repos").values({ name: "a", synced_at: "2026-11-02T09:00:00Z", high_water: "2026-11-02T09:00:00Z", reconciled_at: "2026-11-02T09:00:00Z" }));
+  await putRepos(db, [{ name: "a", synced_at: "2026-11-02T09:00:00Z", high_water: "2026-11-02T09:00:00Z", reconciled_at: "2026-11-02T09:00:00Z" }, { name: "b" }]);
   await saveSyncState(db, { org_high_water: "2026-11-02T09:30:00Z", search_catchup_at: "2999-01-01T00:00:00Z" });
   const client = {
     spent: 0, remaining: 4000 as number | null,
@@ -83,7 +84,7 @@ async function recoveryScenarios(): Promise<void> {
   const db2 = await scratchDb();
   await db2.run(db2.k.deleteFrom("tracked_repos"));
   await db2.run(db2.k.insertInto("tracked_repos").values({ name: "c", added_by: "t", added_at: "x" }));
-  await db2.run(db2.k.insertInto("repos").values({ name: "c", owner: "other", synced_at: "2026-11-02T08:00:00Z", high_water: "2026-11-02T08:00:00Z", reconciled_at: "2026-11-02T09:00:00Z" }));
+  await putRepos(db2, { name: "c", owner: "other", synced_at: "2026-11-02T08:00:00Z", high_water: "2026-11-02T08:00:00Z", reconciled_at: "2026-11-02T09:00:00Z" });
   await saveSyncState(db2, { org_high_water: "2026-11-02T10:00:00Z", repos_refreshed_at: "2999-01-01T00:00:00Z", search_catchup_at: "2999-01-01T00:00:00Z" });
   await db2.run(db2.k.insertInto("sync_repo_errors").values({ repo: "c", kind: "transient", message: "x", moved_to: "", since: "2026-11-02T08:30:00Z", at: "2026-11-02T10:00:00Z" }));
   await reloadRepoOwners(db2);
@@ -127,4 +128,17 @@ test("GET /healthz/checks answers 503 with a stale worker and shows no repo name
     server.closeAllConnections();
     server.close();
   }
+});
+
+test("a tracked repo with no known owner is one failing repo: the sync records it, and the checks of the others still answer", async () => {
+  const db = await scratchDb();
+  await putRepos(db, { name: "a", synced_at: "2026-11-02T09:00:00Z", high_water: "2026-11-02T09:00:00Z", reconciled_at: "2026-11-02T09:00:00Z" });
+  await saveSyncState(db, { org_high_water: "2026-11-02T09:30:00Z", repos_refreshed_at: "2999-01-01T00:00:00Z", search_catchup_at: "2999-01-01T00:00:00Z" });
+  const client = { spent: 0, remaining: 4000 as number | null, async query() { return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } }; } };
+  await runSync(db, client, { only: [], all: false, full: false, perRepo: false }, new Date("2026-11-02T10:05:00Z"));
+  const checks = await computeChecks(db, Date.parse("2026-11-02T10:06:00Z"));
+  const b = checks.find((c) => c.id === "sync-repo:b");
+  assert.equal(b?.state, "warn");
+  assert.match(b!.text, /owner unknown/);
+  assert.ok(!checks.some((c) => c.id === "sync-repo:a"), "the repo with an owner syncs");
 });

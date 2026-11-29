@@ -18,6 +18,7 @@ import { connectDb } from "./helpers/raw-db.ts";
 import { awaitCall, claimCall, submitCall, type Caller } from "../src/remote/calls.ts";
 import { PROTOCOL_VERSION, type TaskBundle } from "../src/remote/protocol.ts";
 import { SCRATCH } from "./scratch.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "workspace-relay-"));
@@ -32,7 +33,7 @@ describe("workspace relay", async () => {
     allocation.pollMs = 10;
     await addLogin(db, "cli", "bob", "maintainer", null);
     const now = new Date().toISOString();
-    await db.run(db.k.insertInto("repos").values({ name: "photocraft", owner: "storytold", visibility: "public" }));
+    await putRepos(db, { name: "photocraft", owner: "storytold", visibility: "public" });
     await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: 7, kind: "issue", state: "OPEN", title: "t", body: "b", author: "alice", created_at: now, updated_at: now }));
     caller = { tokenId: (await createToken(db, "bob", "helper", { kind: "runner" })).row.id, login: "bob", role: "maintainer" };
   });

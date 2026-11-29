@@ -9,6 +9,7 @@ import { claim, createTask, warmKeyOf } from "../src/build/tasks.ts";
 import { startWorkerServer } from "../src/build/worker-api.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 test("warm keys: distinct repo names never share a key, and every key is valid", () => {
   const names = ["a.b", "a-b", "A.B", "x".repeat(70), "x".repeat(71), "---", "..."];
@@ -28,7 +29,7 @@ test("an artifact upload that finishes after its task ended is refused and leave
     const { key } = await createEnv(db, { id: "env-one", label: "env-one", kind: "local-sandbox", slots: 1 }, "op");
     await hello(db, "env-one", { version: "1.0", capabilities: { os: "linux", arch: "x86_64", cpus: 8, memGb: 32, diskGb: 200, display: false, gpu: false, toolchains: ["rust-stable"] }, slots: 1 });
     await db.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('open-app', 1)");
-    await db.script("INSERT INTO repos (name, visibility) VALUES ('open-app', 'public')");
+    await putRepos(db, { name: "open-app", visibility: "public" });
     const id = await createTask(db, { step: "verify", repo: "open-app", headSha: "a".repeat(40), plan: [{ name: "t", cmd: ["true"], network: "none", timeoutSec: 10 }] });
     await claim(db, "env-one", 1);
     const status = await new Promise<number>((resolve, reject) => {

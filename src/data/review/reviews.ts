@@ -6,7 +6,8 @@ import { resolveKeys, type KeySource } from "../keys.ts";
 import { loadOwnLogins } from "../access/index.ts";
 import { listAudit } from "../control/index.ts";
 import { unclearWrite } from "../../github/unsent.ts";
-import { discussionEntries, followupFixLinks, mergeEntryReviews, premergeBase } from "./cross.ts";
+import { itemHead, openItem } from "../mirror/fragments.ts";
+import { discussionEntries, followupFixLinks, mergeEntryReviews, premergeBase, unstartedFollowups } from "./cross.ts";
 import { headRef, headTuples, latestRows, listOf, noKeys, parseHistory, parseReview, pushTo, refKey, reviewSelect, reviewWindow } from "./rows.ts";
 import type { Filing, Finding, Followup, HeadKey, HeadRef, HistoryRow, MirrorEntry, PendingDefect, PostmergeRow, PremergeRow, RefKey, ReviewPost, ReviewRow, ReviewTexts, StoredHistory } from "./types.ts";
 
@@ -169,6 +170,21 @@ export async function loadFollowups(db: Db, keys: KeySource): Promise<Map<RefKey
   return out;
 }
 
+/** Filed follow-ups whose issue is open and has never had a workflow, oldest review first. 1 statement. */
+export async function loadUnstartedFollowups(db: Db): Promise<Followup[]> {
+  return (await queryDb(db).all(unstartedFollowups(db).orderBy("pf.review_at").orderBy("pf.repo").orderBy("pf.number").orderBy("pf.finding"))) as Followup[];
+}
+
+/** How many implement workflows started since `since` are on follow-up issues this stage filed. 1 statement. */
+export async function countFollowupStarts(db: Db, since: string): Promise<number> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("main.item_workflows as w")
+    .where("w.entry", "=", "implement").where("w.started_at", ">=", since)
+    .where((eb) => eb.exists(eb.selectFrom("main.postmerge_followups as pf").select("pf.repo").whereRef("pf.repo", "=", "w.repo").whereRef("pf.issue_number", "=", "w.number")))
+    .select((eb) => eb.fn.countAll<number>().as("n")));
+  return Number(r?.n ?? 0);
+}
+
 /** The PRs among `keys` that are the fix PR of a follow-up issue this stage filed (`implementations.pr_number`). 1 statement. */
 export async function loadFollowupFixPrs(db: Db, keys: KeySource): Promise<Set<RefKey>> {
   if (noKeys(keys)) return new Set();
@@ -258,4 +274,19 @@ export async function loadReviewedRefs(db: Db, repo: string, head: string): Prom
     .where("o.verdict", "is not", null);
   const rows = await q.all(q.k.selectFrom(win.as("t")).select(["t.repo", "t.number"]).where("t.rn", "=", 1).where("t.head_oid", "=", head).orderBy("t.number"));
   return rows.map((r) => refKey(r.repo, r.number));
+}
+
+/**
+ * The too-large holds (verdict hold, no model) at the current head of an open PR made under a diff size cap below `cap`; a hold stored
+ * without its cap counts as made under `unstamped`.
+ */
+export async function loadTooLargeHolds(db: Db, cap: number, unstamped: number): Promise<{ repo: string; number: number; head: string }[]> {
+  const q = queryDb(db);
+  const rows = await q.all((q.k as any).selectFrom("main.opus_reviews as o")
+    .select(["o.repo", "o.number", "o.head_oid"])
+    .where("o.verdict", "=", "hold").where("o.model", "is", null)
+    .where((eb: any) => eb(eb.fn.coalesce("o.size_cap", eb.lit(unstamped)), "<", cap))
+    .where((eb: any) => openItem(eb, "o.repo", "o.number", { kind: "pr" }))
+    .where((eb: any) => eb("o.head_oid", "=", itemHead(eb, "o.repo", "o.number")))) as { repo: string; number: number; head_oid: string }[];
+  return rows.map((r) => ({ repo: r.repo, number: Number(r.number), head: r.head_oid }));
 }

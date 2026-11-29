@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { mainFixDue, runMainFix, setMainFixApproval, type MainFixDeps } from "../src/mainfix/index.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const at = (min: number) => new Date(Date.parse("2026-01-01T00:00:00Z") + min * 60_000).toISOString();
@@ -14,6 +15,7 @@ const CHECK = "gate / deploy";
 async function world() {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "mainfix-issue-")), "t.db"));
   await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: at(0), pipeline: 1 }));
+  await putRepos(db, { name: "app" });
   await setMainFixApproval(db, "op", "app", true);
   const w = { created: 0, create: "ok" as "ok" | "lost" | "refused" | "limited", onGithub: [] as { number: number; url: string; title: string; body: string; at: string }[], listed: 0, unreadable: false, now: at(1) };
   const deps: MainFixDeps = {

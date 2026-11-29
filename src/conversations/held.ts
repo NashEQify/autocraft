@@ -12,6 +12,7 @@ import { createIssue, IssueError, PACE_MAX_WAIT_MS, type Note, type Writer } fro
 import { CLAUDE_PROMPTS } from "../prompts/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { stillActs } from "../act/still.ts";
+import { rowRetryAt } from "../core/backoff.ts";
 import type { RefreshDeps } from "../preapproval/permissions.ts";
 import { roomFor } from "./queue.ts";
 import { systemBlock } from "./store.ts";
@@ -19,7 +20,7 @@ import type { Db } from "../db/index.ts";
 
 export type { HeldRow, HeldState, NewHeld };
 
-/** Refusals from GitHub before the row stops being tried; each failed try ends the Act job as failed, so the registered failure backoff spaces them. */
+/** Refusals from GitHub before the row stops being tried; after each one the row waits out its own backoff (heldRetryAt) while the Act job goes on with the others. */
 export const HELD_MAX_ATTEMPTS = 3;
 
 /** Held issues come from conversation cards, which always run on the conversation prompt's first model (as src/conversations/act.ts posts them). */
@@ -61,9 +62,16 @@ export function filingOutcome(h: Pick<HeldInput, "state" | "updated_at" | "filin
   return h.filingAudit.issue ? { state: "filed", ...h.filingAudit.issue } : null;
 }
 
-/** The held rows of the PRs of `repo` (all repos without one) that the Act step has to file or drop now, from one `loadDueHeld`. */
+/** When a held row that GitHub refused before is filed again (0: no refused try). Only a refusal leaves a `held` row with tries counted. */
+export const heldRetryAt = (h: Pick<HeldInput, "state" | "attempts" | "updated_at">): number => (h.state === "held" ? rowRetryAt(Number(h.attempts), h.updated_at) : 0);
+
+/** The held rows of the PRs of `repo` (all repos without one) that the Act step has to file or drop now, from one `loadDueHeld`. A row to file waits out its retry. */
 export function dueOf(due: { rows: HeldInput[] }, ms: number): HeldInput[] {
-  return due.rows.filter((h) => (h.state === "filing" ? filingOutcome(h, ms) !== null : heldVerdict(h) !== null));
+  return due.rows.filter((h) => {
+    if (h.state === "filing") return filingOutcome(h, ms) !== null;
+    const v = heldVerdict(h);
+    return v !== null && ("drop" in v || heldRetryAt(h) <= ms);
+  });
 }
 
 export async function dueHeld(db: Db, repo?: string, ms: number = Date.now()): Promise<HeldInput[]> {
@@ -85,9 +93,14 @@ export async function heldDue(db: Db, ms: number = Date.now()): Promise<{ repos:
   return { repos, sig: repos.size ? `held:${[...repos].map(([r, f]) => `${r}=${f ? 1 : 0}`).join(",")}` : "" };
 }
 
-/** When rows in `filing` become old enough for filingOutcome to settle them: the planner wakes then. */
+/** When rows in `filing` become old enough for filingOutcome to settle them, and when refused rows to file are tried again: the planner wakes then. */
 export async function filingWakes(db: Db, ms: number = Date.now()): Promise<number[]> {
-  return (await loadDueHeld(db, { now: new Date(ms) })).rows.filter((h) => h.state === "filing").map((h) => Date.parse(h.updated_at) + HELD_STUCK_MS).filter((t) => t > ms);
+  return (await loadDueHeld(db, { now: new Date(ms) })).rows
+    .map((h) => {
+      if (h.state === "filing") return Date.parse(h.updated_at) + HELD_STUCK_MS;
+      const v = heldVerdict(h);
+      return v && "file" in v ? heldRetryAt(h) : 0;
+    }).filter((t) => t > ms);
 }
 
 /** The PR's thread line (when it has a conversation): what became of the held issue. */
@@ -156,7 +169,7 @@ export async function fileHeldFollowups(db: Db, repo: string, deps: HeldDeps = {
       if (!(e instanceof IssueError) || !e.clear) { s.unknown++; break; }
       // The write pacing, a rate limit of GitHub's or a failure before the request: nothing was made and no try is counted. The job fails; the failure backoff ignores the pacing's message, so the next pass runs it again.
       if (e.later) {
-        await markHeld(db, [{ id: h.id, from: "filing", set: { state: "held", attempts: h.attempts } }]);
+        await markHeld(db, [{ id: h.id, from: "filing", set: { state: "held", attempts: h.attempts, updated_at: h.updated_at } }]);
         s.paced = reason;
         break;
       }

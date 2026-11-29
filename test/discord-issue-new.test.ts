@@ -24,6 +24,7 @@ import { installSearchCommands } from "../src/discord/search-commands.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { excluded } from "../src/db/kx.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "discord-issue-"));
@@ -109,8 +110,7 @@ const draftUrl = (b: EditBody): URL => new URL(rows(b).find((x) => x.label === "
 
 before(async () => {
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "photocraft" }, { name: "vectorcraft" }, { name: "secret" }]).onConflict((oc) => oc.doNothing()));
-  await db.run(db.k.insertInto("repos").values([{ name: "photocraft", owner: "storytold", visibility: "public" }, { name: "vectorcraft", owner: "storytold", visibility: "public" }, { name: "secret", owner: "storytold", visibility: "private" }])
-    .onConflict((oc) => oc.column("name").doUpdateSet(excluded(["visibility"]))));
+  await putRepos(db, [{ name: "photocraft", owner: "storytold", visibility: "public" }, { name: "vectorcraft", owner: "storytold", visibility: "public" }, { name: "secret", owner: "storytold", visibility: "private" }]);
   await db.run(db.k.insertInto("release_apps").values({ repo: "vectorcraft", name: "Vector Studio", stars: 0, updated_at: "2026-01-01" }));
   await db.run(db.k.insertInto("discord_channels").values({ channel_id: "c1", guild_id: "g1", guild_name: "G", name: "dev", watched: 1, default_repo: "photocraft" }));
   const recent = new Date().toISOString();

@@ -16,6 +16,7 @@ import { handleDispatch } from "../src/discord/store.ts";
 import { follow, resultAad, threadTarget } from "../src/discord/threads.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "discord-context-"));
@@ -65,7 +66,7 @@ const workflow = async (repo: string, number: number, state: string, rec: object
 before(async () => {
   for (const name of ["texturecraft", "photocraft"]) {
     await db.run(db.k.insertInto("tracked_repos").values([{ name }]).onConflict((oc) => oc.doNothing()));
-    await db.run(db.k.insertInto("repos").values([{ name, owner: "storytold", visibility: "public" }]).onConflict((oc) => oc.doNothing()));
+    await putRepos(db, [{ name, owner: "storytold", visibility: "public" }]);
     await db.run(db.k.insertInto("main.repo_permissions").values({ login: "nora", repo: name, permission: "write", checked_at: new Date().toISOString() }));
   }
   for (const [repo, n] of [["texturecraft", 850], ["texturecraft", 854], ["photocraft", 12], ["photocraft", 850]] as const) {

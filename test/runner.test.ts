@@ -9,6 +9,8 @@ import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
+import { watchRepoOwners } from "../src/repos.ts";
 import { rowid } from "../src/db/kx.ts";
 
 process.env.AUTOCRAFT_EXTRA_STEPS = fileURLToPath(new URL("./runner-steps.ts", import.meta.url));
@@ -33,6 +35,7 @@ const dir = mkdtempSync(join(SCRATCH, "runner-test-"));
 const dbFile = join(dir, "runner.db");
 const db = await connectDb(dbFile);
 await db.run(db.k.insertInto("tracked_repos").values({ name: "app", pipeline: 1 }).onConflict((oc) => oc.doNothing()));
+await putRepos(db, { name: "app" });
 await db.run(db.k.updateTable("tracked_repos").set({ pipeline: 1 }));
 const runner = new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 2000, log: () => {} });
 
@@ -95,6 +98,8 @@ describe("runner", () => {
     } finally {
       await pgRunner.stop();
       await pgDb.close();
+      // The process's repo owners are those of the database opened last: back to the shared one.
+      await watchRepoOwners(db);
       await new Promise((r) => server.close(r));
       for (const [k, v] of [["AUTOCRAFT_DB_URL", saved.url], ["AUTOCRAFT_DB", saved.db]] as const) {
         if (v === undefined) delete process.env[k];
@@ -169,6 +174,19 @@ describe("runner", () => {
     await db.run(db.k.updateTable("jobs").set({ state: "running" }).where("id", "=", id));
     await new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 2000, log: () => {} }).recover();
     assert.equal((await getJob(db, id)).error, RUNNER_STOPPED);
+  });
+
+  test("a graceful stop resumes a job at the resume cap that only waits for a Task Runner to take its queued call, and fails one whose call runs", async () => {
+    const mk = async (callState: string) => {
+      const id = Number((await db.get(db.k.insertInto("jobs").values({ step: "test-echo", params: "{}", requested_by: "boss", requested_at: new Date().toISOString(), state: "running", started_at: new Date().toISOString(), resumes: 12 }).returning("id")))!.id);
+      await db.run(db.k.insertInto("remote_calls").values({ job_id: id, step: "fixup", stage: 7, prompt_id: "fixup.patch", prompt_version: "v", tier: "top", effort: "high", asked_model: "opus", bundle: "{}", state: callState, items: "[]", repo: "app", since: 1, seen_at: 1, queued_since: 1, max_attempts: 2, timeout_ms: 1_200_000 }));
+      return id;
+    };
+    const waiting = await mk("queued"), running = await mk("leased");
+    assert.equal((await endJob(db, waiting, 143, null, null, true))?.state, "queued");
+    assert.equal((await db.get(db.k.selectFrom("jobs").select("resumes").where("id", "=", waiting)))!.resumes, 13);
+    assert.equal((await endJob(db, running, 143, null, null, true))?.state, "failed");
+    assert.equal((await getJob(db, running)).error, RUNNER_STOPPED);
   });
 
   test("a runner stop while a step writes lets the write finish, and the write it refuses is no failed item: the job resumes", async () => {

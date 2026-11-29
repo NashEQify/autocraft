@@ -2,7 +2,6 @@
 // message's guild, channel, id and time sealed with the key file. No text and no author id is kept; an author is
 // kept only as a keyed hash that serves a deletion request.
 import type { DiscordKeys, MessageRef } from "./keys.ts";
-import { DEFAULT_OWNER } from "../owners.ts";
 import { messageText, parseRefs, type ItemKey, type TextMessage, type TrackedRepo } from "./refs.ts";
 import type { Db } from "../db/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
@@ -22,7 +21,8 @@ export type DiscordMessage = {
 
 export const trackedRepos = async (db: Db): Promise<TrackedRepo[]> => {
   const [tracked, repos] = await db.together(() => Promise.all([loadTrackedRepos(db), loadRepos(db, { all: true })]));
-  return [...tracked.keys()].map((name) => ({ name, owner: repos.get(name)?.owner ?? DEFAULT_OWNER }));
+  // A tracked repo without a `repos` row has no owner, so the bot cannot file there or link to it.
+  return [...tracked.keys()].flatMap((name) => { const owner = repos.get(name)?.owner; return owner ? [{ name, owner }] : []; });
 };
 
 /** A channel is watched when the operators chose it, or it is a thread or forum post of a watched channel. */

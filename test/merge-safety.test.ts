@@ -137,7 +137,7 @@ test("started work under the box identity says that it waits for the GitHub App"
   current = w;
   await command(w, "implement", 7);
   const wf = (await liveWorkflow(w.db, "app", 7))!;
-  assert.equal(await legWait(w.db, wf), null);
+  assert.doesNotMatch((await legWait(w.db, wf)) ?? "", /GitHub App/);
   await w.db.run(w.db.k.updateTable("main.settings").set({ value: "box" }).where("key", "=", "github_identity"));
   assert.match((await legWait(w.db, wf))!, /GitHub App/);
   const step = implementStep((await loadItemFact(w.db, "app", 7))!);

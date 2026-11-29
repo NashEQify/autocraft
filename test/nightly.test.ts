@@ -10,6 +10,7 @@ import { nightlyDue, nightlyRepos, openNightlyIssue, runNightly, setSelection, r
 import { IssueError } from "../src/github/write.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 import { like } from "../src/db/kx.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
@@ -22,6 +23,7 @@ async function setup(repos: string[] = ["a"]) {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "nt-")), "t.db"));
   for (const r of repos) {
     await db.run(db.k.insertInto("tracked_repos").values({ name: r, added_by: "op", added_at: "2026-01-01T00:00:00Z", pipeline: 1 }));
+    await putRepos(db, { name: r });
     await db.run(db.k.insertInto("main_ci").values({ repo: r, head_sha: SHA, branch: "main", state: "green", failing: "[]", checks: "[]", first_seen_at: "2026-01-01T00:00:00Z", state_changed_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z" }));
   }
   const f: Fake = {

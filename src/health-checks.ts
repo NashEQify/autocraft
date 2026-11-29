@@ -1,8 +1,12 @@
 // Health checks computed from the database: one list read by the dashboard's warnings menu and by GET /healthz/checks.
 // Every check reads rows the runner, the sync and the build workers already write; none starts work or wakes the planner.
+import { standingInfraStops } from "./data/changes/index.ts";
+import { loadItems } from "./data/mirror/index.ts";
+import { itemPath } from "../web/src/lib/links.ts";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { stepTitle } from "./dash/api/trace.ts";
-import { slugOf } from "./owners.ts";
+import { itemsListPath, itemsPath } from "../web/src/lib/links.ts";
+import { knownOwner } from "./owners.ts";
 import { coverageSnapshot, githubIdentity } from "./github/identity.ts";
 import { readAppSecrets } from "./github/install-token.ts";
 import { FOREIGN_WARN_MS } from "./github/allowed-owners.ts";
@@ -62,7 +66,7 @@ export type Check = {
   /** The repo a check is about; viewers who cannot see the repo do not see the check. */
   repo?: string;
   /** Checks of one kind that /healthz/checks reports as one entry with counts, so no repo or environment name leaves the server. */
-  group?: "workers" | "sync-repos" | "deadlines" | "steps" | "workflows";
+  group?: "workers" | "sync-repos" | "deadlines" | "steps" | "workflows" | "freshness";
   /** Set on a job stopped for running past its step's limit: the step an operator acknowledges to clear it. */
   ackStep?: string;
   /** Set on a warning an operator clears by acknowledging it (other than deadline stops). */
@@ -206,6 +210,9 @@ async function syncCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
   return [ok("sync", "/pipeline")];
 }
 
+/** `owner/name` for a check's text; a repo without a known owner still gets its check, never a throw that fails every check. */
+const shownSlug = (repo: string): string => `${knownOwner(repo) ?? "(owner unknown)"}/${repo}`;
+
 async function syncRepoChecks({ f }: CheckCtx): Promise<Check[]> {
   const errors = f.repoErrors;
   const total = f.tracked.size;
@@ -213,7 +220,7 @@ async function syncRepoChecks({ f }: CheckCtx): Promise<Check[]> {
   const state: CheckState = errors.length * 2 > total ? "fail" : "warn";
   if (!errors.length) return [ok("sync-repos", "/repos", { group: "sync-repos", of: total })];
   return errors.map((e) => {
-    const slug = slugOf(e.repo);
+    const slug = shownSlug(e.repo);
     const why = e.kind === "not-found"
       ? `${slug} no longer resolves on GitHub (${e.moved_to ? `moved to ${e.moved_to}` : "moved, renamed or deleted"})`
       : e.kind === "forbidden" ? `${slug} cannot be read: GitHub denied access`
@@ -245,9 +252,27 @@ async function deadlineChecks({ f }: CheckCtx): Promise<Check[]> {
 async function workflowChecks({ f }: CheckCtx): Promise<Check[]> {
   if (!f.workflowFailures.length) return [ok("workflows", "/pipeline", { group: "workflows" })];
   return f.workflowFailures.map((w) => ({
-    id: `workflow:${w.ref}`, state: "warn", group: "workflows", repo: w.ref.slice(0, w.ref.lastIndexOf("#")), since: w.since, to: "/pipeline",
+    id: `workflow:${w.ref}`, state: "warn", group: "workflows", repo: w.ref.slice(0, w.ref.lastIndexOf("#")), since: w.since,
+    to: itemsListPath([{ repo: w.ref.slice(0, w.ref.lastIndexOf("#")), number: Number(w.ref.slice(w.ref.lastIndexOf("#") + 1)) }]),
     text: `The workflow of ${w.ref} cannot be checked: ${clip(w.error, 200)}`, brief: "An item's workflow cannot be checked",
   }) satisfies Check);
+}
+
+/**
+ * One check for the stall guard (src/workflow/stall-guard.ts): the live workflows and merge batches that no job, call or build moves and
+ * that wait for nothing known, also after a fresh re-plan. Each is a bug: it fails, with the count and the oldest.
+ */
+async function stallCheck({ f }: CheckCtx): Promise<Check[]> {
+  const list = f.stalls.filter((s) => s.stalledAt !== null);
+  if (!list.length) return [ok("stalls", "/pipeline", { count: 0 })];
+  const oldest = [...list].sort((a, b) => a.since.localeCompare(b.since))[0]!;
+  const name = oldest.kind === "batch" ? `merge batch #${oldest.batchId} of ${oldest.repo}` : `${oldest.repo}#${oldest.number}`;
+  const to = oldest.kind === "item" && oldest.number !== null ? itemsListPath([{ repo: oldest.repo, number: oldest.number }]) : "/pipeline";
+  return [{
+    id: "stalls", state: "fail", count: list.length, since: oldest.since, to,
+    text: `${list.length} stalled (no step can run and nothing they wait for is known); the oldest is ${name}, since ${oldest.since.slice(11, 16)} UTC`,
+    brief: "Some items are stalled",
+  }];
 }
 
 /** Rows read per pass: the jobs table is large, so only the newest ids are looked at. */
@@ -303,17 +328,35 @@ async function stepStalledChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
   return out;
 }
 
+/**
+ * The item states the planner derives in shadow: items that derive to no state (Stalled), items with an invariant flag beside their
+ * state, Working items past their state's or their step's deadline (Delayed), open tracked items with no row, and state changes the
+ * table does not allow. A warning while nothing decides on the states; `autocraft-server status faults` lists them.
+ */
+async function itemStatusCheck({ f }: CheckCtx): Promise<Check[]> {
+  const s = f.itemStatus;
+  const n = s.stalled + s.flagged + s.delayed + s.missing + s.disallowed;
+  if (n === 0) return [ok("item-status", "/items", { of: s.rows })];
+  const count = (k: number, one: string, many: string) => (k ? `${k} ${k === 1 ? one : many}` : null);
+  const parts = [
+    count(s.stalled, "item is stalled", "items are stalled"), count(s.flagged, "item breaks an invariant", "items break an invariant"),
+    count(s.delayed, "item is delayed", "items are delayed"), count(s.missing, "open item has no state", "open items have no state"),
+    count(s.disallowed, "state change is not in the table", "state changes are not in the table"),
+  ].filter(Boolean);
+  return [{ id: "item-status", state: "warn", text: `Item states (shadow): ${parts.join("; ")}`, brief: "Some items have no known way forward", since: s.oldest, count: n, of: s.rows, to: "/items" }];
+}
+
 /** Open items that nothing will move and nobody is asked about (fail), or that have not changed for days (warn). Read from the result the runner stores after planner passes. */
 async function livenessCheck({ f }: CheckCtx): Promise<Check[]> {
   const l = f.liveness;
-  if (!l || (l.stuck === 0 && l.long === 0)) return [ok("liveness", "/stuck", { of: l?.open })];
+  if (!l || (l.stuck === 0 && l.long === 0)) return [ok("liveness", itemsPath("is:stuck"), { of: l?.open })];
   const oldest = (v: string) => l.items.filter((i) => i.verdict === v).map((i) => i.since).sort()[0] ?? null;
   if (l.stuck > 0) {
     const text = `${l.stuck} open item${l.stuck === 1 ? " is" : "s are"} stuck: nothing is due and nobody is asked${l.long ? `; ${l.long} more unchanged for days` : ""}`;
-    return [{ id: "liveness", state: "fail", text, brief: "Some items are stuck", since: oldest("stuck"), count: l.stuck, of: l.open, to: "/stuck" }];
+    return [{ id: "liveness", state: "fail", text, brief: "Some items are stuck", since: oldest("stuck"), count: l.stuck, of: l.open, to: itemsPath("is:stuck") }];
   }
   const text = `${l.long} open item${l.long === 1 ? " has" : "s have"} not changed for days`;
-  return [{ id: "liveness", state: "warn", text, brief: "Some items have not moved for days", since: oldest("long"), count: l.long, of: l.open, to: "/stuck" }];
+  return [{ id: "liveness", state: "warn", text, brief: "Some items have not moved for days", since: oldest("long"), count: l.long, of: l.open, to: itemsPath("is:stale") }];
 }
 
 /** Under the GitHub App identity: the app's keys must be readable (fail), and every tracked repo should be in its installation (warn). Nothing is listed under the box account. */
@@ -426,10 +469,10 @@ async function remoteStarvedCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
 async function remoteManualCheck({ f }: CheckCtx): Promise<Check[]> {
   const r = f.runner;
   if (!r) return [];
-  if (!r.ready || r.manualOnly < r.ready) return [ok("remote-manual", "/model-queue")];
+  if (!r.ready || r.manualOnly < r.ready) return [ok("remote-manual", "/agents?state=waiting")];
   const q = r.queued;
-  if (!q.total || q.oldestMs === null) return [ok("remote-manual", "/model-queue")];
-  return [{ id: "remote-manual", state: "warn", count: q.total, since: new Date(q.oldestMs).toISOString(), to: "/model-queue",
+  if (!q.total || q.oldestMs === null) return [ok("remote-manual", "/agents?state=waiting")];
+  return [{ id: "remote-manual", state: "warn", count: q.total, since: new Date(q.oldestMs).toISOString(), to: "/agents?state=waiting",
     text: `${q.total} model call${q.total === 1 ? " has" : "s have"} waited over ${minutes(THRESHOLDS.remoteQueuedMs)} while every ready Task Runner is Manual only`,
     brief: "Model calls wait for a pick: every ready Task Runner is Manual only" }];
 }
@@ -443,9 +486,9 @@ async function remoteNoTakerCheck({ f }: CheckCtx): Promise<Check[]> {
   const r = f.runner;
   if (!r) return [];
   const rows = r.noTakerRepos;
-  if (!rows.length) return [ok("remote-no-taker", "/model-queue")];
+  if (!rows.length) return [ok("remote-no-taker", "/agents?state=waiting")];
   const n = rows.length;
-  return [{ id: "remote-no-taker", state: "warn", count: n, since: new Date(Math.min(...rows.map((x) => x.since))).toISOString(), to: "/model-queue",
+  return [{ id: "remote-no-taker", state: "warn", count: n, since: new Date(Math.min(...rows.map((x) => x.since))).toISOString(), to: "/agents?state=waiting",
     text: `No ready Task Runner has been able to take calls on ${clip(rows.map((x) => x.repo).join(", "), 120)} for over ${minutes(NO_TAKER_MS)}: their model work waits`,
     brief: "Some repos have no Task Runner that may take their model calls" }];
 }
@@ -481,7 +524,7 @@ export async function interactiveTakers(db: Db, nowMs: number): Promise<{ applie
  * past THRESHOLDS.interactiveWaitMs (claims failing although a taker looks ready). The text names no login.
  */
 async function interactiveNoTakerCheck({ db, nowMs, f }: CheckCtx): Promise<Check[]> {
-  const id = "interactive-no-taker", to = "/model-queue";
+  const id = "interactive-no-taker", to = "/agents?state=waiting";
   if (!f.takers || !f.runner) return [ok(id, to)];
   const t = await takersOf(db, f.takers, nowMs);
   if (!t.ready) return [{ id, state: "warn", to, since: null, text: `No Task Runner takes Discord calls: ${t.why}`, brief: "No Task Runner takes Discord calls" }];
@@ -493,7 +536,52 @@ async function interactiveNoTakerCheck({ db, nowMs, f }: CheckCtx): Promise<Chec
 }
 
 /** Every check, in the order the lists show them. */
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, workflowChecks, stepStalledChecks, livenessCheck, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck];
+/** Reads a repo needs in the window before the freshness check judges it. */
+const FRESHNESS_MIN_READS = 3;
+
+/**
+ * A repo where the merge step could not read, on most of its direct merges over the last day, whether a PR's CI still holds on the default
+ * branch (src/merge/fresh.ts): those PRs merge on their CI as it is, so the rule is not working there.
+ */
+async function freshnessCheck({ f }: CheckCtx): Promise<Check[]> {
+  const byRepo = new Map<string, { reads: number; unknown: number; since: string | null; why: string | null }>();
+  for (const r of f.freshness) {
+    const repo = r.target?.slice(0, r.target.lastIndexOf("#"));
+    if (!repo) continue;
+    let d: { result?: unknown; reason?: unknown } = {};
+    try { d = JSON.parse(r.details ?? "{}") as typeof d; } catch { /* a row that does not parse counts as a read */ }
+    const e = byRepo.get(repo) ?? { reads: 0, unknown: 0, since: null, why: null };
+    e.reads++;
+    if (d.result === "unknown") {
+      e.unknown++;
+      if (e.since === null || r.at < e.since) e.since = r.at;
+      if (typeof d.reason === "string") e.why = d.reason;
+    }
+    byRepo.set(repo, e);
+  }
+  const bad = [...byRepo].filter(([, e]) => e.reads >= FRESHNESS_MIN_READS && e.unknown * 2 > e.reads);
+  if (!bad.length) return [ok("freshness", "/pipeline", { group: "freshness" })];
+  return bad.map(([repo, e]) => ({
+    id: `freshness:${repo}`, state: "warn", group: "freshness", repo, since: e.since, count: e.unknown, to: "/pipeline",
+    text: `${shownSlug(repo)}: on ${e.unknown} of ${e.reads} merges in the last day AutoCraft could not read whether the PR's CI still held on the default branch, and merged on its CI as it was${e.why ? ` (${clip(e.why, 160)})` : ""}`,
+    brief: "A repo's merges cannot check that their CI is current",
+  }) satisfies Check);
+}
+
+/** Fix-ups, conflict merges and CI fixes stopped at their item's head because the infrastructure kept failing there (INFRA_STOP): they ask no maintainer, so operators see them here. */
+async function infraStopsCheck({ db }: CheckCtx): Promise<Check[]> {
+  const stops = await standingInfraStops(db);
+  const heads = stops.length ? await loadItems(db, stops.map((s) => ({ repo: s.repo, number: s.number })), "pr") : new Map();
+  const now = stops.filter((s) => (heads.get(`${s.repo}#${s.number}`) as { head_oid?: string | null } | undefined)?.head_oid === s.head);
+  if (!now.length) return [ok("infra-stops", "/pipeline", { group: "steps" })];
+  return now.map((s) => ({
+    id: `infra-stop:${s.repo}#${s.number}`, state: "warn", group: "steps", repo: s.repo, since: s.at, to: itemPath(s.repo, s.number),
+    text: `${shownSlug(s.repo)}#${s.number}: AutoCraft stopped its work at this head: ${clip(s.reason, 200)}. A deploy or a person's go-on command runs it once more`,
+    brief: "An item's work stopped because the infrastructure kept failing",
+  }) satisfies Check);
+}
+
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, workflowChecks, stallCheck, stepStalledChecks, livenessCheck, itemStatusCheck, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, freshnessCheck, infraStopsCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({

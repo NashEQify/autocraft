@@ -2,7 +2,7 @@
 
 CREATE TABLE IF NOT EXISTS repos (
   name TEXT PRIMARY KEY,              -- "photocraft"; unique across owners
-  owner TEXT NOT NULL DEFAULT 'storytold', -- GitHub org or user
+  owner TEXT NOT NULL,                -- GitHub org or user; every row names one
   visibility TEXT,
   default_branch TEXT,
   open_prs INTEGER,
@@ -637,7 +637,7 @@ CREATE TABLE IF NOT EXISTS github_commands (
   github_id INTEGER NOT NULL,         -- the commenter's numeric GitHub id
   created_at TEXT NOT NULL,           -- the comment's creation time on GitHub: the PR head is pinned to this moment
   requested_at TEXT NOT NULL,         -- when the delivery arrived
-  state TEXT NOT NULL,                -- queued | done | refused | ignored (no answer) | expired
+  state TEXT NOT NULL,                -- queued | done | refused | ignored (no answer) | expired | asked (an ask waits for Opus's answer)
   result TEXT,                        -- what the answer says
   done_at TEXT,
   tried_at TEXT,                      -- the last try that waited on GitHub (a re-read or a read that failed); the next one waits a minute
@@ -647,7 +647,8 @@ CREATE TABLE IF NOT EXISTS github_commands (
   ref_repo TEXT,                      -- autorepin: the repository of the pull request it names, as written (`owner/name` or `name`); null with ref_number: autorepin off
   ref_number INTEGER,
   ref_branch TEXT,                    -- autorepin `via <branch>`: the dependency's branch to pin from; null: its default branch
-  parsed TEXT                         -- answer (maintainer workflow repos): JSON Parsed (src/workflow/types.ts); null for the other commands
+  parsed TEXT,                        -- answer (maintainer workflow repos): JSON Parsed (src/workflow/types.ts); null for the other commands
+  model TEXT                          -- an answered question: the model that wrote the answer, named in the post's note line; null for template text
 );
 CREATE INDEX IF NOT EXISTS github_commands_state ON github_commands(state, reply);
 -- Autorepin (src/repin): once the pull request `ref_repo#ref_number` is merged, the pull request `repo#number` gets a commit that
@@ -734,6 +735,7 @@ CREATE TABLE IF NOT EXISTS opus_reviews (
   -- public_review (added column): JSON {summary, points}, the text posted on the PR; NULL when the reply had none
   -- base_ref (added column): the base branch the reviewed diff was computed against; NULL for reviews stored before it was recorded
   -- workflow (added column): for an item on the maintainer workflow, JSON {outside_purpose: {lines, note} | null, recommendation: string | null}
+  -- size_cap (added column): on a too-large hold (model NULL), the diff size cap in characters it was made under
   PRIMARY KEY (repo, number, head_oid)
 );
 
@@ -1207,12 +1209,13 @@ CREATE TABLE IF NOT EXISTS workspaces (
   volume_fresh INTEGER NOT NULL DEFAULT 0, -- 1: the volume was made empty for the current start, so seeding fills it
   resume_tries INTEGER NOT NULL DEFAULT 0, -- resumes that failed since the workspace was last ready
   checkpoint_error TEXT,              -- why the last checkpoint failed; while set, the volume holds work no checkpoint has
-  restored TEXT,                      -- how the last resume brought the tree back: kept | checkpoint <checkpoint_at> | empty
+  restored TEXT,                      -- how the tree last came back: kept | checkpoint <checkpoint_at> | empty (a resume); reseed | patch (a fix session)
   restored_at TEXT,
   layout INTEGER NOT NULL DEFAULT 1,  -- 1: checkout /work/src, CARGO_HOME /work/cargo; 2: the CI paths (src/build/workspace-layout.ts)
   prepared TEXT,                      -- layout 2: JSON WorkspacePrepared, the CI gate's env at the base commit
   warm TEXT,                          -- layout 2: JSON WorkspaceWarm, how the current volume's target started
-  warm_commit TEXT                    -- the warm version the target was copied from; null when it started cold
+  warm_commit TEXT,                   -- the warm version the target was copied from; null when it started cold
+  fail_kind TEXT                      -- failed: capacity (its pod was never scheduled: no node had room or the quota was used); null for any other failure
 );
 CREATE INDEX IF NOT EXISTS workspaces_env ON workspaces(env_id, state);
 
@@ -1237,7 +1240,7 @@ CREATE INDEX IF NOT EXISTS workspace_calls_ws ON workspace_calls(workspace_id, i
 -- `prompt` is operator text: it goes only into the session's model call, never into job params or logs.
 CREATE TABLE IF NOT EXISTS workspace_sessions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  kind TEXT,                          -- what the session is for: try (an operator's test session)
+  kind TEXT,                          -- what the session is for: try (an operator's test session) | implement | fix | security-fix | main-fix
   repo TEXT NOT NULL,
   base_sha TEXT NOT NULL,
   item INTEGER NOT NULL,              -- the issue or PR in repo the session works for
@@ -1349,7 +1352,8 @@ CREATE TABLE IF NOT EXISTS verifications (
   note TEXT,                          -- on a pass: what the result does not show
   created_at TEXT NOT NULL,
   finished_at TEXT,
-  inconclusive INTEGER NOT NULL DEFAULT 0, -- 1 on a regression pass whose base result does not show the regression (src/verify/results.ts verdictOf)
+  inconclusive INTEGER NOT NULL DEFAULT 0, -- 1 on a regression pass whose base result does not show the regression
+  -- errors (added column): runs at this head made over an errored verification (AutoCraft's retries of an error)
   PRIMARY KEY (repo, number, head_sha)
 );
 CREATE INDEX IF NOT EXISTS verifications_state ON verifications(state);
@@ -1406,9 +1410,10 @@ CREATE TABLE IF NOT EXISTS item_priority (
   PRIMARY KEY (repo, number)
 );
 CREATE INDEX IF NOT EXISTS item_priority_score ON item_priority(score);
--- An unsure Jev answer of a Jev step with a Haiku fallback whose Haiku tier did not answer (src/agents/step.ts runTiered):
--- the next pass reuses it while the Jev request (input_hash: sha256 of its body) is unchanged, instead of asking Jev again.
--- answer: the step's parsed value as JSON. Not a result: the step stores nothing until the fallback answers.
+-- A Jev answer of a Jev step with a Haiku fallback (src/agents/step.ts runTiered), kept from the moment Jev gives it until the
+-- pass settles its item, and after the pass when Jev was unsure and the Haiku tier did not answer: a resumed job or the next
+-- pass reuses it while the Jev request (input_hash: sha256 of its body) is unchanged, instead of asking Jev again.
+-- answer: the step's parsed value as JSON. Not a result: the step stores nothing until the item is settled.
 CREATE TABLE IF NOT EXISTS jev_unsure (
   prompt_id TEXT NOT NULL,
   ref TEXT NOT NULL,
@@ -1510,6 +1515,49 @@ CREATE TABLE IF NOT EXISTS implementation_rounds (
 CREATE INDEX IF NOT EXISTS implementation_rounds_of ON implementation_rounds(implementation_id, id);
 INSERT OR IGNORE INTO stage_limits (step, per_day) VALUES ('implement', NULL);
 
+-- Fix sessions (src/fixsession): one model session per PR (kind pr) or security finding (kind security), kept in the item's
+-- workspace and continued turn by turn by the fix-up, CI fix, conflict and security fix steps. One live session per item.
+CREATE TABLE IF NOT EXISTS fix_sessions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL,                 -- pr | security | mainfix
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,            -- the PR, the security finding, or 0 for a mainfix session (the default branch)
+  workspace_id INTEGER,
+  head TEXT,                          -- the commit the workspace's base holds: the PR head, a merge commit or a pinned sha
+  last_call_id INTEGER,               -- remote_calls.id of the turn the next follow-up continues
+  model TEXT,
+  turns INTEGER NOT NULL DEFAULT 0,   -- turns sent on the session
+  cost_usd REAL NOT NULL DEFAULT 0,
+  state TEXT NOT NULL DEFAULT 'live', -- live | ended
+  end_reason TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  ended_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS fix_sessions_live ON fix_sessions(kind, repo, number) WHERE state = 'live';
+-- The turns of a fix session: one model call each, written in the transaction that queues the call.
+CREATE TABLE IF NOT EXISTS fix_session_turns (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id INTEGER NOT NULL,
+  step TEXT NOT NULL,                 -- fixup | maintainer | cifix | conflict | security | main-fix
+  purpose TEXT NOT NULL,              -- start | step | findings | lint | undo | report | fresh
+  head TEXT,                          -- the commit the turn's workspace base held
+  call_id INTEGER,                    -- remote_calls.id
+  parent_id INTEGER,                  -- the call a follow-up continues
+  outcome TEXT NOT NULL DEFAULT 'queued', -- queued | done | failed | unclaimed | withdrawn
+  report TEXT,                        -- JSON: the session's report
+  error TEXT,
+  turns INTEGER,                      -- the call's model turns
+  cost_usd REAL,
+  tool_calls INTEGER,
+  shell_ms INTEGER,
+  diff_hash TEXT,                     -- of the diff collected from the workspace after the turn
+  created_at TEXT NOT NULL,
+  settled_at TEXT,
+  quiet INTEGER NOT NULL DEFAULT 0    -- 1: the turn's task was a quiet one (a security fix not yet published)
+);
+CREATE INDEX IF NOT EXISTS fix_session_turns_of ON fix_session_turns(session_id, id);
+
 -- Work rank of an open item (src/rank): level, type, size and reach in one sortable integer, recomputed
 -- by the rank step from stored results, without a model. breakdown is JSON with each part.
 CREATE TABLE IF NOT EXISTS item_rank (
@@ -1560,7 +1608,12 @@ CREATE TABLE IF NOT EXISTS merge_batches (
   build_state TEXT,                   -- batch-build feature: NULL (not built) | pending | passed | failed | skipped
   build_tries INTEGER NOT NULL DEFAULT 0, -- build tasks queued for the batch
   ci_reruns INTEGER NOT NULL DEFAULT 0, -- failed runs of the batch PR rerun (once, when no PR was traced)
-  ci_rerun_at TEXT                    -- when that rerun was asked for
+  ci_rerun_at TEXT,                   -- when that rerun was asked for
+  opened_at TEXT,                     -- when the first batch PR of its lineage opened (upstream CI started); a rebuild carries its parent's
+  topped_up INTEGER NOT NULL DEFAULT 0, -- 1: a top-up or a rebuild of one, so the lineage takes no other
+  below_id INTEGER,                   -- merge train: the car this batch is built on (its tip is base_sha); null: built on the default branch
+  root_sha TEXT,                      -- the default branch head under the train's bottom car; null: base_sha
+  side INTEGER NOT NULL DEFAULT 0     -- 1: a split half or a traced PR's test, built beside the train; nothing is built on it
 );
 CREATE INDEX IF NOT EXISTS merge_batches_repo ON merge_batches(repo, state);
 CREATE TABLE IF NOT EXISTS merge_batch_prs (
@@ -1570,6 +1623,19 @@ CREATE TABLE IF NOT EXISTS merge_batch_prs (
   PRIMARY KEY (batch_id, number)
 );
 CREATE INDEX IF NOT EXISTS merge_batch_prs_pr ON merge_batch_prs(number, head_oid);
+-- Tries at combining a PR with the overlapping PRs merged before it in an integration batch (src/merge/overlap.ts): the real
+-- failures at its head. Two of them and the PR lands on its own, after the PRs it overlaps (src/core/decide.ts overlapHolds).
+CREATE TABLE IF NOT EXISTS overlap_tries (
+  repo TEXT NOT NULL, number INTEGER NOT NULL,
+  head TEXT NOT NULL,                 -- the PR head the batch merged
+  failures INTEGER NOT NULL DEFAULT 0,
+  reason TEXT,                        -- why the last try failed (public-safe, one line)
+  changed INTEGER NOT NULL DEFAULT 0, -- lines of the PR's own diff the last combination that worked changed (or, for a PR before it in the batch, lines of this PR's diff it changed): its merge is reviewed after it lands
+  onto_tree TEXT,                     -- the tree the last combination that worked merged the head onto; NULL when none worked
+  tree TEXT,                          -- that combination's resolved tree: a rebuild onto the same tree reuses it without a new fix session
+  at TEXT NOT NULL,
+  PRIMARY KEY (repo, number, head)
+);
 
 -- The PR status comment of each PR (src/prstatus): one comment, edited in place when the status line changes.
 CREATE TABLE IF NOT EXISTS pr_status_comments (
@@ -1745,7 +1811,7 @@ CREATE TABLE IF NOT EXISTS conversation_turns (
   repo TEXT NOT NULL,
   number INTEGER NOT NULL,
   kind TEXT NOT NULL,                 -- operator | maintainer | opus | system
-  login TEXT NOT NULL,                -- the writer's login, 'opus' or 'system'
+  login TEXT NOT NULL,                -- the writer's login, 'opus', 'system', or 'item-update' for a system turn that says what changed in the item
   at TEXT NOT NULL,
   body TEXT NOT NULL,
   block TEXT NOT NULL,
@@ -1756,6 +1822,7 @@ CREATE TABLE IF NOT EXISTS conversation_turns (
   claim TEXT,                         -- answering: token of the run that holds the message
   claimed_at TEXT,
   progress TEXT                       -- answering: JSON array of the last few progress lines, newest last
+  -- Added in src/db.ts, after conversation_id: ended_at (operator and maintainer turns: when the turn was answered or failed).
 );
 CREATE INDEX IF NOT EXISTS conversation_turns_item ON conversation_turns(repo, number, id);
 CREATE INDEX IF NOT EXISTS conversation_turns_at ON conversation_turns(at);
@@ -1893,6 +1960,29 @@ CREATE TABLE IF NOT EXISTS area_lists (
   PRIMARY KEY (repo, version)
 );
 
+-- Revisions of the model prompts (src/data/prompts). scope 'base' is the instance-wide prompt; a repo name with prompt_id
+-- 'repo.guidance' is that repo's guidance. A prompt without rows runs its code default (its implicit revision 1); the first
+-- save writes revision 1 (kind release, follows 1) and revision 2 together. One row per prompt and scope is active.
+CREATE TABLE IF NOT EXISTS prompt_revisions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  prompt_id TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  rev INTEGER NOT NULL,
+  kind TEXT NOT NULL,                 -- release | edit | rollback | use-release
+  body TEXT NOT NULL,                 -- Claude: the template text with lock markers; Jev: JSON {questions: {key: {instructions, criteria?}}}; guidance: markdown ('' = none)
+  version TEXT NOT NULL,              -- hash of the text that runs (markers stripped): what prompt_version records
+  default_hash TEXT,                  -- version of the code default the revision was made against
+  follows INTEGER NOT NULL DEFAULT 0, -- 1: the release default; the running code's own text runs
+  from_rev INTEGER,                   -- a rollback: the revision it copies
+  active INTEGER NOT NULL DEFAULT 0,
+  author TEXT NOT NULL,
+  at TEXT NOT NULL,
+  note TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS prompt_revisions_rev ON prompt_revisions(prompt_id, scope, rev);
+CREATE UNIQUE INDEX IF NOT EXISTS prompt_revisions_active ON prompt_revisions(prompt_id, scope) WHERE active = 1;
+CREATE INDEX IF NOT EXISTS prompt_revisions_version ON prompt_revisions(prompt_id, version);
+
 -- The area of each item. area NULL with a list_version means "none of these" was the answer for that version.
 -- A row whose area survived a list change moves to the new version; a NULL row stays on the version it was asked against.
 CREATE TABLE IF NOT EXISTS item_areas (
@@ -2012,14 +2102,61 @@ CREATE TABLE IF NOT EXISTS main_ci (
 );
 CREATE INDEX IF NOT EXISTS main_ci_repo_time ON main_ci(repo, committed_at);
 
+-- The failing tests and locations of a red default-branch head, per failed check, from its failure logs (src/mainci/no-new.ts).
+-- One row per head, read once by the first comparison against it. state: read | unread (a log could not be read yet; the next
+-- comparison reads it again) | gone (GitHub no longer serves a log: every comparison against it counts as new).
+-- keys: JSON {check: {steps: [{step, keys}], tests, summary, bad, startedAt}} (src/mainci/no-new.ts CheckFailures); a key is
+-- `test <name>` for each test that panicked, else `<file>:<line>`.
+CREATE TABLE IF NOT EXISTS main_ci_failures (
+  repo TEXT NOT NULL,
+  head_sha TEXT NOT NULL,
+  state TEXT NOT NULL,
+  keys TEXT NOT NULL,
+  reason TEXT,                        -- one line: why it is unread
+  read_at TEXT NOT NULL,
+  PRIMARY KEY (repo, head_sha)
+);
+
+-- A PR head's failing required checks compared with the default branch's at its red settled head (main_head), src/mainci/no-new.ts.
+-- One row per PR head; a later main head, or a failing check outside `failing`, replaces it. state: not-new (every failing check fails
+-- on main in the same steps with no failing test or location main's does not have: CI counts as passing) | new (some failure is not
+-- main's) | unread (a log of either side could not be read yet; read again after 5, 15, 60 minutes, then hourly) | unparsed (a step
+-- named no test or location, a step or check name did not match main's, a test binary died where main's did not, a log was over the
+-- limit, or stayed unreadable for a day:
+-- counts as new) | early (a failing check's workflow run is a rerun or was created before main's head turned red, so it ran on an
+-- older merge commit: counts as new, final for the head). checks: JSON [name] of the failing checks found not new (on a new row too: the CI fix leaves them alone).
+-- failing: JSON [name] of the failing checks the row judged.
+CREATE TABLE IF NOT EXISTS ci_vs_main (
+  repo TEXT NOT NULL, number INTEGER NOT NULL,
+  head TEXT NOT NULL,
+  main_head TEXT NOT NULL,
+  state TEXT NOT NULL,
+  checks TEXT NOT NULL,
+  failing TEXT NOT NULL,
+  reason TEXT,                        -- one line, public-safe
+  reads INTEGER NOT NULL,             -- reads of this head against main_head
+  first_at TEXT NOT NULL,
+  read_at TEXT NOT NULL,
+  PRIMARY KEY (repo, number, head)
+);
+
 -- Red default branches (src/mainfix): one row per (repo, head, failing gate check), written once the check is sorted.
 -- verdict: flaky | infra | code (Haiku, from the failed step's log).
--- state: rerun-requested (flaky: the failed jobs were rerun, written before the call) | rerun-passed (the head turned green) |
+-- state: rerun-requested (flaky: the failed jobs were rerun, written before the call; `tries` counts the requests GitHub refused
+--   since the last one it took, and a reason starting "the rerun was held back" one held back here; either is asked again after 5,
+--   15, 60 minutes, then hourly, and the third refusal by GitHub makes the row needs-fix) | rerun-passed (the head turned green) |
 --   issue-opening (infra: written before the issue is created) | issue-opened (issue_number; later red heads of the streak share it) |
 --   issue-failed (infra: GitHub refused the issue) | asked, declined (infra: rows of an earlier question) |
 --   needs-fix (code, or red again after a rerun: waits for the fix PR step) | nothing-to-do (nothing readable to act on, or main is
 --   green again, or an open PR already covers the failure: `#N` in the reason) | pr-opened (our fix PR: pr_number, pr_url) |
---   fix-failed (no fix PR could be made: reason; a person takes over). One attempt per row.
+--   fix-failed (no fix PR could be made: reason; a person takes over) | unread (check "(none)": the head's failure log could not be
+--   read yet; each read writes updated_at; read again once per main CI poll interval for an hour, then hourly, while the head is the
+--   repo's newest and red; not a classification; at a classified head it holds a fix PR's re-read that found no log, timed the same) |
+--   unreadable (check "(none)": the log can never be read (gone from GitHub, no job of the check) or was not readable for a day;
+--   reason shown on the Main CI page; a person takes over) | unclassified (check "(none)": `tries` model replies sorted none of the
+--   failed checks, the third makes the row nothing-to-do, asked again 5 minutes after the last; classification calls that ended without
+--   a reply are no try, counted in the reason ("N calls without a reply in a row") and asked again after 5, 15, 60 minutes, then hourly).
+--   A "(none)" row that changes state starts again (created_at) and keeps its tries. One attempt per row.
 CREATE TABLE IF NOT EXISTS main_fixes (
   repo TEXT NOT NULL,
   head_sha TEXT NOT NULL,
@@ -2034,7 +2171,8 @@ CREATE TABLE IF NOT EXISTS main_fixes (
   issue_number INTEGER,
   pr_number INTEGER,                  -- the fix PR
   pr_url TEXT,
-  -- state linting: the one model patch of the head's rows (patch, files JSON, lint_task, lint_round, lint_state pending | requeued) waits for its lint task
+  -- state linting: the one model patch of the head's rows (patch, files JSON, lint_task, lint_round, lint_state pending | requeued) waits for its lint task;
+  -- session_turn: the fix session turn (fix_session_turns.id) that wrote it, whose session gets the lint findings
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   PRIMARY KEY (repo, head_sha, "check")
@@ -2053,6 +2191,7 @@ CREATE TABLE IF NOT EXISTS premerge_reviews (
   searched TEXT,
   error TEXT,
   tries INTEGER NOT NULL DEFAULT 0,
+  -- lost (added column): calls in a row at this head that ended without a reply; they use no try
   PRIMARY KEY (repo, number, head_oid)
 );
 
@@ -2255,6 +2394,45 @@ CREATE TABLE IF NOT EXISTS liveness_items (
   checked_at TEXT NOT NULL,
   PRIMARY KEY (repo, number)
 ) WITHOUT ROWID;
+-- The item state machine (src/core/status): one row per item of the plan cache, derived by the planner beside item_plans in shadow;
+-- nothing decides on it yet. `label` is what a person reads, `state` the machine state under it. `key` names the condition `since`
+-- counts from; `deadline_at` is when the state must have moved, `progress_at` when the Working step (due since `step_since` at
+-- `head`) must have finished; both null for parked and terminal states.
+CREATE TABLE IF NOT EXISTS item_status (
+  repo TEXT NOT NULL, number INTEGER NOT NULL,
+  kind TEXT NOT NULL,                 -- pr | issue
+  head TEXT,
+  state TEXT NOT NULL,                -- src/core/status/states.ts STATE_KINDS
+  label TEXT NOT NULL,                -- src/core/status/states.ts LABELS
+  step TEXT,
+  on_class TEXT, holder TEXT,         -- queued: capacity | timer | breaker | none, and a reference to what holds it (job:<id>, until:<time>, wait:<code>, ...)
+  executor TEXT, executor_id INTEGER, -- running: job | call | car | leg, and its id when it has one
+  external TEXT, external_ref TEXT,   -- external: ci | github-data | item, and the item waited for
+  scope TEXT,                         -- held: item | repo | step | instance
+  owner TEXT,                         -- who acts next: autocraft | external | author | maintainers | holder
+  who TEXT,                           -- held, backlog: who set it; asking: the logins the question names, when any
+  delivered TEXT,                     -- asking: inbox | filter | line
+  wait_code TEXT,
+  flags TEXT, flag_detail TEXT,       -- invariants that failed beside the state (src/core/status/derive.ts INVARIANTS), and their evidence
+  detail TEXT,                        -- the wait or refusal in words
+  background TEXT,                    -- triage or bookkeeping that runs beside the main state
+  key TEXT NOT NULL,
+  since TEXT NOT NULL,
+  step_since TEXT,
+  deadline_at TEXT,
+  progress_at TEXT,
+  PRIMARY KEY (repo, number)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS item_status_state ON item_status(state, since);
+-- The state changes the planner saw per day (src/data/planner/status.ts diffItemStatus): `allowed` 0 for a move the state table does not
+-- allow (src/core/status/states.ts allowedMove), with the last item seen making it.
+CREATE TABLE IF NOT EXISTS item_status_moves (
+  day TEXT NOT NULL, from_state TEXT NOT NULL, to_state TEXT NOT NULL,
+  allowed INTEGER NOT NULL,
+  n INTEGER NOT NULL,
+  last_ref TEXT NOT NULL, last_at TEXT NOT NULL,
+  PRIMARY KEY (day, from_state, to_state)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS job_items (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   job_id INTEGER NOT NULL,
@@ -2373,7 +2551,7 @@ CREATE TABLE IF NOT EXISTS operator_fixups (
 CREATE INDEX IF NOT EXISTS operator_fixups_item ON operator_fixups(repo, number, from_head);
 
 -- Pre-approved merges (src/preapproval): an operator's merge approval given ahead of a fix-up. state: fixup | review | ci | queued |
--- merged | asked | cancelled | failed (see Preapproval in web/src/api/types.ts). head is the pushed commit; fix_id the operator_fixups row.
+-- merged | asked | cancelled | failed | parked (see Preapproval in web/src/api/types.ts). head is the pushed commit; fix_id the operator_fixups row.
 CREATE TABLE IF NOT EXISTS preapprovals (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   repo TEXT NOT NULL, number INTEGER NOT NULL,
@@ -2420,7 +2598,9 @@ CREATE TABLE IF NOT EXISTS item_workflows (
   version INTEGER NOT NULL DEFAULT 0, -- how often the row was written, for a write that must not pass another by
   accepted_head TEXT,                 -- the PR head a person accepted; NULL: base_head and the merge legs say it (src/core/evidence.ts acceptedHeads)
   review_asked_at TEXT,               -- a merge entry: a person asked for a model review of the head, newer than this; null when it merges without one
-  taken_by TEXT                       -- a row the automatic merge rule started: the person whose answer last ran on it, who its questions go to (src/workflow/asked.ts)
+  taken_by TEXT,                      -- a row the automatic merge rule started: the person whose answer last ran on it, who its questions go to (src/workflow/asked.ts)
+  closed_waits TEXT,                  -- JSON {head, waits, at}: the plan waits whose questions closed by themselves at that head; each closes so again there only after CLOSED_WAIT_MS (src/workflow/advance.ts)
+  person_head TEXT                    -- a PR's: the head a person last started, approved, answered or commanded it at; a review's acceptance does not move it (src/core/decide.ts CI approval)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS item_workflows_live ON item_workflows(repo, number) WHERE state IN ('running', 'waiting', 'blocked', 'recommending');
 CREATE INDEX IF NOT EXISTS item_workflows_item ON item_workflows(repo, number, id);
@@ -2988,7 +3168,8 @@ CREATE TABLE IF NOT EXISTS webhook_redeliveries (
   updated_at TEXT NOT NULL
 ) WITHOUT ROWID;
 
--- Per-repo step approvals (control): the repo lets AutoCraft run the step where no person asked for it.
+-- Fix red main approvals (src/data/control/mainfix-approval.ts): step `mainfix`, who gave it and when. Rows of the other steps are
+-- from a release before the repo switch (tracked_repos.pipeline) and are read only by that release.
 CREATE TABLE IF NOT EXISTS repo_step_approvals (
   repo TEXT NOT NULL,
   step TEXT NOT NULL,                 -- merge | push | comment | fixissue | labels | mainfix | prstatus | ci
@@ -3043,7 +3224,8 @@ CREATE TABLE IF NOT EXISTS dupe_drops (
   PRIMARY KEY (repo, key)
 ) WITHOUT ROWID;
 
--- What a person told AutoCraft to do on GitHub (workflow): a close, comment-close or merge made as that person.
+-- What a person told AutoCraft to do on GitHub (workflow): a close, comment-close or merge made as that person, or the comment
+-- (ask-author, as the app) that asks a pull request's author for more work.
 -- state: pending | waiting-token | waiting-permission | done | failed | stopped | skipped. head is the head the person saw:
 -- a push after the command stops a close or merge.
 CREATE TABLE IF NOT EXISTS workflow_actions (
@@ -3051,7 +3233,7 @@ CREATE TABLE IF NOT EXISTS workflow_actions (
   workflow_id INTEGER NOT NULL,
   repo TEXT NOT NULL,
   number INTEGER NOT NULL,
-  kind TEXT NOT NULL,                 -- close | comment-close | merge
+  kind TEXT NOT NULL,                 -- close | comment-close | merge | ask-author
   by TEXT NOT NULL,
   head TEXT,
   state TEXT NOT NULL,
@@ -3078,6 +3260,7 @@ CREATE TABLE IF NOT EXISTS review_state (
   fail_head TEXT,
   fail_count INTEGER NOT NULL DEFAULT 0,
   fail_at TEXT,
+  -- lost_count, lost_at (added columns): review calls at fail_head that ended without a reply, counted apart from fail_count
   PRIMARY KEY (repo, number)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS opus_reviews_item_at ON opus_reviews(repo, number, at);
@@ -3099,9 +3282,13 @@ CREATE TABLE IF NOT EXISTS merge_state (
 CREATE TABLE IF NOT EXISTS merge_repo_state (
   repo TEXT PRIMARY KEY,
   batch_size INTEGER NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  train_depth INTEGER,                -- merge train: cars in flight at most (1-4); null: 1
+  train_note TEXT                     -- why the train runs one car at a time whatever its depth (the branch must be up to date); null: it does not
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS merge_batches_pr ON merge_batches(repo, pr_number);
+-- The recent batches the merge queue's publish backoff reads on every planner pass (src/data/merge/batches.ts loadPublishFailures).
+CREATE INDEX IF NOT EXISTS merge_batches_updated ON merge_batches(updated_at);
 CREATE INDEX IF NOT EXISTS pr_builds_created ON pr_builds(repo, created_at);
 
 -- The liveness check's last run (planner): one row.

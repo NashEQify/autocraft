@@ -86,6 +86,12 @@ export async function loadShownQuestions(db: Db, userHash: string): Promise<Map<
   return new Map(rows.flatMap((r) => (r.rec_at ? [[Number(r.workflow_id), r.rec_at] as const] : [])));
 }
 
+/** Whether an alert of the workflow's question asked at `recAt` went to anyone. */
+export async function alertSentFor(db: Db, workflowId: number, recAt: string): Promise<boolean> {
+  const q = queryDb(db);
+  return !!await q.get(q.k.selectFrom("main.discord_alert_msgs").select((eb) => eb.lit(1).as("one")).where("workflow_id", "=", workflowId).where("rec_at", "=", recAt).limit(1), { label: "discord.alertSentFor" });
+}
+
 /** The workflows whose questions a person's alerts showed after `since`. */
 export async function loadShownSince(db: Db, userHash: string, since: string): Promise<number[]> {
   const q = queryDb(db);

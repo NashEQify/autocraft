@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { labelsApproval } from "../src/dash/api/admin.ts";
+import { flipRepoSwitch } from "../src/dash/api/admin.ts";
 import { cancel } from "../src/dash/api/pipeline.ts";
 import { actOnFinding, continueScan, startScan } from "../src/dash/api/security.ts";
 import type { Req } from "../src/dash/types.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 // A maintainer who writes to `alpha` (and no other repo).
 const as = (login: string, role: "viewer" | "maintainer" | "operator", json: unknown = {}, params: Record<string, string> = {}): Req => ({
@@ -12,11 +13,11 @@ const as = (login: string, role: "viewer" | "maintainer" | "operator", json: unk
   user: { login, role, canWrite: async (repo: string) => repo === "alpha", canRead: async () => true }, csrf: "", nonce: "",
 });
 
-test("a maintainer with write runs their repo's approvals, findings and jobs; others are refused; scans need a cap, repo-less jobs stay operator", async () => {
+test("a maintainer with write runs their repo's switch, findings and jobs; others are refused; scans need a cap, repo-less jobs stay operator", async () => {
   const db = await connectDb(":memory:");
   for (const name of ["alpha", "beta"]) {
     await db.run(db.k.insertInto("tracked_repos").values({ name }));
-    await db.run(db.k.insertInto("repos").values({ name, visibility: "public" }));
+    await putRepos(db, { name, visibility: "public" });
   }
   const at = "2026-11-05T00:00:00Z";
   await db.run(db.k.insertInto("security_findings").values({
@@ -25,10 +26,10 @@ test("a maintainer with write runs their repo's approvals, findings and jobs; ot
   }));
   const job = async (repo: string | null) => (await db.get(db.k.insertInto("jobs").values({ step: "sync", params: "{}", repo, requested_by: "op", requested_at: at, state: "queued" }).returning("id")))!.id;
 
-  // Approvals: write on the repo, not on another.
-  assert.equal((await labelsApproval(db, as("maint", "maintainer", { name: "alpha" }), true)).labels?.approved, true);
-  await assert.rejects(labelsApproval(db, as("maint", "maintainer", { name: "beta" }), true), { status: 403 });
-  await assert.rejects(labelsApproval(db, as("view", "viewer", { name: "alpha" }), false), { status: 403 });
+  // The repo's switch: write on the repo, not on another.
+  assert.equal((await flipRepoSwitch(db, as("maint", "maintainer", { on: true }), "alpha")).on, true);
+  await assert.rejects(flipRepoSwitch(db, as("maint", "maintainer", { on: true }), "beta"), { status: 403 });
+  await assert.rejects(flipRepoSwitch(db, as("view", "viewer", { on: false }), "alpha"), { status: 403 });
 
   // Findings: dismiss on the repo; refused elsewhere.
   const dismiss = (r: Req) => actOnFinding(db, r);

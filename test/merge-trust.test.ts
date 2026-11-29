@@ -31,10 +31,14 @@ const pushing = (w: World, n: number, from: string, to: string) =>
 const made = (action: string) => (w: World, number: number, from_oid: string, to_oid: string) =>
   w.db.run(w.db.k.insertInto("own_pushes").values({ repo: "app", number, from_oid, to_oid, action, at: T0 }));
 
-const PUSHES: { name: string; push: (w: World, n: number, from: string, to: string) => Promise<unknown>; /** Nothing a model wrote: a PR that merges without a review needs none after it. */ small?: true }[] = [
+const PUSHES: {
+  name: string; push: (w: World, n: number, from: string, to: string) => Promise<unknown>;
+  /** Nothing a model wrote: a PR that merges without a review needs none after it. */ small?: true;
+  /** A fix-up a person asked for, which its check judged against their words: a PR that merges without a review needs none after it either. */ asked?: true;
+}[] = [
   { name: "review fix-up", push: fixup(null) },
   { name: "pre-merge fix-up", push: fixup("premerge") },
-  { name: "operator fix-up", push: fixup("operator") },
+  { name: "operator fix-up", push: fixup("operator"), asked: true },
   { name: "CI fix", push: cifix },
   { name: "CI fix left by a crash", push: pushing },
   { name: "clean base merge", push: merged("same"), small: true },
@@ -76,7 +80,7 @@ test("a push of ours keeps the merge approval, whatever made it and wherever the
   for (const c of all) {
     const label = `${c.name}, ${c.state}, ${c.entry}`;
     const wf = (await liveWorkflow(w.db, "app", c.n))!, leg = await legOf(w, c.n);
-    const unreviewed = c.entry === "merge" && !!c.small;
+    const unreviewed = c.entry === "merge" && !!(c.small || c.asked);
     assert.deepEqual([wf.state, wf.blocker, wf.baseHead, wf.approvedBy], ["running", null, `sha${c.n}b`, OPERATOR], label);
     assert.deepEqual([leg.state, leg.head, leg.fromHead], [unreviewed ? "ci" : "review", `sha${c.n}b`, `sha${c.n}`], label);
     // The next step is planned: the review (or its carry), or the pre-merge review where none is needed.
@@ -89,7 +93,7 @@ test("a push of ours keeps the merge approval, whatever made it and wherever the
 
   // Reviewed, green and clean at the new head, every one is handed over and may merge as the approver.
   for (const c of all) {
-    if (!(c.entry === "merge" && c.small)) await w.review(c.n, { sure: false });
+    if (!(c.entry === "merge" && (c.small || c.asked))) await w.review(c.n, { sure: false });
     await w.premerge(c.n, "clean");
   }
   await tick(w);
@@ -117,7 +121,7 @@ test("someone else's commits end the leg and go to the review round, also under 
   }
 });
 
-test("the review a push of ours owes a merge entry stops it on a hold, and has its fixes made on a take-fix", async () => {
+test("the review a push of ours owes a merge entry has a hold fixed first, and its fixes made on a take-fix", async () => {
   const w = (current = await (await (await world()).repo()).acting());
   for (const n of [1, 2]) {
     await approved(w, { n, state: "ci", entry: "merge" });
@@ -128,7 +132,7 @@ test("the review a push of ours owes a merge entry stops it on a hold, and has i
   await w.review(1, { verdict: "hold" });
   await w.review(2, { verdict: "take-fix" });
   await tick(w);
-  assert.deepEqual([(await liveWorkflow(w.db, "app", 1))!.blocker, (await legOf(w, 1)).state], ["major-finding", "cancelled"]);
+  assert.deepEqual([(await liveWorkflow(w.db, "app", 1))!.rec, (await legOf(w, 1)).state], [null, "fixup"], "a hold gets a fix-up and a new leg, no question");
   assert.deepEqual([(await liveWorkflow(w.db, "app", 2))!.state, (await legOf(w, 2)).state], ["running", "review"]);
   assert.ok((await w.prPlan(2)).actions.some((a) => a.kind === "fixup" && a.params?.bucket === "fix"));
 });
@@ -232,8 +236,9 @@ test("a conflict merge of ours that was force-pushed away is made again, and aft
   await w.db.run(w.db.k.updateTable("pr_checks").set({ mergeable: "CONFLICTING" }));
   await w.db.run(w.db.k.updateTable("items").set({ base_ref: "main" }));
   const conflicts = async () => (await w.prPlan(1)).actions.filter((a) => a.kind === "conflict" && a.params?.bucket === "merge").length;
-  // After the last try the PR approved for merge is not left to its contributor: the workflow asks its approver, and its leg ends with that question.
-  for (const [to, again, leg] of [["sha1b", 1, "ci"], ["sha1c", 0, "cancelled"]] as const) {
+  // After the last try the PR approved for merge is not left to its contributor: the workflow asks its approver, and its leg is parked at that
+  // question, the merge approval kept.
+  for (const [to, again, leg] of [["sha1b", 1, "ci"], ["sha1c", 0, "parked"]] as const) {
     assert.equal(await conflicts(), 1);
     const at = new Date().toISOString();
     await merged("same")(w, 1, "sha1", to);

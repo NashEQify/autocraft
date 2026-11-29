@@ -39,7 +39,7 @@ const OBJECTS: [string, string[]][] = [
   ["/api/items/app/1", keys<Item>()("repo", "number", "title", "state", "author", "additions", "deletions", "ci", "mergeable", "classifications", "reviews", "premerge", "stages", "queue")],
   ["/api/security/findings", ["groups"]],
   ["/api/security/findings/app/1/page", ["finding", "question", "status", "attempts", "rounds", "history", "costUsd"]],
-  ["/api/items/app/1/page", keys<ItemPageData>()("repo", "number", "kind", "state", "title", "author", "stamp", "header", "status", "costUsd", "reviews", "timeline", "github")],
+  ["/api/items/app/1/page", keys<ItemPageData>()("repo", "number", "kind", "state", "draft", "title", "author", "stamp", "header", "status", "costUsd", "reviews", "timeline", "github")],
   ["/api/maintain/items", keys<MaintainItems>()("rows")],
   ["/api/queue/page", keys<QueuePage>()("tab", "repos", "counts", "rows", "mergeRows", "batches", "total", "next")],
   ["/api/pipeline", ["stages", "steps", "runner", "sync", "counts"]],
@@ -56,7 +56,7 @@ const OBJECTS: [string, string[]][] = [
   ["/api/contributors", ["rule", "total", "byTier", "contributors"]],
   ["/api/classifiers", ["runs", "run", "overall", "confusion"]],
   ["/api/build/summary", ["queued", "running", "slots", "free", "online"]],
-  ["/api/repos/all", ["name", "tracked", "openPrs", "openIssues", "pipeline", "merging", "pushing", "commenting"]],
+  ["/api/repos/all", ["name", "tracked", "openPrs", "openIssues", "on", "canSwitch", "mainFixing"]],
   ["/api/maintain/home", keys<MaintainHome>()("mine", "mineTotal", "recent", "runner", "attention")],
   ["/api/search?q=PR", ["repo", "number", "kind", "title", "state"]],
 ];
@@ -93,13 +93,13 @@ describe("dashboard API shapes", () => {
 
   test("an approval answers with the one repo it changed", async () => {
     await get("/api/me");
-    const r = await fetch(new URL("/api/repos/labels-approve", base), {
+    const r = await fetch(new URL("/api/repos/mainfix-approve", base), {
       method: "POST", headers: { cookie: [...jar].map(([k, v]) => `${k}=${v}`).join("; "), "x-csrf-token": csrf, "content-type": "application/json" }, body: JSON.stringify({ name: "app" }),
     });
-    const json = (await r.json()) as { name?: string; labels?: { approved: boolean }; error?: string };
+    const json = (await r.json()) as { name?: string; mainFixing?: { approved: boolean }; error?: string };
     assert.equal(r.status, 200, String(json.error));
     assert.equal(json.name, "app");
-    assert.equal(json.labels?.approved, true);
+    assert.equal(json.mainFixing?.approved, true);
   });
 
   test("an unknown item answers 404 JSON, not a page", async () => {

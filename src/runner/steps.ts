@@ -25,26 +25,39 @@ export type ParamDef =
   | (Base & { kind: "enum"; options: string[]; default?: string })
   | (Base & { kind: "repo" })                                        // a tracked repo
   | (Base & { kind: "int"; min: number; max: number; default?: number })
-  | (Base & { kind: "run-id"; default?: string });                   // RUN_ID below
+  | (Base & { kind: "run-id"; default?: string })                    // RUN_ID below
+  | (Base & { kind: "sha" });                                         // a commit id, HEAD_SHA below
 
 export type Params = Record<string, string | number>;
 
 export const RUN_ID = /^[a-z0-9][a-z0-9-]{0,47}$/;
+const HEAD_SHA = /^[0-9a-f]{7,64}$/;
+/** Whether `v` is a commit id a `sha` param takes. */
+export const isHeadSha = (v: unknown): v is string => typeof v === "string" && HEAD_SHA.test(v);
 
 /**
- * The `lane` of a job of a per-item step (Review, Pre-merge review, Fix-up, Fix) that works one PR (`number`): `approved` for a PR a
- * person started or approved for merge (core/select.ts ownLane), `item` for a PR nobody started. A job without a lane works every PR
- * of the repo nobody started (a command-line run). One live job per (step, PR), so no PR waits behind another (src/runner/concurrency.ts).
+ * The `lane` of a job of a per-item step that works one item (`number`): `approved` for an item a person started or approved for
+ * merge (core/select.ts ownLane; every issue Implement and Review issues work was queued by a person), `item` for one nobody started.
+ * Review, Post final reviews, Pre-merge review, Fix-up and Fix: a job without a lane works every PR of the repo nobody started, or the
+ * one its `number` names. The other per-item steps (ITEM_LANE_PARAM, ISSUE_LANE_PARAM): a job without a lane works the item its
+ * `number` names, or else every due item of the repo, and each item's lease keeps it from working an item another job works.
+ * One live job per (step, item), so no item waits behind another (src/runner/concurrency.ts).
  */
 export const APPROVED_LANE = "approved";
 export const ITEM_LANE = "item";
 const LANE_PARAM: ParamDef = { name: "lane", label: "Lane", kind: "enum", options: [APPROVED_LANE, ITEM_LANE], help: "approved: the pull request (number), which a person started or approved for merge; item: the pull request, which nobody started; empty: every pull request nobody started" };
+/** The lane of a per-item step whose items a person queued (Implement, Review issues): its planner jobs are all of the approved lane. */
+const ISSUE_LANE_PARAM: ParamDef = { name: LANE_PARAM.name, label: "Lane", kind: "enum", options: [APPROVED_LANE], help: "approved: the planner's job for the issue (number), which a person queued and which runs beside the repo's other issues; empty: a run started by hand" };
+/** The lane of the other per-item steps, whose job without a lane works every due item of the repo. */
+const ITEM_LANE_PARAM: ParamDef = { name: LANE_PARAM.name, label: "Lane", kind: "enum", options: [APPROVED_LANE, ITEM_LANE], help: "approved: the planner's job for the item (number), which a person started or approved for merge; item: the planner's job for an item nobody started; empty: a run started by hand, for the item (number) or every due item of the repo" };
 const PR_PARAM: ParamDef = { name: "number", label: "Pull request", kind: "int", min: 1, max: 1_000_000_000, help: "only this pull request" };
+/** The PR's head when the planner queued a per-item job, so its failures count per head (src/workflow/advance.ts laneStops); the job works the head the PR has when it runs. */
+const HEAD_PARAM: ParamDef = { name: "head", label: "Head", kind: "sha", cliOnly: true, help: "the pull request's head commit when the job was queued" };
 
-/** The `number` param of a job of a per-item step: the one PR it works. */
+/** The `number` param of a job of a per-item step: the one item it works. */
 const onlyPr = (params: Params): { number?: number } => (typeof params.number === "number" ? { number: params.number } : {});
 
-/** The step runs one job per PR (Review, Pre-merge review, Fix-up, Fix): `{ repo, number, lane: "approved" }` for a PR a person started or approved (core/select.ts ownLane), `{ repo, number, lane: "item" }` for the others. */
+/** The step runs one job per item: `{ repo, number, lane: "approved" }` for an item a person started or approved (core/select.ts ownLane), `{ repo, number, lane: "item" }` for the others. */
 export const hasApprovedLane = (step: StepDef | undefined): boolean => !!step?.params.some((p) => p.name === LANE_PARAM.name);
 
 /** True for a job (its params, as an object or the stored JSON) of the approved lane. */
@@ -125,14 +138,6 @@ export type StepDef = {
   run: (ctx: StepContext) => Promise<string>;
 };
 
-/** Creating a repo's labels, a repo-level write, is for repos in the pipeline scope that an operator approved for labelling on the Repos page. */
-async function checkApproved(db: Db, p: Params): Promise<string | null> {
-  const { repoApproved } = await import("../core/repo-approvals.ts");
-  const { inRepoScope } = await import("./scope.ts");
-  if (!await inRepoScope(db, String(p.repo), "work")) return `${p.repo} is not in the pipeline scope`;
-  return await repoApproved(db, String(p.repo), "labels") ? null : `labelling ${p.repo} is not approved`;
-}
-
 export function modelsOf(step: StepDef | undefined, params: Params): string[] {
   const m = step?.models;
   return typeof m === "function" ? m(params) : (m ?? []);
@@ -146,16 +151,10 @@ async function checkNightlyOn(db: Db, p: Params): Promise<string | null> {
   return await featureOn(db, "nightly", String(p.repo)) ? null : `the Nightly checks feature is off for ${p.repo}`;
 }
 
-/** Acting on a red default branch is opt-in per repo. */
+/** Acting on a red default branch needs the repo's own Fix red main approval, which a person gives per repo; the repo's switch does not apply. */
 async function checkMainFixApproved(db: Db, p: Params): Promise<string | null> {
-  const { repoApproved } = await import("../core/repo-approvals.ts");
-  return await repoApproved(db, String(p.repo), "mainfix") ? null : `fixing a red main in ${p.repo} is not approved`;
-}
-
-/** Comments and closes are opt-in per repo: tracked repos include ones we do not maintain. */
-async function checkCommentApproved(db: Db, p: Params): Promise<string | null> {
-  const { repoApproved } = await import("../core/repo-approvals.ts");
-  return await repoApproved(db, String(p.repo), "comment") ? null : `commenting in ${p.repo} is not approved`;
+  const { loadMainFixApprovals } = await import("../data/control/index.ts");
+  return (await loadMainFixApprovals(db, [String(p.repo)])).has(String(p.repo)) ? null : `fixing a red main in ${p.repo} is not approved`;
 }
 
 /** The `implement` buckets this build carries out. */
@@ -244,15 +243,12 @@ export const STEPS: StepDef[] = [
   {
     name: "labels-ensure",
     title: "Create the pipeline labels on GitHub",
-    description: "Creates the labels of the set that the repo is missing. Refused unless the operator has approved labelling for that repo.",
+    description: "Creates the labels of the set that the repo is missing, on an operator's request.",
     stage: runStage("labels-ensure"),
     requires: "operator",
     params: [{ name: "repo", label: "Repo", kind: "repo", required: true }],
-    check: checkApproved,
     run: async (ctx) => {
       const repo = String(ctx.params.repo);
-      const refused = await checkApproved(ctx.db, ctx.params);
-      if (refused) throw new Error(refused);
       const { ensureLabels } = await import("../labels/github.ts");
       const { Client } = await import("../mirror.ts");
       const missing = await ensureLabels(new Client(500), repo, true, { db: ctx.db, login: ctx.job.requestedBy }, undefined, byOfJob(ctx.job.requestedBy));
@@ -276,10 +272,9 @@ export const STEPS: StepDef[] = [
       const { classifyRun } = await import("../data/triage/index.ts");
       const runId = await classifyRun(ctx.db);
       if (!runId) throw new Error("there is no classification run yet");
-      const { applyLabels, ensureLabels } = await import("../labels/github.ts");
+      const { applyLabels } = await import("../labels/github.ts");
       const { Client } = await import("../mirror.ts");
-      // Approval for labelling covers creating the set's labels the repo lacks.
-      for (const l of await ensureLabels(new Client(500), repo, true, { db: ctx.db, login: ctx.job.requestedBy }, undefined, byOfJob(ctx.job.requestedBy))) ctx.log(`${repo}: created "${l.name}"`);
+      // applyLabels creates the labels of the set its items need that the repo lacks.
       // Stop starting batches 5 minutes before the job's deadline so it ends as done; the items left go in the next job.
       const limit = Number(ctx.params.limit);
       const stopAt = Date.parse(ctx.job.startedAt) + (stepDeadlineMin("labels-apply", limit) - 5) * 60_000;
@@ -319,33 +314,39 @@ export const STEPS: StepDef[] = [
   {
     name: "merge",
     title: "Merge queued pull requests",
-    description: "Lands the pull requests of one repo that may merge in integration batches: up to 10 at a time are merged into one integration branch, checked in the sandbox, opened as one pull request on the storytold repo and merged with merge commits through the safe-merge command once upstream CI is green. A failed batch is split in half; a single failing PR is held. Pull requests in a repo the sandbox cannot build are merged one at a time. When a few pull requests are ready (at most the single-merge limit, 3 by default), each is mergeable with green CI and no two change the same file, they are merged one at a time in order without a batch; each is checked again just before its merge and the first that is no longer ready ends the round.",
+    description: "Merges the pull requests of one repo that may merge directly into the default branch, one at a time, through the safe-merge command: each is read again just before its merge and must still be mergeable at the reviewed head with green CI. Where the default branch requires up-to-date branches, a pull request that is behind is updated from it first (the conflict step's merge of the base), one pull request at a time in merge order, and merged once CI is green on the new head. A pull request whose branch the default branch outran on two updates in a row, or that cannot be updated, goes to an integration batch instead (one that may merge only on its own keeps being updated, or waits for a person when its branch cannot be pushed): up to 50 merged into one integration branch, opened as one pull request and merged once its CI is green; a failed batch is traced, rerun or split, and a batch the default branch moved past is rebuilt on it. While such a batch is in flight, direct merges and branch updates of the repo wait for it. Approved pull requests that change the same files go to one batch together instead of merging one by one: a member that conflicts with the members before it is combined with them in its fix session (the patch check reads a combination that changed the pull request's own lines), and the batch's CI checks them all at once; one whose combining failed twice merges on its own after the pull request it overlaps. Pull requests already in a batch stay there.",
     stage: runStage("merge"),
     requires: "operator",
     models: [],
     params: [
       { name: "repo", label: "Repo", kind: "repo", required: true },
-      { name: "limit", label: "At most", kind: "int", min: 1, max: 50, default: 10, help: "pull requests to start or merge in this job" },
+      { name: "limit", label: "At most", kind: "int", min: 1, max: 500, default: 10, help: "pull requests to start or merge in this job" },
     ],
     // No repo check: whether a PR may merge is its own (src/core/may.ts), applied by the step to each PR.
     run: async (ctx) => {
-      const { runMerge } = await import("../merge/index.ts");
       const { runBatches } = await import("../merge/batch.ts");
       const { runSingles } = await import("../merge/single.ts");
       const repo = String(ctx.params.repo), limit = Number(ctx.params.limit);
       const singly = await runSingles(ctx.db, { repo, limit, onMerged: ctx.handled, by: byOfJob(ctx.job.requestedBy) }, ctx.log);
-      if (singly) {
-        ctx.acted(singly.merged.length);
-        return `${repo}: ${singly.merged.length} merged singly, ${singly.refused.length} refused`;
-      }
-      const b = await runBatches(ctx.db, { repo, limit, onMerged: ctx.handled, by: byOfJob(ctx.job.requestedBy) }, ctx.log);
+      const direct = singly?.merged.length ?? 0;
+      // Batches land under what the day's merge limit leaves, read again before each landing, not under this job's share of it (the
+      // share bounds what it starts). The day's usage counts this job's items as far as they were written; the rest of what it landed
+      // is taken off here.
+      const { limitRow, usageToday } = await import("./autopilot.ts");
+      const { loadJobs } = await import("../data/jobs/index.ts");
+      // A resumed job's row already holds its earlier runs' items; only what this run wrote counts against what it landed.
+      const writtenNow = async () => Number((await loadJobs(ctx.db, [ctx.job.id])).get(ctx.job.id)?.items ?? 0);
+      const itemsBefore = await writtenNow();
+      const dayLeft = async (landed: number): Promise<number> => {
+        const perDay = (await limitRow(ctx.db, "merge")).perDay;
+        if (perDay === null) return Infinity;
+        return perDay - await usageToday(ctx.db, "merge") - Math.max(0, landed - (await writtenNow() - itemsBefore));
+      };
+      // The batches advance what they hold and start only the PRs the plan sends to them.
+      const b = await runBatches(ctx.db, { repo, fallbackOnly: true, limit: Math.max(0, limit - direct), onMerged: (n) => ctx.handled(direct + n), by: byOfJob(ctx.job.requestedBy), dayLeft: async (landed) => await dayLeft(direct + landed) }, ctx.log);
       ctx.usageRun(b.runId);
-      let single = { merged: [] as string[], attempted: [] as string[], refused: [] as unknown[] };
-      if (limit > b.merged.length) {
-        single = await runMerge(ctx.db, { repo, limit: limit - b.merged.length, dryRun: false, singleOnly: true, onMerged: (n) => ctx.handled(b.merged.length + n), by: byOfJob(ctx.job.requestedBy) }, ctx.log);
-      }
-      ctx.acted(b.started.length + b.published.length + b.split.length + b.superseded.length + b.failed.length + single.merged.length + b.merged.length);
-      return `${repo}: ${b.merged.length} merged in batches (${b.started.length} started, ${b.published.length} opened, ${b.split.length} split), ${single.merged.length} merged singly`;
+      ctx.acted(b.started.length + b.published.length + b.split.length + b.superseded.length + b.failed.length + b.merged.length + direct);
+      return `${repo}: ${direct} merged directly${singly?.refused.length ? ` (${singly.refused.length} refused)` : ""}${singly?.freshnessUnknown.length ? `, ${singly.freshnessUnknown.length} on CI whose freshness could not be read` : ""}, ${b.merged.length} merged in batches (${b.started.length} started, ${b.published.length} opened, ${b.split.length} split)`;
     },
   },
   {
@@ -362,10 +363,11 @@ export const STEPS: StepDef[] = [
     run: async (ctx) => {
       const { runAct } = await import("../act/index.ts");
       const r = await runAct(ctx.db, { repo: String(ctx.params.repo), limit: Number(ctx.params.limit), dryRun: false, onHandled: ctx.handled, by: byOfJob(ctx.job.requestedBy) }, ctx.log);
-      ctx.acted(r.done.length + r.skipped.length + r.failed.length + (r.cards ?? 0) + (r.held ?? 0));
-      const line = `${r.repo}: ${r.done.length} closed, ${r.skipped.length} skipped, ${r.failed.length} failed${r.cards ? `, ${r.cards} queued presses carried out` : ""}${r.held ? `, ${r.held} held follow-up issues filed or dropped` : ""}`;
-      // A failed close ends the job as failed, so the registered failure backoff spaces its next tries (a close stops after ACT_MAX_ATTEMPTS).
-      if (r.failed.length) throw new Error(`${line}; ${r.failed[0]!.ref}: ${r.failed[0]!.reason}`);
+      ctx.acted(r.done.length + r.asked.length + r.skipped.length + r.failed.length + (r.cards ?? 0) + (r.held ?? 0));
+      const line = `${r.repo}: ${r.done.length} closed, ${r.asked.length} authors asked, ${r.skipped.length} skipped, ${r.failed.length} failed${r.waiting?.length ? `, ${r.waiting.length} waiting for their retry` : ""}${r.cards ? `, ${r.cards} queued presses carried out` : ""}${r.held ? `, ${r.held} held follow-up issues filed or dropped` : ""}`;
+      // A failed row waits out its own retry while the job serves the others (act/index.ts ACT_MAX_ATTEMPTS); only a failure of GitHub
+      // itself ends the job as failed, so the repo's failure backoff applies.
+      if (r.stopped) throw new Error(`${line}; GitHub is failing: ${r.stopped}`);
       // Starts with the pacing message, so the failure backoff skips it like any paced job and the next pass runs it again.
       if (r.paced) throw new Error(`${r.paced}; ${line}`);
       return line;
@@ -384,6 +386,7 @@ export const STEPS: StepDef[] = [
       { name: "limit", label: "At most", kind: "int", min: 1, max: 50, default: 5, help: "pull requests to fix up in this job" },
       LANE_PARAM,
       PR_PARAM,
+      HEAD_PARAM,
     ],
     // No repo check: whether we may push to a PR is its own (src/core/may.ts), and the planner plans only what is approved.
     run: async (ctx) => {
@@ -404,10 +407,13 @@ export const STEPS: StepDef[] = [
     params: [
       { name: "repo", label: "Repo", kind: "repo", required: true },
       { name: "limit", label: "At most", kind: "int", min: 1, max: 50, default: 10, help: "PRs to plan in this job" },
+      ITEM_LANE_PARAM,
+      PR_PARAM,
+      HEAD_PARAM,
     ],
     run: async (ctx) => {
       const { runVerify } = await import("../verify/index.ts");
-      const r = await runVerify(ctx.db, { repo: String(ctx.params.repo), limit: Number(ctx.params.limit), onHandled: ctx.handled, stopping: ctx.stopping, by: byOfJob(ctx.job.requestedBy) }, ctx.log);
+      const r = await runVerify(ctx.db, { repo: String(ctx.params.repo), limit: Number(ctx.params.limit), ...onlyPr(ctx.params), onHandled: ctx.handled, stopping: ctx.stopping, by: byOfJob(ctx.job.requestedBy) }, ctx.log);
       ctx.usageRun(r.runId);
       // PRs skipped because GitHub could not be read (crates, diff, base) would otherwise leave an idle job that waits for its PRs to
       // change: failing it retries them after the failed-job backoff.
@@ -441,10 +447,10 @@ export const STEPS: StepDef[] = [
     stage: runStage("pr-build"),
     requires: "operator",
     models: [],
-    params: [{ name: "repo", label: "Repo", kind: "repo", required: true }],
+    params: [{ name: "repo", label: "Repo", kind: "repo", required: true }, ITEM_LANE_PARAM, PR_PARAM, HEAD_PARAM],
     run: async (ctx) => {
       const { runPrBuilds } = await import("../prbuild/index.ts");
-      const r = await runPrBuilds(ctx.db, String(ctx.params.repo), ctx.log);
+      const r = await runPrBuilds(ctx.db, String(ctx.params.repo), ctx.log, undefined, onlyPr(ctx.params).number);
       ctx.handled(r.queued + r.passed + r.failed + r.errors + r.stale + r.retried);
       return `${ctx.params.repo}: ${r.queued} queued, ${r.passed} passed, ${r.failed} failed (${r.disagreements} where CI passed), ${r.errors} errors, ${r.stale} stale, ${r.retried} retried`;
     },
@@ -493,6 +499,7 @@ export const STEPS: StepDef[] = [
       { name: "number", label: "Issue", kind: "int", min: 1, max: 1_000_000_000, required: true, help: "the queued issue" },
       { name: "bucket", label: "Work", kind: "enum", options: [...IMPLEMENT_BUCKETS], default: "plan", help: "plan, build from the stored plan, or revise our PR" },
       { name: "mode", label: "Mode", kind: "enum", options: ["normal", "dry"], default: "normal", cliOnly: true, help: "dry: plan only, storing and posting nothing (`implement run --plan-only --no-post`)" },
+      ISSUE_LANE_PARAM,
     ],
     check: checkImplement,
     run: async (ctx) => {
@@ -582,7 +589,7 @@ export const STEPS: StepDef[] = [
     name: "security-fix",
     priority: 2,
     title: "Security fix",
-    description: "Writes the private fix of one finding on the scan's pinned commit: Opus writes the patch and a regression test, the worker container builds and tests it, and Opus reviews the diff. A failed round is repeated in the same model session while the prompt cache is warm. The commit stays in the local cache and is never pushed. Starts on its own when verify confirms the finding, once per finding; after a failed fix an operator starts it again from the finding page. Nothing goes to GitHub.",
+    description: "Writes the private fix of one finding on the scan's pinned commit: Opus writes the patch and a regression test, the worker container builds and tests it, and Opus reviews the diff. A failed round is repeated in the same model session while the prompt cache is warm. With fix sessions on for security fixes (setting fix_sessions), each round is a turn of the finding's fix session instead: Opus edits the tree of a workspace in a confidential kubernetes environment seeded at the pinned commit and runs the crate's tests there, and a failed round goes back to the same session. The commit stays in the local cache and is never pushed. Starts on its own when verify confirms the finding, once per finding; after a failed fix an operator starts it again from the finding page. Nothing goes to GitHub.",
     stage: 9,
     requires: "operator",
     models: ["opus"],
@@ -705,6 +712,7 @@ export const STEPS: StepDef[] = [
       { name: "limit", label: "At most", kind: "int", min: 1, max: 50, default: 10, help: "pull requests to review in this job" },
       LANE_PARAM,
       PR_PARAM,
+      HEAD_PARAM,
     ],
     run: async (ctx) => {
       const { runOpusReview } = await import("../review/opus.ts");
@@ -720,11 +728,11 @@ export const STEPS: StepDef[] = [
     description: "Stores the earlier take or take-fix review on the new head of a pull request whose only new commit is our own checked fix-up. Calls no model, so it runs while models are paused. The Review step leaves such heads to it.",
     stage: runStage("review-carry"),
     requires: "operator",
-    params: [{ name: "repo", label: "Repo", kind: "repo", required: true }],
+    params: [{ name: "repo", label: "Repo", kind: "repo", required: true }, ITEM_LANE_PARAM, PR_PARAM, HEAD_PARAM],
     run: async (ctx) => {
       const { runCarry } = await import("../review/carry-step.ts");
       const repo = String(ctx.params.repo);
-      return `${repo}: carried ${await runCarry(ctx.db, repo, ctx.log, byOfJob(ctx.job.requestedBy))} reviews`;
+      return `${repo}: carried ${await runCarry(ctx.db, repo, ctx.log, byOfJob(ctx.job.requestedBy), onlyPr(ctx.params).number)} reviews`;
     },
   },
   {
@@ -736,12 +744,15 @@ export const STEPS: StepDef[] = [
     params: [
       { name: "repo", label: "Repo", kind: "repo", required: true },
       { name: "limit", label: "At most", kind: "int", min: 1, max: 50, default: 20, help: "reviews to post in this job" },
+      LANE_PARAM,
+      PR_PARAM,
+      HEAD_PARAM,
     ],
     run: async (ctx) => {
       const { runReviewPost } = await import("../review/post.ts");
-      const r = await runReviewPost(ctx.db, { repo: String(ctx.params.repo), limit: Number(ctx.params.limit), dryRun: false, onHandled: ctx.handled, by: byOfJob(ctx.job.requestedBy) }, ctx.log);
+      const r = await runReviewPost(ctx.db, { repo: String(ctx.params.repo), limit: Number(ctx.params.limit), approved: approvedLane(ctx.params), ...onlyPr(ctx.params), dryRun: false, onHandled: ctx.handled, by: byOfJob(ctx.job.requestedBy) }, ctx.log);
       const line = `${r.repo}: ${r.posted.length} posted, ${r.edited.length} edited, ${r.skipped.length} skipped, ${r.failed.length} failed${r.note ? `; ${r.note}` : ""}`;
-      // A review that could not be written stays due: a failed job backs off instead of trying again at once.
+      // A review that could not be written stays due: a failed job backs off instead of trying again at once, a lane job for its own PR only.
       if (r.failed.length && !r.posted.length && !r.edited.length) throw new Error(`${line}; ${r.failed[0]!.ref}: ${r.failed[0]!.reason}`);
       return line;
     },
@@ -759,6 +770,7 @@ export const STEPS: StepDef[] = [
       { name: "limit", label: "At most", kind: "int", min: 1, max: 50, default: 10, help: "pull requests to review in this job" },
       LANE_PARAM,
       PR_PARAM,
+      HEAD_PARAM,
     ],
     run: async (ctx) => {
       const { runPremerge } = await import("../premerge/review.ts");
@@ -776,10 +788,13 @@ export const STEPS: StepDef[] = [
     params: [
       { name: "repo", label: "Repo", kind: "repo", required: true },
       { name: "limit", label: "At most", kind: "int", min: 1, max: 50, default: 20, help: "pull requests to file follow-ups for in this job" },
+      ITEM_LANE_PARAM,
+      PR_PARAM,
+      HEAD_PARAM,
     ],
     run: async (ctx) => {
       const { runPremergeFollowups } = await import("../premerge/followups.ts");
-      const r = await runPremergeFollowups(ctx.db, { repo: String(ctx.params.repo), limit: Number(ctx.params.limit), onHandled: ctx.handled, by: byOfJob(ctx.job.requestedBy) }, ctx.log);
+      const r = await runPremergeFollowups(ctx.db, { repo: String(ctx.params.repo), limit: Number(ctx.params.limit), ...onlyPr(ctx.params), onHandled: ctx.handled, by: byOfJob(ctx.job.requestedBy) }, ctx.log);
       ctx.acted(r.filed.length + r.commented.length + r.failed.length);
       return `${r.repo}: ${r.filed.length} follow-up issues opened, ${r.commented.length} comments, ${r.failed.length} failed, ${r.skipped.length} skipped`;
     },
@@ -794,10 +809,13 @@ export const STEPS: StepDef[] = [
     params: [
       { name: "repo", label: "Repo", kind: "repo", required: true },
       { name: "limit", label: "At most", kind: "int", min: 1, max: 50, default: 10, help: "merged pull requests to review in this job" },
+      ITEM_LANE_PARAM,
+      PR_PARAM,
+      HEAD_PARAM,
     ],
     run: async (ctx) => {
       const { runPostmerge } = await import("../postmerge/review.ts");
-      const r = await runPostmerge(ctx.db, { repo: String(ctx.params.repo), limit: Number(ctx.params.limit), onHandled: ctx.handled, by: byOfJob(ctx.job.requestedBy) }, ctx.log);
+      const r = await runPostmerge(ctx.db, { repo: String(ctx.params.repo), limit: Number(ctx.params.limit), ...onlyPr(ctx.params), onHandled: ctx.handled, by: byOfJob(ctx.job.requestedBy) }, ctx.log);
       ctx.usageRun(r.runId);
       return `${r.repo}: reviewed ${r.reviewed} of ${r.candidates} candidates; ${r.findings} findings (${r.defects} defects), ${r.failed.length} without an answer`;
     },
@@ -812,11 +830,8 @@ export const STEPS: StepDef[] = [
       { name: "repo", label: "Repo", kind: "repo", required: true },
       { name: "limit", label: "At most", kind: "int", min: 1, max: 50, default: 20, help: "issues to open in this job" },
     ],
-    check: checkCommentApproved,
     run: async (ctx) => {
       const { runPostmergeFile } = await import("../postmerge/file.ts");
-      const refused = await checkCommentApproved(ctx.db, ctx.params);
-      if (refused) throw new Error(refused);
       const r = await runPostmergeFile(ctx.db, { repo: String(ctx.params.repo), limit: Number(ctx.params.limit), onHandled: ctx.handled, by: byOfJob(ctx.job.requestedBy) }, ctx.log);
       ctx.acted(r.filed.length + r.failed.length + r.unknown.length + r.settled);
       const line = `${r.repo}: ${r.filed.length} issues filed, ${r.limited} over the limit, ${r.failed.length} failed${r.unknown.length ? `, ${r.unknown.length} with an unknown outcome (check GitHub)` : ""}${r.settled ? `, ${r.settled} stopped filings settled` : ""}`;
@@ -844,7 +859,7 @@ export const STEPS: StepDef[] = [
     name: "conversation",
     priority: 1,
     title: "Answer conversations",
-    description: "Answers each operator's message in an item's conversation with one Opus call, with read-only tools on the item's repository, the workspace and the item tools. The reply may propose action cards that a person runs with a button; nothing runs by itself. Messages are answered even for a repo whose pipeline is off. Each answered message counts as one item.",
+    description: "Answers each operator's message in an item's conversation with one Opus call, with read-only tools on the item's repository, the workspace and the item tools. The reply may propose action cards that a person runs with a button; nothing runs by itself. Messages are answered also in a repo whose automatic work is off. Each answered message counts as one item.",
     stage: runStage("conversation"),
     requires: "operator",
     models: ["opus"],
@@ -933,11 +948,16 @@ export const STEPS: StepDef[] = [
     description: "Takes the pipeline's account off the open pull requests and issues that left the path to merge (waiting on a person, given up by a stage, out of scope), so someone else may pick them up. Only its own assignment is removed, and only while it is the sole assignee; the assignees are read from GitHub before each write. Calls no model.",
     stage: runStage("unassign"),
     requires: "operator",
-    params: [{ name: "repo", label: "Repo", kind: "repo", required: true }],
+    params: [
+      { name: "repo", label: "Repo", kind: "repo", required: true },
+      ITEM_LANE_PARAM,
+      { name: "number", label: "Item", kind: "int", min: 1, max: 1_000_000_000, help: "only this pull request or issue" },
+      HEAD_PARAM,
+    ],
     run: async (ctx) => {
       const { runUnassign } = await import("../unassign/index.ts");
       const repo = String(ctx.params.repo);
-      const r = await runUnassign(ctx.db, { repo, by: byOfJob(ctx.job.requestedBy), runId: `unassign-${ctx.job.id}`, log: ctx.log });
+      const r = await runUnassign(ctx.db, { repo, ...onlyPr(ctx.params), by: byOfJob(ctx.job.requestedBy), runId: `unassign-${ctx.job.id}`, log: ctx.log });
       ctx.acted(r.unassigned.length);
       if (r.due && r.failed.length === r.due) throw new Error(`${repo}: could not unassign on ${r.failed.join(", ")}`);
       return `${repo}: ${r.unassigned.length} unassigned${r.failed.length ? `, ${r.failed.length} failed` : ""}`;
@@ -946,49 +966,55 @@ export const STEPS: StepDef[] = [
   {
     name: "pr-status",
     title: "PR status comments",
-    description: "Keeps one status comment on each pull request the pipeline works on, in repos where the PR status switch is on, and on each issue or PR a person started or approved, in any repo: posted once the item is past triage or started, then edited in place when its status changes, and when it merges or closes. Calls no model.",
+    description: "Keeps one status comment on each pull request the pipeline works on, in repos that are on, and on each issue or PR a person started or approved, in any repo: posted once the item is past triage or started, then edited in place when its status changes, and when it merges or closes. Calls no model.",
     stage: runStage("pr-status"),
     requires: "operator",
     params: [
       { name: "repo", label: "Repo", kind: "repo", required: true },
       { name: "limit", label: "At most", kind: "int", min: 1, max: 2000, default: 100, help: "comments to post or edit in this job" },
     ],
-    // No check on the repo's PR status switch: the comments of started items need none (src/prstatus/index.ts runPrStatus guards each write).
+    // No check on the repo's switch: the comments of started items need none (src/prstatus/index.ts runPrStatus guards each write).
     run: async (ctx) => {
       const { runPrStatus } = await import("../prstatus/index.ts");
       const repo = String(ctx.params.repo);
       const r = await runPrStatus(ctx.db, { repo, by: byOfJob(ctx.job.requestedBy), runId: `pr-status-${ctx.job.id}`, limit: Number(ctx.params.limit), log: ctx.log });
       ctx.acted(r.posted.length + r.edited.length + r.pinged.length);
-      if (r.due && r.failed.length === r.due) throw new Error(`${repo}: no status comment could be written (${r.failed.join(", ")})`);
+      // A comment that could not be written waits out its own retry time (src/prstatus/index.ts retryAt) and is not due meanwhile, so
+      // the job does not fail: a failed job would hold the repo's other comments in the step's backoff.
       return `${repo}: ${r.posted.length} posted, ${r.edited.length} edited${r.pinged.length ? `, ${r.pinged.length} pinged` : ""}${r.pingFailed.length ? `, ${r.pingFailed.length} pings failed` : ""}${r.failed.length ? `, ${r.failed.length} failed` : ""}${r.gone.length ? `, ${r.gone.length} deleted on GitHub` : ""}${r.paced ? "; the rest wait for the write budget" : ""}`;
     },
   },
   {
     name: "ci-approve",
     title: "Approve waiting CI runs",
-    description: "Approves the Actions runs that GitHub holds for a maintainer's approval on outside contributors' pull requests, once the PR's current head has a final take or take-fix review. Skips a PR that is closed, a draft or at another head. Calls no model.",
+    description: "Approves the Actions runs that GitHub holds for a maintainer's approval on outside contributors' pull requests: at once for a PR a person started, approved or commanded, and for other PRs once the current head has a final take or take-fix review. Skips a PR that is closed, a draft or at another head. Calls no model.",
     stage: runStage("ci-approve"),
     requires: "operator",
     params: [
       { name: "repo", label: "Repo", kind: "repo", required: true },
       { name: "limit", label: "At most", kind: "int", min: 1, max: 50, default: 30, help: "pull requests to approve runs for in this job" },
+      ITEM_LANE_PARAM,
+      PR_PARAM,
+      HEAD_PARAM,
     ],
     run: async (ctx) => {
       const { approveRuns } = await import("../merge/ci-approval.ts");
       const { ghExec } = await import("../merge/safe-merge.ts");
       const { exec } = await import("../fixup/git.ts");
       const repo = String(ctx.params.repo);
-      const r = await approveRuns(ctx.db, repo, { gh: ghExec, exec, limit: Number(ctx.params.limit), log: ctx.log, by: byOfJob(ctx.job.requestedBy) });
+      const r = await approveRuns(ctx.db, repo, { gh: ghExec, exec, limit: Number(ctx.params.limit), ...onlyPr(ctx.params), log: ctx.log, by: byOfJob(ctx.job.requestedBy) });
       ctx.handled(r.approved.length + r.failed.length);
       if (r.failed.length) throw new Error(`${repo}: runs not approved on ${r.failed.join(", ")}`);
-      return `${repo}: runs approved on ${r.approved.length} PRs, ${r.skipped.length} skipped`;
+      // Nothing done before the budget ran out: the job ends waiting, like any paced job (exec.ts).
+      if (r.paced !== null && !r.approved.length && !r.skipped.length) return `waiting: ${r.paced}`;
+      return `${repo}: runs approved on ${r.approved.length} PRs, ${r.skipped.length} skipped${r.paced !== null ? `; the rest wait: ${r.paced}` : ""}`;
     },
   },
   {
     name: "cifix",
     priority: 1,
     title: "Fix failing CI on wanted pull requests",
-    description: "For a take or take-fix pull request whose gate check fails at its reviewed head, reads the failed jobs' logs and sorts the failure. A formatter-only failure is fixed by running the formatter in a build environment. A code failure gets a Sonnet patch, checked by Opus, pushed to the contributor's branch or posted as a comment where the branch is closed to us. An infrastructure failure is left to the cifix-rerun step. At most two tries per head.",
+    description: "For a take or take-fix pull request whose gate check fails at its reviewed head, reads the failed jobs' logs and sorts the failure. A formatter-only failure is fixed by running the formatter in a build environment. A code failure gets a Sonnet patch, checked by Opus, pushed to the contributor's branch or posted as a comment where the branch is closed to us; with fix sessions on for the step, the pull request's fix session makes the change in its workspace, building and testing there, in place of the patch. An infrastructure failure is left to the cifix-rerun step. At most two tries per head.",
     stage: runStage("cifix"),
     requires: "operator",
     models: ["sonnet", "opus"],
@@ -997,6 +1023,7 @@ export const STEPS: StepDef[] = [
       { name: "limit", label: "At most", kind: "int", min: 1, max: 50, default: 5, help: "pull requests to work on in this job" },
       LANE_PARAM,
       PR_PARAM,
+      HEAD_PARAM,
     ],
     // No repo check: whether we may push to a PR is its own (src/core/may.ts), and the planner plans only what is approved.
     run: async (ctx) => {
@@ -1004,7 +1031,7 @@ export const STEPS: StepDef[] = [
       const r = await runCifix(ctx.db, { repo: String(ctx.params.repo), limit: Number(ctx.params.limit), approved: approvedLane(ctx.params), ...onlyPr(ctx.params), dryRun: false, onHandled: ctx.handled, stopping: ctx.stopping, by: byOfJob(ctx.job.requestedBy) }, ctx.log);
       const acted = r.pushed.length + r.asked.length + r.queued.length + r.failed.length + r.held.length + r.infra.length;
       ctx.acted(acted + r.unasked.length);
-      const line = `${r.repo}: pushed ${r.pushed.length}, ${r.asked.length} commented, ${r.queued.length} formatter runs queued, ${r.infra.length} infrastructure failures, ${r.failed.length + r.unasked.length} failed or refused, ${r.held.length} held`;
+      const line = `${r.repo}: pushed ${r.pushed.length}, ${r.asked.length} commented, ${r.queued.length} formatter runs queued, ${r.infra.length} infrastructure failures, ${r.failed.length + r.unasked.length} failed or refused, ${r.held.length} held${r.waiting.length ? `, ${r.waiting.length} waiting on a fix session (${r.waiting[0]!.reason})` : ""}`;
       // Asks that failed are all this job had: the failure backoff spaces their next try (and skips the write pacing's message).
       if (r.unasked.length && !acted) throw new Error(`${r.unasked[0]!.reason}; ${r.unasked[0]!.ref} not asked; ${line}`);
       return line;
@@ -1042,7 +1069,7 @@ export const STEPS: StepDef[] = [
       if (refused) throw new Error(refused);
       const r = await runMainFix(ctx.db, { repo: String(ctx.params.repo), onHandled: ctx.handled, stopping: ctx.stopping, by: byOfJob(ctx.job.requestedBy) }, ctx.log);
       ctx.acted(r.reran + r.needsFix + r.issues + r.prs);
-      return `${r.repo}: classified ${r.classified} heads, reran ${r.reran}, ${r.needsFix} need a fix, ${r.issues} issues opened, ${r.prs} fix PRs opened`;
+      return `${r.repo}: classified ${r.classified} heads, reran ${r.reran}, ${r.needsFix} need a fix, ${r.issues} issues opened, ${r.prs} fix PRs opened${r.note ? `; ${r.note}` : ""}`;
     },
   },
   {
@@ -1072,6 +1099,7 @@ export const STEPS: StepDef[] = [
     params: [
       { name: "repo", label: "Repo", kind: "repo", required: true },
       { name: "number", label: "Issue", kind: "int", min: 1, max: 1_000_000_000, help: "only this issue; empty: every issue of the repo whose review is due" },
+      ISSUE_LANE_PARAM,
     ],
     run: async (ctx) => {
       const { runIssueReviews } = await import("../issuereview/run.ts");
@@ -1182,6 +1210,10 @@ export function validateParams(step: StepDef, raw: unknown, trackedRepos: string
       case "run-id":
         if (typeof v !== "string" || !RUN_ID.test(v)) throw new ParamError(`${p.label} must be lowercase letters, digits and dashes (at most 48)`);
         out[p.name] = v;
+        break;
+      case "sha":
+        // Only a note for counting the job's failures: one that is no commit id is left out, and the job runs without it.
+        if (isHeadSha(v)) out[p.name] = v;
         break;
     }
   }

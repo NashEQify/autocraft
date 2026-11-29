@@ -9,7 +9,7 @@ import { apart } from "../apart.ts";
 import * as access from "../data/access/index.ts";
 import * as control from "../data/control/index.ts";
 import type { Grant, Guarded, GuardedFiling } from "../core/guard.ts";
-import { ownerOf } from "../owners.ts";
+import { knownOwner, ownerOf } from "../owners.ts";
 import { knownSlugs, rememberSlug } from "./slugs.ts";
 import { AppError, call, GITHUB_API } from "./app.ts";
 import { AppNotInstalledError, installationToken, readAppSecrets, RepoNotInInstallationError } from "./install-token.ts";
@@ -88,7 +88,10 @@ export async function trackedCoverage(db: Db, mint?: (owner: string, repo: strin
   const names = [...(await control.loadTrackedRepos(db)).keys()];
   const uncovered: string[] = [], unconfirmed: string[] = [];
   for (const n of names) {
-    const c = await appCoverage(ownerOf(n), n, mint);
+    // A repo without a known owner cannot be covered by any installation.
+    const owner = knownOwner(n);
+    if (owner === null) { uncovered.push(n); continue; }
+    const c = await appCoverage(owner, n, mint);
     if (c.kind === "uncovered") uncovered.push(n);
     else if (c.kind === "unconfirmed") unconfirmed.push(n);
   }

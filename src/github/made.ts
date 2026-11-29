@@ -28,14 +28,17 @@ export async function byUs(db: Db): Promise<Author> {
 
 const PAGE = 100;
 
-/** The issue with this title and body opened in the repo since `since`; a person may have edited one of the two since. */
-export async function issueMade(read: GhRead, o: Where & { repo: string; title: string; body: string }): Promise<{ number: number; url: string } | null> {
+/**
+ * The issue with this title and body opened in the repo since `since`; a person may have edited one of the two since. `owner`:
+ * the repo's owner when it has no `repos` row (a filing-only repo).
+ */
+export async function issueMade(read: GhRead, o: Where & { repo: string; owner?: string; title: string; body: string }): Promise<{ number: number; url: string } | null> {
   const since = from(o.since);
   const old = (r: { at: string }): boolean => Date.parse(r.at) < Date.parse(since);
   const found: { number: number; url: string; rank: number }[] = [];
   for (let page = 1; ; page++) {
     const list = rows<{ number: number; url: string; title: string; body: string | null; by?: string | null; pr?: boolean; at: string }>(await read(["api",
-      `repos/${slugOf(o.repo)}/issues?state=all&sort=created&direction=desc&per_page=${PAGE}&page=${page}&since=${encodeURIComponent(since)}`,
+      `repos/${o.owner ? `${o.owner}/${o.repo}` : slugOf(o.repo)}/issues?state=all&sort=created&direction=desc&per_page=${PAGE}&page=${page}&since=${encodeURIComponent(since)}`,
       "--jq", ".[] | {number, url: .html_url, title, body, by: .user.login, pr: (.pull_request != null), at: .created_at} | tojson"]));
     for (const r of list) {
       const rank = (text(r.body) === text(o.body) ? 2 : 0) + (text(r.title) === text(o.title) ? 1 : 0);

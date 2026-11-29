@@ -15,12 +15,13 @@ import type { Provider, Tokens } from "../src/dash/server/provider.ts";
 import { reporterSignIn } from "../src/dash/server/reporter-signin.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "discord-file-"));
 const db = await connectDb(join(dir, "d.db"));
 after(async () => { await db.close(); rmSync(dir, { recursive: true, force: true }); });
-await db.run(db.k.insertInto("repos").values({ name: "photocraft", visibility: "public" }));
+await putRepos(db, { name: "photocraft", visibility: "public" });
 await db.run(db.k.insertInto("tracked_repos").values({ name: "photocraft" }).onConflict((oc) => oc.doNothing()));
 
 const box = new TokenBox("s".repeat(40));
@@ -132,7 +133,7 @@ describe("Submit for me", () => {
   });
 
   test("an issue found by a second press after the first lost its answer takes one slot, with its number", async () => {
-    await db.run(db.k.insertInto("repos").values({ name: "wordcraft", visibility: "public" }));
+    await putRepos(db, { name: "wordcraft", visibility: "public" });
     await db.run(db.k.insertInto("tracked_repos").values({ name: "wordcraft" }).onConflict((oc) => oc.doNothing()));
     const made: { title: string; body: string; at: string }[] = [];
     const url = "https://github.com/storytold/wordcraft/issues/5";

@@ -80,7 +80,7 @@ test("the author's commits on an approved PR are reviewed: an unchanged diff car
   assert.deepEqual([p.input.mode, p.input.author_commits], ["delta", { approved_head: "merged", new_head: "theirs", separated: true, files: ["src/b.rs"] }]);
   assert.match(p.input.diff, /\+b: 3/);
   assert.doesNotMatch(p.input.diff, /a: 2|m: 2|main_only/);
-  const reply = JSON.stringify({ ref: "app#1", verdict: "take", sure: true, reason: "fine", fixes: [], risks: [], summary: "s.", why: "w.", public: { summary: "p", points: [] }, author_commits: { in_scope: true, note: "a fix" }, claims: [] });
+  const reply = JSON.stringify({ ref: "app#1", verdict: "take", decision: null, doubts: [], reason: "fine", fixes: [], risks: [], summary: "s.", why: "w.", public: { summary: "p", points: [] }, author_commits: { in_scope: true, note: "a fix" }, claims: [] });
   assert.deepEqual(parseOpusReply(reply, "app#1")?.workflow?.author_commits, { in_scope: true, note: "a fix" });
   await reviewed(w, "theirs", { outside_purpose: null, recommendation: null, author_commits: { in_scope: true, note: "a fix" } });
   await ticks(w);

@@ -8,7 +8,9 @@ import { t } from "../../../../src/i18n/index.ts";
  * height; an invisible hit area around it reaches 44 px on touch screens. It sets `relative z-10`,
  * so it stays clickable inside a stretched row.
  */
-export function GithubButton({ href, label, className }: { href: string; label: string; className?: string }) {
+/** Nothing when `href` is null: an item of a repo whose owner is not known has no GitHub link. */
+export function GithubButton({ href, label, className }: { href: string | null; label: string; className?: string }) {
+  if (href === null) return null;
   return (
     <a
       href={safeHref(href)}

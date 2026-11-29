@@ -6,7 +6,6 @@ import { advancePreapprovals, cancelPreapproval, preapprovalOf, preapproveMerge 
 import { mergeAllowed } from "../src/core/gates.ts";
 import { operatorEditable, splitChanges } from "../src/fixup/patch.ts";
 import { operatorCommentText } from "../src/fixup/template.ts";
-import { setCommentApproval } from "../src/act/approval.ts";
 import { stopCodeOf, type StopCode } from "../src/core/codes.ts";
 import { setOptionalCheck } from "../src/optional-checks.ts";
 import { scopeToTracked } from "../src/repos.ts";
@@ -17,11 +16,15 @@ import { expectFlat } from "./helpers/query-count.ts";
 import { premergeFix } from "../src/core/decide.ts";
 import { CHECK, OPERATOR, T0, untilQuiet, world, type World } from "./world-db.ts";
 import { addOwnCommits } from "../src/data/control/index.ts";
+import { saveMainHeads } from "../src/data/mirror/index.ts";
 import { loadLegPass } from "../src/data/workflow/index.ts";
 import { queueOriginOf, queuePage } from "../src/dash/api/queue-page.ts";
 import type { Req } from "../src/dash/types.ts";
 import type { CachedEntry } from "../src/core/plan-read.ts";
 import { refreshPlanCache } from "../src/core/plan-cache.ts";
+import { runChecks } from "../src/review/index.ts";
+import { LANES, planCtx } from "../src/runner/autopilot.ts";
+import { setRepoSwitches } from "../src/data/control/index.ts";
 
 let current: World | null = null;
 /** The repo with an operator who may act on it. */
@@ -32,7 +35,7 @@ afterEach(async () => {
   // An older image reads the text: it stands for the same blocker as the code.
   for (const l of current ? await current.rows("SELECT reason, reason_code FROM preapprovals WHERE reason IS NOT NULL") : []) {
     assert.ok(l.reason_code, String(l.reason));
-    assert.equal(legBlocker(l.reason_code as StopCode), legBlocker(stopCodeOf(String(l.reason))), String(l.reason));
+    assert.deepEqual(legBlocker({ reason: "x", code: l.reason_code as StopCode }).blocker, legBlocker({ reason: "x", code: stopCodeOf(String(l.reason)) }).blocker, String(l.reason));
   }
   current?.close();
 });
@@ -112,15 +115,16 @@ describe("pre-approved merge", () => {
   });
 
   test("fixes on a branch that takes no push go back to whoever approved the merge, never to the contributor alone", async () => {
-    for (const comment of [true, false]) {
+    // In a repo that is on and in one switched off since the approval.
+    for (const on of [true, false]) {
       const w = await (await (await (await fresh()).pr(5, { canModify: false })).workflow(5)).review(5, { verdict: "take-fix" });
       await preapproveMerge(w.db, { repo: "app", number: 5, by: OPERATOR });
-      await setCommentApproval(w.db, OPERATOR, "app", comment);
+      await setRepoSwitches(w.db, [{ repo: "app", on }], OPERATOR);
       await settle(w);
       assert.equal((await preapprovalOf(w.db, "app", 5))?.state, "failed");
       assert.deepEqual(await codes(w, 5), ["fix-cannot-run"]);
       assert.ok(!(await w.prPlan(5)).actions.some((a) => a.kind === "fixup" && a.params?.bucket === "ask"), "no ask to the contributor");
-      if (comment) w.close();
+      if (on) w.close();
     }
   });
 
@@ -290,7 +294,7 @@ describe("pre-approved merge", () => {
     assert.deepEqual([p.state, p.head], ["review", "sha50c"]);
   });
 
-  test("a queued PR leaves the queue for the question of a failed verification, and not for a transient refusal, a batch or a running merge", async () => {
+  test("a queued PR with a failed verification gets a fix-up and merges nothing before it; a transient refusal, a batch or a running merge change nothing", async () => {
     const w = await (await take(await fresh(), 51)).review(51, { verdict: "take-fix" });
     await inCi(w, 51);
     await (await w.premerge(51, "clean")).verified(51);
@@ -308,9 +312,11 @@ describe("pre-approved merge", () => {
     const job = (await w.db.get(w.db.k.insertInto("jobs").values({ step: "merge", params: "{}", requested_by: "pipeline", requested_at: T0, state: "running", repo: "app" }).returning("id")))!;
     assert.equal(await state(), "queued", "a merge of the repo runs");
     await w.db.run(w.db.k.updateTable("jobs").set({ state: "done" }).where("id", "=", job.id));
-    assert.equal(await state(), "cancelled");
+    assert.equal(await state(), "queued", "the leg waits in the queue for the fix-up's push, which takes it back to review");
+    assert.ok(!(await kindsOf(w, 51)).some((k) => k.startsWith("merge")), "nothing merges past the failed verification");
     const wf = (await liveWorkflow(w.db, "app", 51))!;
-    assert.deepEqual([wf.state, wf.blocker, wf.blockerParams?.code, wf.rec?.merges], ["blocked", "major-finding", "verification-failed", true]);
+    assert.deepEqual([wf.state, wf.rec], ["running", null], "no question");
+    assert.ok((await w.rows("SELECT from_head FROM operator_fixups WHERE number = 51")).some((r) => r.from_head === "sha51b"), "a fix-up of the verified head is asked for");
   });
 
   test("a leg on a draft waits where it is until the PR is ready for review", async () => {
@@ -338,6 +344,16 @@ describe("pre-approved merge", () => {
     await w.db.run(w.db.k.updateTable("ci_run_approvals").set({ approved: "[]" }));
     await settle(w);
     assert.equal((await preapprovalOf(w.db, "app", 52))?.state, "queued");
+  });
+
+  test("a leg in ci waits while its red CI is compared with a red main's, also once the CI fix gave up", async () => {
+    const w = await (await take(await fresh(), 53)).review(53, { verdict: "take-fix" });
+    await inCi(w, 53);
+    await saveMainHeads(w.db, [{ repo: "app", sha: "mainred", branch: "main", state: "red", failing: JSON.stringify([{ name: CHECK, url: null }]), checks: "[]", committed_at: T0, headline: "Change" }], T0);
+    await w.db.run(w.db.k.updateTable("pr_checks").set({ overall: "failure", checks: JSON.stringify([{ name: CHECK, state: "failure" }]) }).where("number", "=", 53));
+    await w.db.run(w.db.k.insertInto("ci_fixes").values({ repo: "app", number: 53, head: "sha53b", kind: "code", state: "capped", reason: "the PR's limit is used", attempt: 1, created_at: T0 }));
+    await settle(w);
+    assert.equal((await preapprovalOf(w.db, "app", 53))?.state, "ci");
   });
 
   test("an operator fix-up stored for linting is planned for its lint check, and a dropped one ends the request instead of looping", async () => {
@@ -453,6 +469,24 @@ describe("pre-approved merge", () => {
     await assert.rejects(cancelPreapproval(w.db, OPERATOR, "app", 19, failing));
     assert.equal((await w.db.get(w.db.k.selectFrom("merge_batches").select("state").where("id", "=", 6)))!.state, "open");
     assert.equal((await preapprovalOf(w.db, "app", 19))?.state, "queued");
+  });
+
+  test("a leg waiting in ci on stale pending checks gets them read, also while its repo has a batch open; green CI moves it on", async () => {
+    const w = await (await take(await (await fresh()).pr(2), 20)).review(20, { verdict: "take-fix" });
+    await inCi(w, 20);
+    await w.premerge(20, "clean");
+    // The stored checks are an old reading of the head before the fix-up, still pending; on GitHub CI at the new head has finished green.
+    await w.db.run(w.db.k.updateTable("pr_checks").set({ head_oid: "sha20", overall: "pending", fetched_at: "2025-12-31T00:00:00Z" }).where("number", "=", 20));
+    await w.db.run(w.db.k.insertInto("merge_batches").values({ id: 7, repo: "app", branch: "integration-app-3", state: "open", base_sha: "b", commit_sha: "t", pr_number: 77, created_at: T0, updated_at: T0 }));
+    await w.db.run(w.db.k.insertInto("merge_batch_prs").values({ batch_id: 7, number: 2, head_oid: "sha2", position: 1 }));
+    await settle(w);
+    assert.equal((await preapprovalOf(w.db, "app", 20))?.state, "ci");
+    const checksJobs = async () => (await LANES.find((l) => l.name === "merge")!.detect(w.db, await planCtx(w.db))).filter((c) => c.step === "checks");
+    assert.deepEqual((await checksJobs()).map((c) => c.params.repo), ["app"]);
+    await runChecks(w.db, { repo: "app" }, () => {}, w.gh.querier);
+    await settle(w);
+    assert.equal((await preapprovalOf(w.db, "app", 20))?.state, "queued");
+    assert.equal((await checksJobs()).length, 0);
   });
 });
 

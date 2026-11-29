@@ -7,12 +7,13 @@ import { test } from "node:test";
 import { appPermission, clearPermissionCache } from "../src/remote/permission.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 
 test("the app token path answers without a session and one request serves parallel lookups", async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "remote-permission-")), "t.db"));
-  await db.run(db.k.insertInto("repos").values({ name: "photocraft", owner: "acme" }));
+  await putRepos(db, { name: "photocraft", owner: "acme" });
   const seen: string[] = [];
   const srv = createServer((req, res) => {
     seen.push(`${req.url} ${req.headers.authorization}`);

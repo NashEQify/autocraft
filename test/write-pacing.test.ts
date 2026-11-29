@@ -8,11 +8,13 @@ import { addLabels, closeItem, commentOn, PACE_PER_MINUTE, WritePacedError, type
 import type { Grant } from "../src/core/guard.ts";
 import type { Querier } from "../src/mirror.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 
 async function setup(as: string, repoIdentity = "app", failing = false) {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "write-pacing-")), "t.db"));
+  await putRepos(db, { name: "app1" });
   if (repoIdentity === "app") await db.run(db.k.insertInto("main.settings").values({ key: "github_identity", value: "app" }));
   let t = Date.parse("2026-01-01T00:00:00Z");
   const sleeps: number[] = [];

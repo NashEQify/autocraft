@@ -20,6 +20,7 @@
 // topic (`discord_follow_posts` feeds none). What was posted is kept per (target, item) in `discord_follow_posts`, so a restart posts
 // nothing twice. A target whose channel is gone or closed to the bot (Discord codes 10003, 50001) stops being followed; any other
 // failed send backs that target off (FAIL_FIRST_MS, doubling up to FAIL_MAX_MS) and its items are tried again after it.
+import { questionAt } from "../workflow/quiet.ts";
 import { createHash } from "node:crypto";
 import { runModelStep, type ClaudeStep } from "../agents/step.ts";
 import { exclusive } from "../async-seq.ts";
@@ -141,7 +142,8 @@ export async function itemViews(db: Db, refs: readonly ItemRef[], seen?: Map<str
     out.set(key, {
       ref, key, url: at.commentId ? `${status.url}#issuecomment-${at.commentId}` : status.url, status: line, detail, notice: at.notice,
       result: asking && detail === "full" ? {
-        key: `${wf!.id}|${wf!.recAt ?? ""}|${wf!.state}`,
+        // Keyed by the question's chain: one that came back after its cause closed it by itself edits the earlier message instead of posting anew.
+        key: `${wf!.id}|${questionAt(wf!) ?? ""}|${wf!.state}`,
         parts: wf!.plan.map((p) => ({ n: p.n, title: plain(p.title), state: p.state, ...(p.major ? { major: true } : {}) })),
         rec: recommendationLine(open!.rec),
       } : null,

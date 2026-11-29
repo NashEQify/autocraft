@@ -9,14 +9,14 @@ import type { DiffFactsKey, DiffFactsRow, Gate, GateRead, PrChecksRow, PrChecksV
 
 const CHECK_COLUMNS = kx.cols("pr_checks", "pc");
 
-/** The stored checks row of each PR. With `checksOnlyIfFailing` the check list is read only where `overall` is "failure" (null elsewhere). */
-export async function loadChecks(db: Db, keys: KeySource, o?: { checksOnlyIfFailing?: boolean }): Promise<Map<RefKey, PrChecksView>> {
+/** The stored checks row of each PR. With `checksOnlyIfNotGreen` the check list is read only where `overall` is "failure" or "pending", where optional checks can change the reading (null elsewhere). */
+export async function loadChecks(db: Db, keys: KeySource, o?: { checksOnlyIfNotGreen?: boolean }): Promise<Map<RefKey, PrChecksView>> {
   const q = queryDb(db);
   const cols = (CHECK_COLUMNS as readonly string[]).filter((c) => c !== "pc.checks");
   const parts = await Promise.all(keyChunks(keys).map((k) => q.all(
     (joinKeys(db, q.k.selectFrom("pr_checks as pc"), k, "pc") as AnyQ).select((eb: kx.AnyEb) => [
       ...cols.map((c) => eb.ref(c).as(c.slice(3))),
-      (o?.checksOnlyIfFailing ? eb.case().when("pc.overall", "=", "failure").then(eb.ref("pc.checks")).end() : eb.ref("pc.checks")).as("checks"),
+      (o?.checksOnlyIfNotGreen ? eb.case().when("pc.overall", "in", ["failure", "pending"]).then(eb.ref("pc.checks")).end() : eb.ref("pc.checks")).as("checks"),
     ] as never), { label: "mirror.loadChecks" })));
   const out = new Map<RefKey, PrChecksView>();
   for (const rows of parts) for (const r of rows as PrChecksView[]) out.set(refKey(r.repo, r.number), r);
@@ -35,9 +35,9 @@ export async function saveChecks(db: Db, rows: PrChecksRow[], at: string): Promi
     for (const part of kx.batches(last)) {
       await q.run(q.k.insertInto("pr_checks").values(part.map((r) => ({
         repo: r.repo, number: r.number, head_oid: r.head_oid, state: r.state, is_draft: r.is_draft, overall: r.overall, checks: r.checks,
-        mergeable: r.mergeable, maintainer_can_modify: r.maintainer_can_modify, fetched_at: at,
+        mergeable: r.mergeable, merge_state: r.merge_state ?? null, maintainer_can_modify: r.maintainer_can_modify, fetched_at: at,
       }))).onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet((eb) => ({
-        ...kx.excluded(["head_oid", "state", "is_draft", "overall", "checks", "maintainer_can_modify", "fetched_at"])(eb),
+        ...kx.excluded(["head_oid", "state", "is_draft", "overall", "checks", "merge_state", "maintainer_can_modify", "fetched_at"])(eb),
         mergeable: keepKnownMergeableExpr(eb, "pr_checks"),
       }))));
     }

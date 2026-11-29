@@ -1,18 +1,21 @@
 // Step pod memory per repository: automatic from measured builds, an OOM kill raises it up to the environment's cap, and
 // the step pod carries it, the build priority class and, when the run was placed, the node. The warm target follows the
-// published version's size.
+// published version's size and whether the nodes reflink.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 import { groupsOf, parseSettings, quantity, stepPod, taskRequest, type Prepared } from "../src/build/pods.ts";
 import { createEnv } from "../src/build/envs.ts";
 import { raiseAfterOom, repoMemory, repoSizing, repoWarmTarget, setWarmTarget } from "../src/build/sizing.ts";
 import { warmKeyOf } from "../src/build/tasks.ts";
 import { recordWarmBytes } from "../src/build/warm-queue.ts";
+import { saveWarmReflink } from "../src/data/build/index.ts";
 import type { TaskStep } from "../web/src/api/types.ts";
 
 test("OOM kills raise a repo's step memory up to maxPodMemory; its step pod runs with it on the placed node", async () => {
   const db = await connectDb(":memory:");
+  await putRepos(db, { name: "app" });
   const s = parseSettings({ maxPodMemory: "16Gi", toolchainImages: { "rust-stable": "rust-stable:test" } });
   const start = await repoMemory(db, "app", s);
   const first = await raiseAfterOom(db, "app", s);
@@ -39,6 +42,7 @@ test("OOM kills raise a repo's step memory up to maxPodMemory; its step pod runs
 
 test("step memory follows measured builds; an OOM kill raises it for the next build and the raise is kept", async () => {
   const db = await connectDb(":memory:");
+  await putRepos(db, { name: "app" });
   const s = parseSettings({ memoryRequest: "8Gi", memoryLimit: "16Gi", maxPodMemory: "64Gi", toolchainImages: { "rust-stable": "rust-stable:test" } });
   await createEnv(db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 1, settings: s }, "op");
   const at = new Date().toISOString();
@@ -61,11 +65,16 @@ test("step memory follows measured builds; an OOM kill raises it for the next bu
 
 test("the warm target is chosen from the published version's size; an operator's choice overrides it", async () => {
   const db = await connectDb(":memory:");
+  await putRepos(db, { name: "app" });
   await recordWarmBytes(db, warmKeyOf("small"), 6.4e9);
   await recordWarmBytes(db, warmKeyOf("large"), 27e9);
   assert.equal(await repoWarmTarget(db, "small"), "tmpfs");
   assert.equal(await repoWarmTarget(db, "large"), "pvc", "a large version goes on the volume");
   assert.equal(await repoWarmTarget(db, "new"), "none", "nothing to start from before a publish");
+  await saveWarmReflink(db, "node-a", true);
+  assert.equal(await repoWarmTarget(db, "small"), "pvc", "where the nodes reflink, a small version goes on the volume too");
+  await saveWarmReflink(db, "node-b", false);
+  assert.equal(await repoWarmTarget(db, "small"), "tmpfs", "a node that cannot reflink keeps small versions in memory");
   await setWarmTarget(db, "large", "none", "op");
   assert.equal(await repoWarmTarget(db, "large"), "none");
   await setWarmTarget(db, "large", "auto", "op");

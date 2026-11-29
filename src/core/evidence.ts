@@ -12,8 +12,10 @@ export type PushWhat = "fix-up" | "CI fix" | "base merge" | "implementation sess
  * A recorded push. `lines`: the changed lines of the push; null when they were not recorded. `landed`: git reported the push
  * done, so the branch had its commit; one a crash came before landed as well when a head shows its commit. `small`: it changed
  * nothing of the PR that a model wrote (a base merge that left the PR's own diff the same, an autorepin), so it owes no review.
+ * `asked`: a fix-up a person asked for, which the patch check judged against their instructions: the work they approved, so on a
+ * merge-queue entry it owes no review (the review after the merge still reads it).
  */
-export type RecordedPush = OwnPush & { what: PushWhat; at: string; lines: number | null; landed: boolean; small: boolean };
+export type RecordedPush = OwnPush & { what: PushWhat; at: string; lines: number | null; landed: boolean; small: boolean; asked?: true };
 
 /** A row of `push_outcomes` that names the head it was made on. */
 export type OutcomePush = OwnPush & { action: string; at: string };
@@ -36,7 +38,8 @@ export function ownPushes(made: readonly MadePush[], edges: readonly PushEdge[],
   for (const e of edges) {
     const was = out.get(key(e));
     const small = e.kind === "conflict" && e.state === "merged" && e.ownDiff === "same";
-    if (!was || small) out.set(key(e), { from: e.from, to: e.to, what: WHAT[e.kind], at: e.at, lines: null, landed: false, small });
+    const asked = e.kind === "fixup" && e.source === "operator";
+    if (!was || small) out.set(key(e), { from: e.from, to: e.to, what: WHAT[e.kind], at: e.at, lines: null, landed: false, small, ...(asked ? { asked } : {}) });
   }
   for (const o of outcomes) {
     const was = out.get(key(o));
@@ -81,10 +84,6 @@ export const approvedHead = (pushes: readonly RecordedPush[], head: string, sinc
 const codePushes = (pushes: readonly RecordedPush[], reached: ReadonlySet<string>, since: string): RecordedPush[] =>
   pushes.filter((p) => !p.small && p.from !== p.to && p.at > since && (reached.has(p.to) || (p.landed && !reached.has(p.from))));
 
-/** Our pushes after `since` that changed the PR's own diff and that `head` holds: fix-ups, CI fixes and conflict resolutions; not a base merge that left the diff the same, an autorepin or the implementation session's revisions. */
-export const diffPushesSince = (pushes: readonly RecordedPush[], head: string, since: string): number =>
-  codePushes(pushes, ownHeads(pushes, head), since).filter((p) => p.what === "fix-up" || p.what === "CI fix" || p.what === "base merge").length;
-
 /** Up to when a person accepted a PR's code: an approval that answers no question (made after they last started or answered it, `said`) accepts what was pushed before it, else what they had seen (`since`). */
 export const agreedAt = (w: { approvedAt: string | null; since: string; said: string }): string => (w.approvedAt !== null && w.approvedAt > w.said ? w.approvedAt : w.since);
 
@@ -97,7 +96,8 @@ export type HeadReview = { head: string; at: string };
  * The review a started PR's head merges after, null when it needs none; `from`: only one made after this counts (null: any). Every entry
  * needs one but the merge entry, which needs:
  * - the one a person asked for;
- * - one at every push of ours since its start that changed more than a checked merge does, or at a later head of ours. No answer ends that.
+ * - one at every push of ours since its start that changed more than a checked merge does, or at a later head of ours, but a person's own
+ *   checked fix-up (`asked`). No answer ends that.
  *   A push under someone else's commits (its chain to the head is cut) needs one at what followed them;
  * - then what such a review says, until the person has been asked about it.
  */
@@ -108,7 +108,7 @@ export function neededReview(w: GoneOnPr, pushes: readonly RecordedPush[], head:
   let from = w.since, owed = false, reviewed = w.reviewAskedAt !== null || w.since > w.startedAt;
   const owe = (at: string): void => { owed = true; if (at > from) from = at; };
   if (w.reviewAskedAt !== null && !made.some((r) => r.at > w.reviewAskedAt!)) owe(w.reviewAskedAt);
-  for (const p of codePushes(pushes, reached, w.startedAt)) {
+  for (const p of codePushes(pushes, reached, w.startedAt).filter((x) => !x.asked)) {
     const on = reached.has(p.to);
     reviewed = true;
     // A head on the push was reviewed after it, whatever the times say; one that followed someone else's commits goes by them.
@@ -123,11 +123,12 @@ export function neededReview(w: GoneOnPr, pushes: readonly RecordedPush[], head:
 export type LandedApproval = { approvedAt: string; since: string; prOpenedAt: string | null };
 
 /** Why the merge of `head` gets a review of what it landed; null when it merged as a person approved it. */
-export function landedWhy(m: { head: string; approval: LandedApproval | null; pushes: readonly RecordedPush[] }): LandedWhy | null {
+export function landedWhy(m: { head: string; approval: LandedApproval | null; pushes: readonly RecordedPush[]; combined?: boolean }): LandedWhy | null {
   const a = m.approval;
   if (!a) return "rule";
   if (a.prOpenedAt !== null && Date.parse(a.prOpenedAt) > Date.parse(a.approvedAt)) return "implementation";
-  return codePushes(m.pushes, ownHeads(m.pushes, m.head), a.since).length ? "push" : null;
+  // A batch that combined it with overlapping PRs changed its own lines in the merge (src/merge/overlap.ts): that is our code too.
+  return m.combined || codePushes(m.pushes, ownHeads(m.pushes, m.head), a.since).length ? "push" : null;
 }
 
 // ---- CI
@@ -136,24 +137,25 @@ export type CiState = "success" | "failure" | "pending" | "none" | "unknown";
 type CheckLike = { name: string; state: string };
 
 /**
- * The CI state merging acts on: a failure whose failing checks are all on the optional list reads as if those
- * checks had not run (success when nothing else is pending or failing and some other check succeeded).
- * The stored `overall` and `checks` stay as GitHub reported them.
+ * The CI state merging acts on: the repo's optional checks read as if they had not run, failed or still running
+ * (success when nothing else is pending or failing and some other check succeeded). The stored `overall` and
+ * `checks` stay as GitHub reported them.
  */
 function effectiveOverall(overall: string, checks: CheckLike[], optional: readonly string[]): string {
-  if (overall !== "failure" || !optional.length) return overall;
-  const failing = checks.filter((c) => c.state === "failure");
-  if (!failing.length || failing.some((c) => !optional.includes(c.name))) return overall;
-  const rest = checks.filter((c) => c.state !== "failure").map((c) => c.state);
+  if ((overall !== "failure" && overall !== "pending") || !optional.length) return overall;
+  const opt = checks.filter((c) => optional.includes(c.name));
+  if (!opt.some((c) => c.state === overall)) return overall;
+  const rest = checks.filter((c) => !optional.includes(c.name)).map((c) => c.state);
+  if (rest.includes("failure")) return "failure";
   if (rest.includes("pending")) return "pending";
-  return rest.includes("success") ? "success" : "none";
+  return rest.includes("success") ? "success" : overall === "pending" ? "pending" : "none";
 }
 
 /** effectiveOverall with the repo's optional list and the PR's stored checks (JSON text or parsed). */
 function effectiveCiWith(optional: readonly string[], overall: string, checks: string | CheckLike[] | null | undefined): string {
-  if (overall !== "failure") return overall;
+  if (overall !== "failure" && overall !== "pending") return overall;
   let list: CheckLike[] = [];
-  try { list = typeof checks === "string" ? (JSON.parse(checks) as CheckLike[]) : checks ?? []; } catch { /* unreadable: stays failure */ }
+  try { list = typeof checks === "string" ? (JSON.parse(checks) as CheckLike[]) : checks ?? []; } catch { /* unreadable: stays as reported */ }
   return effectiveOverall(overall, list, optional);
 }
 
@@ -205,8 +207,10 @@ export const beyondPlanned = (files: readonly string[], planned: readonly string
 
 /** The first line of a fix-up request that names parts of the plan and nothing else (src/workflow/effects.ts fixInstructions). */
 export const PARTS_ONLY = "Fix these findings of the review, and nothing else:";
-/** A part's line in a fix-up request. */
-export const partLine = (p: { n: number; title: string; file?: string | null }): string => `${p.n}. ${p.title}${p.file ? ` (${p.file})` : ""}`;
+/** The line before the parts a fix-up request names after a person's own words or a review's finding. */
+export const PARTS_TOO = "Also fix these findings of the review:";
+/** A part's line in a fix-up request. A title that ends in parentheses and names no file gets empty ones, so its own are not read as a file. */
+export const partLine = (p: { n: number; title: string; file?: string | null }): string => `${p.n}. ${p.title}${p.file ? ` (${p.file})` : p.title.endsWith(")") ? " ()" : ""}`;
 
 /**
  * The parts a fix-up request names, when it names parts of the plan and nothing else: their titles and files. Null for a request with a
@@ -215,11 +219,22 @@ export const partLine = (p: { n: number; title: string; file?: string | null }):
 export function askedParts(instructions: string): { title: string; file: string | null }[] | null {
   const [first, ...lines] = instructions.split("\n");
   if (first !== PARTS_ONLY || !lines.length) return null;
+  return partLines(lines);
+}
+
+/** The parts a fix-up request with a person's own words or a review's finding names after them (PARTS_TOO); none when it names none. */
+export function partsBeside(instructions: string): { title: string; file: string | null }[] {
+  const at = instructions.lastIndexOf(`\n\n${PARTS_TOO}\n`);
+  return at < 0 ? [] : partLines(instructions.slice(at + PARTS_TOO.length + 3).split("\n")) ?? [];
+}
+
+/** Part lines (partLine) as titles and files; null when a line is none. */
+function partLines(lines: readonly string[]): { title: string; file: string | null }[] | null {
   const out: { title: string; file: string | null }[] = [];
   for (const l of lines) {
-    const m = /^\d+\. (.+?)(?: \(([^()]+)\))?$/.exec(l);
+    const m = /^\d+\. (.+?)(?: \(([^()]*)\))?$/.exec(l);
     if (!m) return null;
-    out.push({ title: m[1]!, file: m[2] ?? null });
+    out.push({ title: m[1]!, file: m[2] || null });
   }
   return out;
 }

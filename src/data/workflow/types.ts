@@ -16,12 +16,16 @@ export type WorkflowFact = {
   reviewAskedAt: string | null;
   /** The PR head the workflow last accepted (`base_head`); for an issue, the implementation head its files were shown at. */
   baseHead: string | null;
+  /** A PR's head a person last started, approved, answered or commanded the workflow at (`person_head`; `baseHead` on rows written before it was kept); null when no person did. */
+  personHead: string | null;
   /** The lower-case titles of the parts a person dropped from its plan, but the pre-merge review's findings; absent when none. */
   dropped?: string[];
   /** The pre-merge findings a person dropped from the plan of a workflow approved for merge: lower-case title and the head they were dropped at; absent when none. */
   droppedFindings?: { title: string; head: string | null }[];
   /** The lower-case titles of `droppedFindings` that still overrule the pre-merge review at the PR's head (the PR facts set it, src/core/facts.ts). */
   overruled?: string[];
+  /** The PR's workflow waits for its author (src/workflow/types.ts authorAsk): `auto` when the review asked, `person` when a person did. */
+  authorAsk?: "auto" | "person";
 };
 /** Live workflows of PRs, by the PR. */
 export type PrWorkflows = Map<RefKey, ItemWorkflow>;
@@ -44,7 +48,7 @@ export type NewWorkflow = {
 export type WorkflowPatch = Partial<Omit<ItemWorkflow, "id" | "repo" | "number" | "kind" | "startedBy" | "startedAt" | "startedVia" | "prNumber" | "version" | "updatedAt">>;
 /** An implement workflow of an issue and the PR it works on. */
 export type WorkflowLink = { workflowId: number; repo: string; issue: number; pr: number; live: boolean };
-export type WorkflowFilter = { live?: boolean; ids?: number[]; repos?: string[]; refs?: { repo: string; number: number }[]; states?: WorkflowState[]; logins?: string[]; approved?: boolean; recAfter?: string };
+export type WorkflowFilter = { live?: boolean; ids?: number[]; repos?: string[]; refs?: { repo: string; number: number }[]; /** Issue workflows whose implementation PR is one of these. */ prs?: { repo: string; number: number }[]; states?: WorkflowState[]; /** Rows these people started, approved or took over (any letter case). */ logins?: string[]; approved?: boolean; recAfter?: string; /** The row's own blocker column, a retired blocker included (workflowOf reads one as `other`). */ storedBlockers?: string[] };
 /** `via` defaults to `cli` (the archived rows of retired decisions have no surface). */
 export type WorkflowEvent = { workflowId: number | null; repo: string; number: number; login: string; kind: WorkflowEventKind | "archived"; via?: Surface | null; parsed?: Parsed | null; line?: string | null; at?: string; /** An answer's: when its question was asked. */ seenAt?: string | null };
 /** Up to when a person has seen an item and chose to go on with it (`since`), when they said so (`said`), and when someone last resumed it. */
@@ -60,9 +64,11 @@ export type StartedWork = {
   /** Merged PRs whose workflow ended done through the merge lately (fragments.ts endedByMerge): their post-merge review is that workflow's work. */
   merged: { repo: string; pr: number; startedBy: string; approvedBy: string | null }[];
 };
-export type StartedFilter = { /** Live states only. */ states?: WorkflowState[]; refs?: { repo: string; number: number }[]; login?: string; repos?: string[]; openOnly?: boolean };
+export type StartedFilter = { /** Live states only. */ states?: WorkflowState[]; refs?: { repo: string; number: number }[]; login?: string; repos?: string[]; openOnly?: boolean;
+  /** Only workflows a person started or approved: not those the automatic merge rule started that nobody approved. */
+  people?: boolean };
 
-export type LegState = "fixup" | "review" | "ci" | "queued" | "merged" | "cancelled" | "failed";
+export type LegState = "fixup" | "review" | "ci" | "queued" | "merged" | "cancelled" | "failed" | "parked";
 export type Preapproval = Omit<Selectable<DB["preapprovals"]>, "state"> & { state: LegState };
 export type LegRow = Preapproval;
 export type LegContext = { workflowId: number; entry: Entry; startedAt: string; since: string; reviewAskedAt: string | null };
@@ -81,7 +87,8 @@ export type NewFixupRequest = { repo: string; number: number; fromHead: string; 
 
 export type CommandRow = Selectable<DB["github_commands"]>;
 export type NewCommand = Pick<CommandRow, "comment_id" | "repo" | "number" | "pr" | "login" | "github_id" | "created_at" | "requested_at" | "parsed">;
-export type CommandState = "done" | "refused" | "ignored" | "expired";
+/** `asked`: an `ask <question>` put to Opus; its answer settles it `done` (or `refused` without one), to post. */
+export type CommandState = "done" | "refused" | "ignored" | "expired" | "asked";
 export type CommandSettle = { commentId: number; state: CommandState; result: string | null; reply: boolean; allowed: boolean; at: string };
 export type CommandProgress = { commentId: number; triedAt?: string; retryInc?: boolean; reply?: "posted" | "failed" | "none" };
 
@@ -94,7 +101,8 @@ export type RepinRow = Selectable<DB["autorepins"]>;
 export type RepinRequest = { repo: string; number: number; refRepo: string; refNumber: number; refBranch: string | null; login: string; githubId: number; off?: boolean; at?: string };
 export type RepinPatch = Partial<Pick<RepinRow, "state" | "sha" | "head" | "task_id" | "tries" | "tried_at" | "to_head" | "result" | "done_at" | "notice">>;
 
-export type ActionKind = "close" | "comment-close" | "merge";
+/** `ask-author`: the comment to a PR's author of a workflow that waits for them (src/workflow/effects.ts queueAuthorAsk). */
+export type ActionKind = "close" | "comment-close" | "merge" | "ask-author";
 export type ActionState = "pending" | "waiting-token" | "waiting-permission" | "done" | "failed" | "stopped" | "skipped";
 export type WorkflowAction = Omit<Selectable<DB["workflow_actions"]>, "kind" | "state"> & { kind: ActionKind; state: ActionState };
 /** How a close ends the item, as `workflow_actions.close_as` stores it. */

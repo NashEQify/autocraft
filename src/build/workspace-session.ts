@@ -9,6 +9,7 @@ import { CLAUDE_PROMPTS } from "../prompts/index.ts";
 import { promptTier } from "../remote/bundle.ts";
 import { noOwnRunnerReason, ownTaker } from "../remote/takers.ts";
 import { awaitCall, type Outcome } from "../remote/calls.ts";
+import { finishCallRun } from "../agents/runs.ts";
 import { addSession, claimSession, loadSessions, loadWorkspaceCallSince, moveWorkspaces, patchSessions, sweepSessions as sweepRows } from "../data/build/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
@@ -191,6 +192,7 @@ export async function runTrySession(ctx: StepContext): Promise<string> {
       throw e;
     }
 
+    await finishCallRun(db, out);
     const outcome = describeOutcome(out);
     await update({ outcome: outcome.slice(0, 300) });
     ctx.log(`session ${id}: model call ${callId} ${outcome}`);

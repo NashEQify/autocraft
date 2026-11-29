@@ -4,6 +4,9 @@
 /** Characters kept of one discussion entry and of a PR's whole discussion. */
 export const ENTRY_LIMIT = 1200;
 export const TOTAL_LIMIT = 9000;
+/** A maintainer's own entry is kept up to this many characters, and the entries a review must read have this budget of their own. */
+export const MAINT_ENTRY_LIMIT = 12000;
+export const MUST_LIMIT = 30000;
 
 export type DiscussionEntry = {
   kind: "thread" | "review" | "comment" | "note";

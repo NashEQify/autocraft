@@ -10,16 +10,17 @@ import { addFilingRepo, botRepos, offerState, setOffered, FILING_MAX, removeFili
 import { setGithubIdentity } from "../src/github/identity.ts";
 import { AppNotInstalledError } from "../src/github/install-token.ts";
 import { publicRepoNames } from "../src/public/status.ts";
-import { slugOf } from "../src/owners.ts";
+import { slugOf, UnknownOwnerError } from "../src/owners.ts";
 import { trackRepo, trackedNames } from "../src/repos.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "discord-filing-"));
 const db = await connectDb(join(dir, "d.db"));
 after(async () => { await db.close(); rmSync(dir, { recursive: true, force: true }); });
-await db.run(db.k.insertInto("repos").values({ name: "lumen", visibility: "public" }));
+await putRepos(db, { name: "lumen", visibility: "public" });
 await db.run(db.k.insertInto("tracked_repos").values({ name: "lumen" }).onConflict((oc) => oc.doNothing()));
 await setGithubIdentity(db, "test", "app");
 
@@ -37,7 +38,7 @@ test("a filing-only repo is offered and filed into as the app under its owner, a
   assert.deepEqual((await botRepos(db)).map((r) => `${r.owner}/${r.name}`).filter((s) => s.endsWith("sketchpad")), ["example-studio/sketchpad"]);
   assert.ok(!(await publicRepoNames(db)).includes("sketchpad"), "search stays on tracked repos");
   assert.ok(!(await trackedNames(db)).includes("sketchpad"), "sync and the pipeline never see it");
-  assert.ok(!slugOf("sketchpad").startsWith("example-studio/"), "only the filing grant knows its owner");
+  assert.throws(() => slugOf("sketchpad"), UnknownOwnerError, "only the filing grant knows its owner");
   await assert.rejects(trackRepo(db, "op", "other-org/sketchpad"), /filing-only/, "tracking cannot take a filing-only name");
   assert.equal(await botRefusal(db, "rep", "sketchpad"), null);
 

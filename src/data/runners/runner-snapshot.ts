@@ -4,9 +4,10 @@ import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import { loadPermissionDenials } from "../access/index.ts";
-import { loadTrackedRepos } from "../control/index.ts";
+import { loadMainFixApprovals, loadTrackedRepos } from "../control/index.ts";
 import { loadStartedWork } from "../workflow/index.ts";
 import { loadQueue } from "./calls-read.ts";
+import { FIX_RED_MAIN_KEY, FIX_RED_MAIN_REPOS_KEY, INTERACTIVE_PROMPTS } from "./calls-shared.ts";
 import { withdrawCalls } from "./calls-queue.ts";
 import { DROP_REASON } from "./cooloffs.ts";
 import { runnerCredentials, runnerRowOf, STATUS_FRESH_MS } from "./helpers.ts";
@@ -14,27 +15,34 @@ import { cachedSnapshot, dropSnapshotCache, keepSnapshot } from "./snapshot-cach
 import { settingsByLogin, USER_SETTING_KEYS } from "./user-settings.ts";
 import type { LowerLogin, RunnerSnapshot, StartedWork, SweepState, TakerSweepPlan } from "./types.ts";
 
-/** Calls whose prompt starts with one of these run in a login's Interactive slots; keep in step with the claim's rule. */
-const INTERACTIVE_LIKE = "discord.%";
+/** Calls whose prompt starts with one of these run in a login's Interactive slots; keep in step with the claim's rule (INTERACTIVE_PROMPTS). */
+const INTERACTIVE_LIKE = INTERACTIVE_PROMPTS.map((p) => `${p}%`);
 
 /** The reads of other modules the snapshot embeds; tests may pass fixed answers in their place. */
 export type SnapshotDeps = {
   started: (db: Db, now: number) => Promise<{ live: { repo: string; number: number; entry: string; startedBy: string; approvedBy: string | null; state: string; takenBy?: string[] }[]; prs: { repo: string; pr: number; startedBy: string; approvedBy: string | null; takenBy?: string[] }[]; merged?: { repo: string; pr: number; startedBy: string; approvedBy: string | null }[] }>;
   /** Non-write permission checks of every login with a live runner credential, by "login\nrepo", with when each was checked. */
   denials: (db: Db, logins: { runners: true }, now: number) => Promise<Map<string, { checkedAt: string }>>;
+  /** The repos approved for Fix red main, with who approved each (its calls are their work); left out, the control module's rows. */
+  mainFix?: (db: Db) => Promise<{ repo: string; by: string }[]>;
 };
-const REAL: SnapshotDeps = { started: loadStartedWork, denials: loadPermissionDenials };
+const mainFixApprovers = async (db: Db): Promise<{ repo: string; by: string }[]> => {
+  const [tracked, approvals] = await db.together(() => Promise.all([loadTrackedRepos(db), loadMainFixApprovals(db, "all")]));
+  return [...approvals].flatMap(([repo, a]) => (tracked.has(repo) ? [{ repo, by: a.by }] : []));
+};
+const REAL: SnapshotDeps = { started: loadStartedWork, denials: loadPermissionDenials, mainFix: mainFixApprovers };
 
-/** The workflow module's started-work rows in the shape the pure builder reads. */
-const startedOf = (w: Awaited<ReturnType<SnapshotDeps["started"]>>): StartedWork => ({
+/** The workflow module's started-work rows and the Fix red main approvals in the shape the pure builder reads. */
+const startedOf = (w: Awaited<ReturnType<SnapshotDeps["started"]>>, mainfix: { repo: string; by: string }[] = []): StartedWork => ({
   live: w.live.map((r) => ({ repo: r.repo, number: r.number, entry: r.entry, state: r.state, started_by: r.startedBy, approved_by: r.approvedBy, ...(r.takenBy && { taken_by: r.takenBy }) })),
   prs: w.prs.map((r) => ({ repo: r.repo, prNumber: r.pr, started_by: r.startedBy, approved_by: r.approvedBy, ...(r.takenBy && { taken_by: r.takenBy }) })),
   merged: (w.merged ?? []).map((r) => ({ repo: r.repo, prNumber: r.pr, started_by: r.startedBy, approved_by: r.approvedBy })),
+  mainfix,
 });
 
 /**
  * Every live Task Runner credential with its status, the settings of their users, live cool-offs, lease counts, permission denials and
- * started work, in one wave whatever the number of runners, repos and calls (`access` reads the denials of live runner logins itself).
+ * started work (with the Fix red main approvals), in one wave whatever the number of runners, repos and calls (`access` reads the denials of live runner logins itself).
  * Cached 2 s per `Db` (`snapshot-cache.ts`), dropped by the writers of runner state.
  */
 export function loadRunnerSnapshot(db: Db, now: number, deps?: SnapshotDeps): Promise<RunnerSnapshot> {
@@ -45,17 +53,18 @@ export function loadRunnerSnapshot(db: Db, now: number, deps?: SnapshotDeps): Pr
 async function readSnapshot(db: Db, now: number, deps: SnapshotDeps): Promise<RunnerSnapshot> {
   const q = queryDb(db);
   const iso = new Date(now).toISOString();
-  const [creds, settingRows, cooled, leases, started, denials] = await db.together(() => Promise.all([
+  const [creds, settingRows, cooled, leases, started, denials, mainfix] = await db.together(() => Promise.all([
     q.all(runnerCredentials(db, now).orderBy("t.id")),
     q.all(q.k.selectFrom("main.user_settings").select(["login", "key", "value"]).where(kx.inList(db, "key", USER_SETTING_KEYS))
       .where("login", "in", (eb) => eb.selectFrom("main.mcp_tokens").select("login").where("kind", "=", "runner").where("expires_at", ">", iso))),
     q.all(q.k.selectFrom("main.remote_cooloffs").select(["login", "until", "reason"]).where("until", ">", now)),
     q.all(q.k.selectFrom(kx.indexedBy(db, "main.remote_calls", "remote_calls_leased", "c"))
       .select((eb) => ["c.token_id", "c.user_login", "c.own_lane", eb.fn.countAll<number>().as("n"), eb.fn.max<number | null>("c.heartbeat_at").as("beat"),
-        eb.fn.coalesce(eb.fn.sum<number>(eb.case().when("c.prompt_id", "like", INTERACTIVE_LIKE).then(1).else(0).end()), eb.lit(0)).as("interactive")])
+        eb.fn.coalesce(eb.fn.sum<number>(eb.case().when(eb.or(INTERACTIVE_LIKE.map((p) => eb("c.prompt_id", "like", p)))).then(1).else(0).end()), eb.lit(0)).as("interactive")])
       .where("c.state", "=", kx.literal("leased")).groupBy(["c.token_id", "c.user_login", "c.own_lane"])),
     deps.started(db, now),
     deps.denials(db, { runners: true }, now),
+    (deps.mainFix ?? mainFixApprovers)(db),
   ]));
   const logins = [...new Set(creds.map((r) => r.login))];
 
@@ -85,7 +94,7 @@ async function readSnapshot(db: Db, now: number, deps: SnapshotDeps): Promise<Ru
   return {
     at: now, runners, settings: settingsByLogin(settingRows, logins),
     cooled: new Map(cooled.map((c) => [c.login.toLowerCase(), { until: new Date(Number(c.until)).toISOString(), reason: c.reason ?? DROP_REASON }] as const)),
-    denied: new Set(denials.keys()), leasedByLogin, started: startedOf(started),
+    denied: new Set(denials.keys()), leasedByLogin, started: startedOf(started, mainfix),
   };
 }
 
@@ -99,7 +108,7 @@ const lastSignature = new WeakMap<Db, string>();
 
 /**
  * The runners the taker rule reads, in a form that changes only when they or what decides their repos change: each one's login, role,
- * My repos, own repo list and skipped tasks. The planner adds it to its input, so work left for want of a taker is planned again when one
+ * My repos, own repo list, skipped tasks, Manual only switch and Fix red main opt-in. The planner adds it to its input, so work left for want of a taker is planned again when one
  * connects or comes back, without every status report waking the planner. Then, per user with an item choice, the repos of the items they
  * take (started work, or the work they started or approved), and the oldest cached non-write permission check of the takers' logins, so
  * the signature changes when that one expires. One wave: the grouped string, the takers with their item choice, the started work and the
@@ -121,7 +130,11 @@ async function readTakerSignature(db: Db, now: number, deps: SnapshotDeps): Prom
     q.get(q.k.selectFrom((eb) => eb.selectFrom("main.mcp_tokens as t").innerJoin("main.remote_helpers as h", "h.token_id", "t.id").leftJoin("main.access as a", "a.login", "t.login")
       .leftJoin("main.user_settings as us", (j) => j.onRef("us.login", "=", "t.login").on("us.key", "=", "repos"))
       .leftJoin("main.user_settings as sk", (j) => j.onRef("sk.login", "=", "t.login").on("sk.key", "=", "skip_tasks"))
-      .select((e) => [[e.fn<string>("lower", ["t.login"]), e.fn.coalesce("a.role", e.val("")), e.fn.coalesce("us.value", e.val("")), e.fn.coalesce("h.idle_repos", e.val("")), e.fn.coalesce("sk.value", e.val(""))]
+      .leftJoin("main.user_settings as mo", (j) => j.onRef("mo.login", "=", "t.login").on("mo.key", "=", "manual_only"))
+      .leftJoin("main.user_settings as fm", (j) => j.onRef("fm.login", "=", "t.login").on("fm.key", "=", FIX_RED_MAIN_KEY))
+      .leftJoin("main.user_settings as fr", (j) => j.onRef("fr.login", "=", "t.login").on("fr.key", "=", FIX_RED_MAIN_REPOS_KEY))
+      .select((e) => [[e.fn<string>("lower", ["t.login"]), e.fn.coalesce("a.role", e.val("")), e.fn.coalesce("us.value", e.val("")), e.fn.coalesce("h.idle_repos", e.val("")), e.fn.coalesce("sk.value", e.val("")), e.fn.coalesce("mo.value", e.val("")),
+        e.fn.coalesce("fm.value", e.val("")), e.fn.coalesce("fr.value", e.val(""))]
         .reduce((acc, part) => e(e(acc, "||", e.val(":")), "||", part)).as("k")])
       .distinct().where((e) => takerExpr(e, now)).as("ks"))
       .select(kx.groupConcat(db, "k", ";", kx.bytewise(db, "k")).as("s"))),
@@ -167,7 +180,7 @@ export async function loadSweepState(db: Db, now: number): Promise<SweepState> {
     q.all(q.k.selectFrom("main.remote_calls").select(["id", "no_taker_since"]).where("state", "=", "queued").where("no_taker_since", "is not", null)),
   ]));
   return {
-    snapshot, queue, pipelineRepos: [...tracked.values()].filter((r) => r.pipeline).map((r) => r.name).sort(),
+    snapshot, queue, pipelineRepos: [...tracked.values()].filter((r) => r.on).map((r) => r.name).sort(),
     noTakerRepos: new Map(noTaker.map((r) => [r.repo, Number(r.since)] as const)),
     marked: new Map(marked.map((r) => [Number(r.id), Number(r.no_taker_since)] as const)),
   };

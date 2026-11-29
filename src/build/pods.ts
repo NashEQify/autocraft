@@ -18,7 +18,7 @@ export type { KubeSettings };
 import { BuildError } from "./envs.ts";
 import { slugOf } from "../owners.ts";
 import { CACHE_VERSION, MAX_WARM_COMMAND } from "../worker/gate.ts";
-import { toolchainIdParts, WARM_COPY_CONTAINER, WARM_MEMORY_FACTOR, WARM_MEMORY_MAX_BYTES, WARM_VERIFY_CONFIGMAP, warmCopyParts, warmNodeVolume, warmTmpfsBytes, warmVerifyVolume, type WarmUse } from "./warm-mount.ts";
+import { toolchainIdParts, WARM_COPY_CONTAINER, WARM_MEMORY_FACTOR, WARM_MEMORY_MAX_BYTES, WARM_MOUNT, WARM_VERIFY_CONFIGMAP, warmCopyParts, warmNodeVolume, warmTmpfsBytes, warmVerifyVolume, type WarmUse } from "./warm-mount.ts";
 import { TOOLCHAIN_ID_CONTAINER } from "../warm/toolchain.ts";
 
 
@@ -446,7 +446,7 @@ function stepResources(s: KubeSettings, m: StepMemory | null | undefined, extraM
 export { WARM_MEMORY_FACTOR, WARM_MEMORY_MAX_BYTES };
 /** The memory a producer's pod adds for an in-memory target, or null when the target goes on the volume: no published version is known yet (the first build), or it is large. */
 export function warmMemory(warm: WarmPod): number | null {
-  if (!warm.bytes || warm.bytes <= 0) return null;
+  if (warm.volume || !warm.bytes || warm.bytes <= 0) return null;
   const bytes = Math.ceil(warm.bytes * WARM_MEMORY_FACTOR);
   return bytes > WARM_MEMORY_MAX_BYTES ? null : bytes;
 }
@@ -595,6 +595,10 @@ export type WarmPod = {
   bytes?: number | null;
   /** Blob sha256s consumers failed on (warm-sync's status): the publish fetches and repairs them. */
   recheck?: string[];
+  /** The pod's node, when its warm store's volume (`craft-warm-<node>`) is in the namespace: the restore copies from it. */
+  node?: string;
+  /** The nodes reflink warm copies into a pod's volume (loadWarmReflink): the target goes on the volume, never in memory. */
+  volume?: boolean;
 };
 /** At most this many rechecked blobs go into one publish's env. */
 export const MAX_RECHECK = 200;
@@ -653,6 +657,7 @@ export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskSt
       { name: "warm-meta", emptyDir: { sizeLimit: "1Mi" } }, { name: "warm-tmp", emptyDir: { sizeLimit: "2Gi" } },
       { name: "warm-verify", configMap: { name: WARM_VERIFY_CONFIGMAP, items: [{ key: "public.pem", path: "public.pem" }] } },
       { name: "warm-signing", secret: { secretName: c.s.signingSecret, items: [{ key: "private.pem", path: "private.pem" }], defaultMode: 0o440 } },
+      ...(warm!.node ? [warmNodeVolume({ node: warm!.node })] : []),
     );
   }
   const gateEnv = gateEnvOf(prepared);
@@ -726,8 +731,10 @@ function warmPhases(c: PodCtx, appImage: string, warm: WarmPod, slug: string, ta
   const phase = (name: string, env: object[], mounts: object[], extraMemory: number | null = null) =>
     container(name, appImage, stepResources(c.s, c.memory, extraMemory ?? 0), { args: ["worker", "pod", name], env, volumeMounts: [...mounts, tmp] });
   return {
-    restore: phase(WARM_RESTORE_CONTAINER, v({ STORE_URL: c.s.sccacheUrl!, KEY: warm.key, TARGET: target, VERIFY_KEYS: VERIFY_KEY, IMAGE: image, TOOLCHAIN_DIR, BAD_BLOBS_FILE, STAMP_FILE }),
-      [{ ...targetVolume, mountPath: target }, { name: "warm-meta", mountPath: "/meta" }, verify], extraMemory),
+    // The restore sets the checkout's mtimes (in the task's volume, before the steps copy it) for the version it restored.
+    restore: phase(WARM_RESTORE_CONTAINER, v({ STORE_URL: c.s.sccacheUrl!, KEY: warm.key, TARGET: target, VERIFY_KEYS: VERIFY_KEY, IMAGE: image, ENV_HASH: envHash, TOOLCHAIN_DIR, BAD_BLOBS_FILE, STAMP_FILE, ...(warm.node ? { SOURCE: WARM_MOUNT } : {}) }),
+      [{ name: "work", mountPath: "/work" }, { ...targetVolume, mountPath: target }, { name: "warm-meta", mountPath: "/meta" }, verify,
+        ...(warm.node ? [{ name: "warm-node", mountPath: WARM_MOUNT, subPath: warm.key, readOnly: true }] : [])], extraMemory),
     publish: phase(WARM_PUBLISH_CONTAINER, [
       ...v({ STORE_WRITE_URL: c.s.cacheWriteUrl!, KEY: warm.key, REPO: slug, SIGNING_KEY, TARGET: target, CARGO_HOME: "/cache/cargo", CHECKOUT: checkout, IMAGE: image, ENV_HASH: envHash, TOOLCHAIN_DIR, BAD_BLOBS_FILE, STAMP_FILE,
         ...(warm.recheck?.length ? { RECHECK: warm.recheck.filter((x) => /^[0-9a-f]{64}$/.test(x)).slice(0, MAX_RECHECK).join(",") } : {}) }),

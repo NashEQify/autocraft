@@ -12,6 +12,7 @@ import type { GuardedItem, GuardedRepo } from "../src/core/guard.ts";
 import type { ExecOpts } from "../src/fixup/git.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 import * as kx from "../src/db/kx.ts";
 
 const BOX = "ghp_box_account_token";
@@ -24,6 +25,7 @@ test("app identity: the installation token is the whole child environment; legac
   mkdirSync(SCRATCH, { recursive: true });
   const db = await connectDb(join(SCRATCH, `app-lane-${process.pid}.db`));
   await db.run(db.k.insertInto("tracked_repos").values({ name: "lane" }).onConflict((oc) => oc.doNothing()));
+  await putRepos(db, { name: "lane" });
   process.env.GITHUB_TOKEN = BOX;
   process.env.GH_TOKEN = BOX;
   let mintFails = false;

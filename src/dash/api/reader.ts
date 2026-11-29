@@ -62,7 +62,7 @@ export function queueTextFor(r: Reader, row: QueueRow): QueueRow {
   // a verification marked stale keeps its stored flag until the head is planned again.
   const verify = result && {
     ...result,
-    inconclusive: !veiled && result.state === "passed" && result.inconclusive,
+    inconclusive: !veiled && result.state === "passed" && result.inconclusive === true,
     ...(!r.staff || veiled
       ? { summary: null, note: null }
       : { summary: blankIfHidden(result.summary, r.hidden) || null, note: blankIfHidden(result.note, r.hidden) || null }),

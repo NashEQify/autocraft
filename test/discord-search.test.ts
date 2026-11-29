@@ -23,6 +23,7 @@ import { mapSeq } from "../src/async-seq.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { excluded } from "../src/db/kx.ts";
 import { sqliteOnly } from "./test-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "discord-search-"));
@@ -87,8 +88,7 @@ const emb = async (repo: string, number: number, vec: Uint8Array, at: string) =>
 
 before(async () => {
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "photocraft" }, { name: "secret" }]).onConflict((oc) => oc.doNothing()));
-  await db.run(db.k.insertInto("repos").values([{ name: "photocraft", owner: "storytold", visibility: "public" }, { name: "secret", owner: "storytold", visibility: "private" }])
-    .onConflict((oc) => oc.column("name").doUpdateSet(excluded(["visibility"]))));
+  await putRepos(db, [{ name: "photocraft", owner: "storytold", visibility: "public" }, { name: "secret", owner: "storytold", visibility: "private" }]);
   await db.run(db.k.insertInto("discord_channels").values([
     { channel_id: "c1", guild_id: "g1", guild_name: "G", name: "dev", watched: 1, default_repo: "photocraft" },
     { channel_id: "c2", guild_id: "g1", guild_name: "G", name: "off", watched: 0, default_repo: null },
@@ -316,7 +316,7 @@ describe("rest", () => {
 describe("repo named in the question", () => {
   before(async () => {
     await db.run(db.k.insertInto("tracked_repos").values({ name: "vectorcraft" }).onConflict((oc) => oc.doNothing()));
-    await db.run(db.k.insertInto("repos").values({ name: "vectorcraft", owner: "storytold", visibility: "public" }).onConflict((oc) => oc.column("name").doUpdateSet(excluded(["visibility"]))));
+    await putRepos(db, { name: "vectorcraft", owner: "storytold", visibility: "public" });
     const title = "Crash in layers";
     await db.run(db.k.insertInto("items").values({ repo: "vectorcraft", number: 1, kind: "issue", state: "OPEN", title, body: "", url: "https://github.com/storytold/vectorcraft/issues/1" }));
     await db.run(db.k.insertInto("item_embeddings").values({ repo: "vectorcraft", number: 1, model: "fake", hash: "h", vec: toBlob((await embedder.embed([title], "item"))[0]!), at: new Date().toISOString() }));

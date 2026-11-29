@@ -18,7 +18,7 @@ import { type Note, withNote } from "./note.ts";
 import { isUnsent, markUnsent, rateLimited, refusedWrite, unclearWrite } from "./unsent.ts";
 import { advisoryMade, byUs, commentMade, issueMade, nodeCommentMade, reviewMade, reviewReads, type GhRead } from "./made.ts";
 import { scrub } from "../runner/scrub.ts";
-import { ownerOf, slugOf, splitSlug } from "../owners.ts";
+import { knownOwner, ownerOf, slugOf, splitSlug } from "../owners.ts";
 import { AppError, appJwt, call, GITHUB_API } from "./app.ts";
 import type { AppOwner, AppSecrets } from "../dash/server/config.ts";
 import { currentJobId } from "../agents/call.ts";
@@ -27,7 +27,7 @@ import { createHash } from "node:crypto";
 import { giveaway } from "../security/rules.ts";
 import { filterSeq, forEachSeq } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
-import { abandonWrites, addOwnCommits, addOwnPush, addPushOutcomes, beginWrite, finishWrite, landOwnPush, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries } from "../data/control/index.ts";
+import { abandonWrites, addOwnCommits, addOwnPush, addPushOutcomes, beginWrite, finishWrite, landOwnPush, loadMadeBefore, loadPaceRooms, loadPaceWaits, loadTakenWrites, loadWriteTries } from "../data/control/index.ts";
 import { openDb } from "../db/open.ts";
 import { effect } from "../db/effects.ts";
 
@@ -161,10 +161,10 @@ export class WritePacedError extends Error {
  * The key's owner: the owner of the repo the audit target names (`repo#number`, `repo:branch`, or an org name). The
  * box account (`legacy`) has one key for all owners, since GitHub limits a user token per account.
  */
-function paceOwner(identity: string, target: string, owner?: string): string {
+function paceOwner(identity: string, target: string, owner?: string | null): string {
   if (identity === "legacy") return "";
   const name = target.split(/[#:]/)[0]!;
-  return owner ?? (ownerOf(name) || name);
+  return owner ?? knownOwner(name) ?? name;
 }
 
 /**
@@ -179,8 +179,31 @@ export async function pipelineWriteWaits(db: Db, action: string, repos: readonly
   return new Map(repos.map((r) => [r, waits.get(`${action}\t${identity}\t${owners.get(r)!}`) ?? 0]));
 }
 
+/**
+ * Per repo, the pacing key the pipeline's writes there count against (made as the app, or the box account while writes use it), how
+ * many writes it may start now, and when the next one past that room may start. The planner reads it so it queues no more write
+ * jobs than the budget serves.
+ */
+export async function pipelineWriteRooms(db: Db, repos: readonly string[], now: number = Date.now()): Promise<Map<string, { key: string; room: number; nextAt: number }>> {
+  if (!repos.length) return new Map();
+  const identity = await githubIdentity(db) === "box" ? "legacy" : "app";
+  const owners = new Map(repos.map((r) => [r, paceOwner(identity, r)] as const));
+  const rooms = await loadPaceRooms(db, [...new Set(owners.values())].map((owner) => ({ identity, owner })), now);
+  return new Map(repos.map((r) => {
+    const key = `${identity}\t${owners.get(r)!}`;
+    return [r, { key, ...rooms.get(key)! }] as const;
+  }));
+}
+
+/** The wait line of work held for the GitHub write budget until `at` (ms): "GitHub write budget: retry at hh:mm UTC". */
+export const budgetLine = (at: number): string => `GitHub write budget: retry at ${new Date(at).toISOString().slice(11, 16)} UTC`;
+/** When a paced write may be tried again (ms). */
+export const pacedAt = (e: WritePacedError, now: number = Date.now()): number => now + e.waitMs;
+/** When a paced write may be tried again, as the wait line shows it. */
+export const pacedLine = (e: WritePacedError, now: number = Date.now()): string => budgetLine(pacedAt(e, now));
+
 /** Adds the `started` row when the key is under budget (the module counts the key's rows of the last hour under the writer lock); else how long to wait before the window frees. */
-async function tryBegin(w: Writer, action: string, target: string, details: Details, now: number, ownerArg?: string): Promise<{ id: number; paceOwner: string | null } | { wait: number }> {
+async function tryBegin(w: Writer, action: string, target: string, details: Details, now: number, ownerArg?: string | null): Promise<{ id: number; paceOwner: string | null } | { wait: number }> {
   const identity = String(details.identity ?? "");
   const pace = identity.startsWith("user:") ? null : { identity, owner: paceOwner(identity, target, ownerArg), bulk: BULK_ACTIONS.has(action) };
   return await beginWrite(w.db, { at: new Date(now).toISOString(), login: w.login, action, target, details, pace });
@@ -255,7 +278,7 @@ function untrack(id: number): void {
  * throws WritePacedError when the wait would pass the bound. After stopWrites it parks instead, once `beforePark` has undone
  * what the caller began (the rows of a batch it added before this one).
  */
-async function begin(w: Writer, action: string, target: string, details: Details, owner?: string, beforePark?: () => Promise<void>): Promise<number> {
+async function begin(w: Writer, action: string, target: string, details: Details, owner?: string | null, beforePark?: () => Promise<void>): Promise<number> {
   // The caller is past the bookkeeping of its earlier write.
   owed = Math.max(0, owed - 1);
   wake?.();
@@ -850,7 +873,7 @@ export async function createBotIssue(w: Writer, g: GuardedFiling, exec: Exec, o:
       (x) => { const m = x.stdout.match(/https:\/\/github\.com\/\S+\/issues\/(\d+)/); return m ? { url: m[0], number: Number(m[1]) } : {}; },
       (x) => (x.code === 0 && /https:\/\/github\.com\/\S+\/issues\/\d+/.test(x.stdout) ? null : oneLine(x.stderr || x.stdout) || `exit code ${x.code}`),
       { key: onceKey(o.repo, title, body), replay: ghReplay, find: async (since, taken) => {
-        const made = await issueMade(ghRead((_cmd, args) => asBot(w, g, exec, args)), { repo: o.repo, title, body, since, mine: await byUs(w.db), taken });
+        const made = await issueMade(ghRead((_cmd, args) => asBot(w, g, exec, args)), { repo: o.repo, owner: g.owner, title, body, since, mine: await byUs(w.db), taken });
         if (made) found = since;
         return made;
       } }, g.owner);
@@ -892,7 +915,8 @@ async function rerunOf(identity: string, exec: Exec, repo: string, runId: number
   const fail = (why: string): { off: ExecResult } => ({ off: { code: 1, stdout: "", stderr: `run ${runId} not rerun: ${why}` } });
   try {
     const r = await exec("gh", ["api", `repos/${slugOf(repo)}/actions/runs/${runId}`], identity === "legacy" ? { inherit: true } : undefined);
-    if (r.code !== 0) return fail("the run could not be read");
+    // A read that never went out (no installation token) says so: the caller asks again instead of counting a refusal.
+    if (r.code !== 0) return r.sent === false ? { off: { ...fail(`the run could not be read: ${oneLine(r.stderr).slice(0, 120)}`).off, sent: false } } : fail("the run could not be read");
     const run = JSON.parse(r.stdout) as { head_sha?: string; run_attempt?: number; status?: string };
     if (run.head_sha !== head) return fail("it belongs to another commit");
     const attempt = typeof run.run_attempt === "number" ? run.run_attempt : 1;

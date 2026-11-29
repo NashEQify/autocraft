@@ -3,24 +3,15 @@
 // maintainers also see override notes. The access list and every write here
 // are for operators. The server has already checked the Origin, the CSRF
 // header and the body size on POSTs.
-import { filtered, isHiddenRepo, listAuditPage, loadStepApprovals, loadTrackedRepos, setPipelineFlags, type HiddenRepos } from "../../data/control/index.ts";
+import { filtered, isHiddenRepo, listAuditPage, loadMainFixApprovals, loadRepoSwitches, loadTrackedRepos, setMainFixApproval, setRepoSwitches, type HiddenRepos } from "../../data/control/index.ts";
 import { endSessionById, listSessions, loadOverrides } from "../../data/access/index.ts";
 import { mayRunRepo } from "../repo-access.ts";
 import type {
-  AccessOverview, AuditEntry, AuditPage, Contributor, ContributorList, ContributorSort, RulePreview, RepoApproval, Tier, TrackedRepo, WhitelistRule,
+  AccessOverview, AuditEntry, AuditPage, Contributor, ContributorList, ContributorSort, RulePreview, RepoApproval, RepoSwitch, Tier, TrackedRepo, WhitelistRule,
 } from "../../../web/src/api/types.ts";
 import { AccessError, addLogin, getAccess, isRole, LOGIN, listAccess, removeLogin, ROLES, setRole } from "../../access.ts";
-import { setApproval } from "../../labels/approval.ts";
-import { setCommentApproval } from "../../act/approval.ts";
-import { setPushApproval } from "../../fixup/approval.ts";
-import { setFixIssueApproval } from "../../implement/approval.ts";
-import { setMergeApproval } from "../../merge/approval.ts";
-import { setCiApproval } from "../../merge/ci-approval.ts";
 import { optionalChecksOf, seenChecksOf, setOptionalCheck } from "../../optional-checks.ts";
-import { setMainFixApproval } from "../../mainfix/approval.ts";
-import { setStatusApproval } from "../../prstatus/approval.ts";
 import { setWorkspaceExcluded, workspaceExcluded } from "../../sandbox/workspace.ts";
-import { setSingleMergeMax, singleMergeMax } from "../../merge/single.ts";
 import { isFeature, repoSwitches, shownFeatures } from "../../build/features.ts";
 import { switchFeature } from "./build.ts";
 import { countPlan, planLabelsOf } from "../../labels/plan.ts";
@@ -31,7 +22,6 @@ import { dropSessionTokens } from "../server/user-tokens.ts";
 import { endTokens, listAllTokens, revokeAnyToken } from "../mcp/tokens.ts";
 import { HttpError } from "../server/util.ts";
 import type { Req } from "../types.ts";
-import type { Step } from "../../data/control/types.ts";
 import { hiddenRepos, visibleRepos } from "./visible.ts";
 import { canSeeInternals } from "./staff.ts";
 import type { Db } from "../../db/index.ts";
@@ -40,15 +30,16 @@ import { setting } from "../../data/control/index.ts";
 const NOTE_MAX = 300;
 const ACCESS_NOTE_MAX = 500;
 const AUDIT_PAGE = 50;
-// Accounts and access (who can sign in, sessions) are audited for operators only.
-export const operatorOnly = (a: string) => a.startsWith("access-") || a.startsWith("github-app-") || a.startsWith("github-mention-") || a.startsWith("app-") || a.startsWith("account-") || a.startsWith("mcp-token-") || a.startsWith("runner-") || ["session-revoke", "sign-in", "sign-in-refused", "usage-reserve", "my-repos", "max-calls", "interactive-slots", "manual-only", "transcript-store"].includes(a);
+// Accounts and access (who can sign in, sessions), the abuse protections and the instance identity are audited for operators only.
+export const operatorOnly = (a: string) => a.startsWith("access-") || a.startsWith("github-app-") || a.startsWith("github-mention-") || a.startsWith("app-") || a.startsWith("account-") || a.startsWith("mcp-token-") || a.startsWith("runner-") || ["session-revoke", "sign-in", "sign-in-refused", "usage-reserve", "my-repos", "max-calls", "interactive-slots", "manual-only", "transcript-store",
+    "abuse-limits", "outside-release", "outside-release-author", "stage-trip", "github-identity", "home-owner", "owners-explicit", "env-rotate-key"].includes(a);
 export const AUDIT_ACTIONS = [
   "answer", "undo", "dispute", "dispute-resolve", "answer-sweep", "adopt", "opinion", "opinion-retract", "comment", "override", "rule", "access-add", "access-remove", "access-role",
-  "session-revoke", "mcp-token-create", "mcp-token-revoke", "app-owner-allow", "app-owner-remove", "app-install-removed", "webhook-redeliver", "app-foreign-install-ack", "runner-migrate", "runner-approve", "runner-deny", "runner-revoke", "runner-scopes", "usage-reserve", "my-repos", "max-calls", "interactive-slots", "manual-only", "runner-private", "remote-pick", "remote-unpick", "remote-pick-minutes", "sign-in", "sign-in-refused", "account-add", "account-change", "account-login-start", "account-login-code", "account-login-cancel", "account-token-start", "account-token-code", "account-token-cancel", "account-token-set", "account-token-remove", "account-sign-out", "account-refresh", "repo-track", "repo-untrack", "reference-import", "labels-approve", "labels-revoke", "labels-apply", "merge-approve", "merge-revoke", "comment-approve", "comment-revoke", "act-comment", "act-close", "act-reopen", "act-open-issue", "discord-issue-open", "discord-issue-bot", "discord-issue-label", "act-unlabel", "act-transfer", "act-request-reviewers", "act-skip", "push-approve", "push-revoke", "fixup-push", "fixup-comment", "fixup-comment-edit", "fixissue-approve", "fixissue-revoke", "prstatus-approve", "prstatus-revoke", "pr-status-comment", "pr-status-comment-edit", "pr-status-ping", "mainfix-approve", "mainfix-revoke", "optional-check-add", "optional-check-remove", "fixissue-push", "fixissue-pr", "fixissue-comment", "implement-push", "implement-pr", "implement-comment",
-  "job-request", "job-cancel", "security-scan-start", "security-scan-stop", "security-finding-dismiss", "security-finding-backlog", "security-finding-reopen", "security-finding-fix", "security-finding-land", "security-finding-advisory", "security-finding-publish", "security-land-push", "security-land", "security-land-opened", "security-landed", "security-advisory", "security-advisory-fork", "security-advisory-push", "security-advisory-pr", "security-advisory-ready", "security-publish", "security-published", "security-cve", "pipeline-switch", "stage-limit", "limit-reset", "pilot-set", "pilot-clear", "repo-pipeline", "github-identity", "review-post", "review-edit", "batch-again", "reopen", "backlog-bulk", "withdraw",
-  "single-merge-max", "label-create", "batch-pr-close", "fork-create", "assign", "unassign", "merge", "batch-push", "batch-pr", "shared-repos",
-  "fasttrack-add", "fasttrack-remove", "fasttrack-weight", "abuse-limits", "outside-release", "outside-release-author", "merge-hold", "merge-release", "batch-remove", "batch-stop", "areas-edit", "areas-accept", "ci-approve", "ci-revoke", "ci-run-approve", "ci-rerun", "cifix-push", "cifix-comment", "cifix-check", "postmerge-file", "eval-issue", "eval-comment", "eval-repo", "postmerge-file-one", "nightly-issue", "nightly-select", "postmerge-review", "postmerge-backfill",
-  "act-group-applied", "answer-used", "base-changed", "batch-end-too-late", "batch-hold", "batch-blame", "batch-rerun", "batch-merged-after-end", "batch-start", "carry-queued", "classify-run", "compare-again", "conflict-comment", "conflict-comment-edit", "conflict-push", "conversation-card", "conversation-card-dismiss", "conversation-card-edit", "decision-withdrawn", "duplicate-answer", "duplicate-group-ended", "duplicate-member-released", "duplicate-superseded", "env-change", "env-create", "env-rotate-key", "fix-again", "fixissue-check", "fixissue-claim", "fixissue-unclaim", "fixup-check", "item-gone", "merge-answer-superseded", "merge-held-for-discussion", "merge-question-withdrawn", "merge-refused", "preapproval", "github-app-register", "github-app-register-failed", "github-app-remove", "github-app-login-mode", "github-mention-set", "github-mention-clear", "github-app-link-create", "github-app-link-revoke", "github-app-link-use", "github-app-manager", "operator-fixup", "review-again", "scope-answer-lapsed", "task-cancel", "verify-again", "workspace-exclude", "transcript-store",
+  "session-revoke", "mcp-token-create", "mcp-token-revoke", "app-owner-allow", "app-owner-remove", "app-install-removed", "webhook-redeliver", "app-foreign-install-ack", "runner-migrate", "runner-approve", "runner-deny", "runner-revoke", "runner-scopes", "runner-rename", "usage-reserve", "my-repos", "max-calls", "interactive-slots", "manual-only", "runner-private", "remote-pick", "remote-unpick", "remote-pick-minutes", "sign-in", "sign-in-refused", "account-add", "account-change", "account-login-start", "account-login-code", "account-login-cancel", "account-token-start", "account-token-code", "account-token-cancel", "account-token-set", "account-token-remove", "account-sign-out", "account-refresh", "repo-track", "repo-untrack", "reference-import", "labels-approve", "labels-revoke", "labels-apply", "merge-approve", "merge-revoke", "comment-approve", "comment-revoke", "act-comment", "act-close", "act-reopen", "act-open-issue", "discord-issue-open", "discord-issue-bot", "discord-issue-label", "act-unlabel", "act-transfer", "act-request-reviewers", "act-skip", "push-approve", "push-revoke", "fixup-push", "fixup-comment", "fixup-comment-edit", "fixissue-approve", "fixissue-revoke", "prstatus-approve", "prstatus-revoke", "pr-status-comment", "pr-status-comment-edit", "pr-status-ping", "mainfix-approve", "mainfix-revoke", "optional-check-add", "optional-check-remove", "fixissue-push", "fixissue-pr", "fixissue-comment", "implement-push", "implement-pr", "implement-comment",
+  "job-request", "job-cancel", "security-scan-start", "security-scan-stop", "security-finding-dismiss", "security-finding-backlog", "security-finding-reopen", "security-finding-fix", "security-finding-land", "security-finding-advisory", "security-finding-publish", "security-land-push", "security-land", "security-land-opened", "security-landed", "security-advisory", "security-advisory-fork", "security-advisory-push", "security-advisory-pr", "security-advisory-ready", "security-publish", "security-published", "security-cve", "pipeline-switch", "stage-limit", "limit-reset", "pilot-set", "pilot-clear", "repo-pipeline", "github-identity", "home-owner", "owners-explicit", "review-post", "review-edit", "batch-again", "reopen", "backlog-bulk", "withdraw",
+  "single-merge-max", "merge-train-depth", "merge-train-note", "merge-train-depth", "merge-train-note", "label-create", "batch-pr-close", "fork-create", "assign", "unassign", "merge", "batch-push", "batch-pr", "shared-repos",
+  "fasttrack-add", "fasttrack-remove", "fasttrack-weight", "abuse-limits", "outside-release", "outside-release-author", "merge-hold", "merge-release", "batch-remove", "batch-stop", "areas-edit", "areas-accept", "prompt-edit", "prompt-rollback", "ci-approve", "ci-revoke", "ci-run-approve", "ci-runs-recheck", "ci-rerun", "cifix-push", "cifix-comment", "cifix-check", "postmerge-file", "eval-issue", "eval-comment", "eval-repo", "postmerge-file-one", "nightly-issue", "nightly-select", "postmerge-review", "postmerge-backfill", "postmerge-followup-implement",
+  "act-group-applied", "answer-used", "base-changed", "batch-end-too-late", "batch-hold", "batch-blame", "batch-rerun", "batch-merged-after-end", "batch-start", "carry-queued", "classify-run", "compare-again", "conflict-comment", "conflict-comment-edit", "conflict-push", "conversation-card", "conversation-card-dismiss", "conversation-card-edit", "decision-withdrawn", "duplicate-answer", "duplicate-group-ended", "duplicate-member-released", "duplicate-superseded", "env-change", "env-create", "env-rotate-key", "fix-again", "fixissue-check", "fixissue-claim", "fixissue-unclaim", "fixup-check", "item-gone", "merge-answer-superseded", "merge-freshness", "merge-held-for-discussion", "merge-question-withdrawn", "merge-refused", "preapproval", "github-app-register", "github-app-register-failed", "github-app-remove", "github-app-login-mode", "github-mention-set", "github-mention-clear", "github-app-link-create", "github-app-link-revoke", "github-app-link-use", "github-app-manager", "operator-fixup", "review-again", "scope-answer-lapsed", "task-cancel", "verify-again", "workspace-exclude", "transcript-store",
 ];
 
 const isOperator = (req: Req): boolean => req.user.role === "operator";
@@ -279,22 +270,21 @@ export async function allRepos(db: Db, req: Req): Promise<TrackedRepo[]> {
 /** Every known repo, or the named one, with its settings: one wave whatever the number of repos (and one before it for the tracked names outside a read request, which shares them). */
 async function repoRows(db: Db, req: Req, only?: string): Promise<TrackedRepo[]> {
   const tracked = [...(await loadTrackedRepos(db, only === undefined ? undefined : [only])).keys()];
-  const [rows, approvals, plans, optional, seen, shown, switches] = await db.together(() => Promise.all([
-    listAll(db), loadStepApprovals(db, tracked), planLabelsOf(db, tracked), optionalChecksOf(db), seenChecksOf(db, tracked), shownFeatures(db), repoSwitches(db),
+  const [rows, mainFix, plans, optional, seen, shown, switches] = await db.together(() => Promise.all([
+    listAll(db), loadMainFixApprovals(db, tracked), planLabelsOf(db, tracked), optionalChecksOf(db), seenChecksOf(db, tracked), shownFeatures(db), repoSwitches(db),
   ]));
   return await Promise.all(rows.filter((r) => only === undefined || r.name === only).map(async (r): Promise<TrackedRepo> => {
     const t = !!r.tracked;
-    const of = approvals.get(r.name) ?? {};
-    const approval = (step: Step): RepoApproval | null => t ? { approved: !!of[step], approvedBy: of[step]?.by ?? null, approvedAt: of[step]?.at ?? null } : null;
     const c = countPlan(plans.get(r.name) ?? []);
-    const labels = approval("labels");
+    const fix = mainFix.get(r.name);
+    const mainFixing: RepoApproval | null = t ? { approved: !!fix, approvedBy: fix?.by ?? null, approvedAt: fix?.at ?? null } : null;
     const canSwitch = t && await maySwitch(req, r.name);
     return {
       name: r.name, owner: r.owner, tracked: t, openPrs: r.open_prs, openIssues: r.open_issues, mirrored: r.rows, syncedAt: r.synced_at,
-      labels: labels && { ...labels, toAdd: c.toAdd, skipped: c.already + c.unsettled, conflicts: c.conflicts },
-      merging: approval("merge"), pushing: approval("push"), commenting: approval("comment"), fixing: approval("fixissue"), mainFixing: approval("mainfix"), ciApproving: approval("ci"), statusComments: approval("prstatus"),
+      labels: t ? { toAdd: c.toAdd, skipped: c.already + c.unsettled, conflicts: c.conflicts } : null,
+      mainFixing,
       optionalChecks: t ? optional(r.name) : [], seenChecks: t ? seen.get(r.name) ?? [] : [],
-      pipeline: t && !!r.pipeline,
+      on: t && !!r.on,
       canSwitch,
       canManage: canSwitch,
       buildFeatures: t ? shown.map((feature) => ({ feature, on: switches(feature, r.name) })) : [],
@@ -307,51 +297,6 @@ async function oneRepo(db: Db, req: Req, name: string): Promise<TrackedRepo> {
   const [r] = await repoRows(db, req, name);
   if (!r) throw new HttpError(404, `${name} is not a known repo`);
   return r;
-}
-
-// An operator, or a maintainer with write access to the repo, lets the Label stage write to a repo on GitHub.
-export async function labelsApproval(db: Db, req: Req, approved: boolean): Promise<TrackedRepo> {
-  const name = required(body(req).name, "name");
-  await requireRunRepo(req, name);
-  const changed = await refused(async () => {
-    try {
-      return await setApproval(db, req.user.login, name, approved);
-    } catch (e) {
-      throw new RepoError((e as Error).message);
-    }
-  });
-  if (!changed) throw new HttpError(409, `${name} is ${approved ? "already" : "not"} approved for labelling`);
-  return await oneRepo(db, req, name);
-}
-
-// An operator, or a maintainer with write access to the repo, lets the pipeline merge pull requests in a repo.
-export async function mergeApproval(db: Db, req: Req, approved: boolean): Promise<TrackedRepo> {
-  const name = required(body(req).name, "name");
-  await requireRunRepo(req, name);
-  const changed = await refused(async () => {
-    try {
-      return await setMergeApproval(db, req.user.login, name, approved);
-    } catch (e) {
-      throw new RepoError((e as Error).message);
-    }
-  });
-  if (!changed) throw new HttpError(409, `${name} is ${approved ? "already" : "not"} approved for merging`);
-  return await oneRepo(db, req, name);
-}
-
-// An operator, or a maintainer with write access to the repo, lets the pipeline approve the CI runs GitHub holds for outside contributors' PRs in a repo.
-export async function ciApproval(db: Db, req: Req, approved: boolean): Promise<TrackedRepo> {
-  const name = required(body(req).name, "name");
-  await requireRunRepo(req, name);
-  const changed = await refused(async () => {
-    try {
-      return await setCiApproval(db, req.user.login, name, approved);
-    } catch (e) {
-      throw new RepoError((e as Error).message);
-    }
-  });
-  if (!changed) throw new HttpError(409, `${name} is ${approved ? "already" : "not"} approved for approving CI runs`);
-  return await oneRepo(db, req, name);
 }
 
 export async function workspaceInfo(db: Db, req: Req): Promise<{ excluded: string[] }> {
@@ -369,64 +314,7 @@ export async function setWorkspaceInfo(db: Db, req: Req): Promise<{ excluded: st
   }
 }
 
-export const singleMerge = async (db: Db): Promise<{ max: number }> => ({ max: await singleMergeMax(db) });
-
-// Only an operator changes how many ready PRs merge one at a time.
-export async function setSingleMerge(db: Db, req: Req): Promise<{ max: number }> {
-  requireOperator(req, "change the single-merge limit");
-  try {
-    return { max: await setSingleMergeMax(db, body(req).max, req.user.login) };
-  } catch (e) {
-    throw new HttpError(400, (e as Error).message);
-  }
-}
-
-// An operator, or a maintainer with write access to the repo, lets the pipeline comment on and close items in a repo.
-export async function commentApproval(db: Db, req: Req, approved: boolean): Promise<TrackedRepo> {
-  const name = required(body(req).name, "name");
-  await requireRunRepo(req, name);
-  const changed = await refused(async () => {
-    try {
-      return await setCommentApproval(db, req.user.login, name, approved);
-    } catch (e) {
-      throw new RepoError((e as Error).message);
-    }
-  });
-  if (!changed) throw new HttpError(409, `${name} is ${approved ? "already" : "not"} approved for commenting`);
-  return await oneRepo(db, req, name);
-}
-
-// An operator, or a maintainer with write access to the repo, lets the pipeline push fix-up commits to contributors' branches in a repo.
-export async function pushApproval(db: Db, req: Req, approved: boolean): Promise<TrackedRepo> {
-  const name = required(body(req).name, "name");
-  await requireRunRepo(req, name);
-  const changed = await refused(async () => {
-    try {
-      return await setPushApproval(db, req.user.login, name, approved);
-    } catch (e) {
-      throw new RepoError((e as Error).message);
-    }
-  });
-  if (!changed) throw new HttpError(409, `${name} is ${approved ? "already" : "not"} approved for pushing`);
-  return await oneRepo(db, req, name);
-}
-
-// An operator, or a maintainer with write access to the repo, lets the pipeline open fix PRs for issues in a repo.
-export async function fixIssueApproval(db: Db, req: Req, approved: boolean): Promise<TrackedRepo> {
-  const name = required(body(req).name, "name");
-  await requireRunRepo(req, name);
-  const changed = await refused(async () => {
-    try {
-      return await setFixIssueApproval(db, req.user.login, name, approved);
-    } catch (e) {
-      throw new RepoError((e as Error).message);
-    }
-  });
-  if (!changed) throw new HttpError(409, `${name} is ${approved ? "already" : "not"} approved for fixing issues`);
-  return await oneRepo(db, req, name);
-}
-
-// An operator, or a maintainer with write permission on the repo (read live from GitHub), switches the pipeline stages on or off for it (off: sync only).
+// An operator, or a maintainer with write permission on the repo (read live from GitHub), switches its automatic work on or off (off: only what people start runs there).
 const maySwitch = async (req: Req, repo: string): Promise<boolean> => await mayRunRepo(req.user, repo);
 
 /** One repo's build feature switch (src/dash/api/build.ts switchFeature holds the rule). */
@@ -439,18 +327,32 @@ export async function buildFeatureSwitch(db: Db, req: Req): Promise<TrackedRepo>
   return await oneRepo(db, req, name);
 }
 
-export async function pipelineSwitch(db: Db, req: Req, on: boolean): Promise<TrackedRepo> {
-  const name = required(body(req).name, "name");
-  if (!await maySwitch(req, name)) throw new HttpError(403, "only an operator, or a maintainer with write access to the repo, switches its pipeline");
+async function switchOf(db: Db, req: Req, repo: string): Promise<RepoSwitch> {
+  const s = (await loadRepoSwitches(db, [repo])).get(repo);
+  if (!s) throw new HttpError(404, `${repo} is not tracked`);
+  return { repo, on: s.on, by: s.by, at: s.at, mayFlip: await maySwitch(req, repo) };
+}
+
+/** GET /api/repos/:repo/switch: one tracked repo's switch, for anyone who may see the repo. */
+export async function repoSwitch(db: Db, req: Req, repo: string): Promise<RepoSwitch> {
+  if (isHiddenRepo(await hiddenRepos(db, req), repo)) throw new HttpError(404, `${repo} is not tracked`);
+  return await switchOf(db, req, repo);
+}
+
+/** POST /api/repos/:repo/switch `{ on }`: on, AutoCraft also works the items nobody started in the repo; off, only what people start runs there. */
+export async function flipRepoSwitch(db: Db, req: Req, repo: string): Promise<RepoSwitch> {
+  const on = body(req).on;
+  if (typeof on !== "boolean") throw new HttpError(400, "on must be true or false");
+  if (!await maySwitch(req, repo)) throw new HttpError(403, "only an operator, or a maintainer with write access to the repo, switches AutoCraft on or off for it");
   const changed = await refused(async () => {
     try {
-      return (await setPipelineFlags(db, [{ repo: name, on }], req.user.login)).changed.length > 0;
+      return (await setRepoSwitches(db, [{ repo, on }], req.user.login)).changed.length > 0;
     } catch (e) {
       throw new RepoError((e as Error).message);
     }
   });
-  if (!changed) throw new HttpError(409, `the pipeline is already ${on ? "on" : "off"} for ${name}`);
-  return await oneRepo(db, req, name);
+  if (!changed) throw new HttpError(409, `AutoCraft is already ${on ? "on" : "off"} for ${repo}`);
+  return await switchOf(db, req, repo);
 }
 
 export async function track(db: Db, req: Req, on: boolean): Promise<TrackedRepo[]> {
@@ -563,8 +465,9 @@ export async function auditLog(db: Db, req: Req): Promise<AuditPage> {
   const limit = int(q.get("limit"), AUDIT_PAGE, 1, 500, "limit");
   const offset = int(q.get("offset"), 0, 0, 1e9, "offset");
   // Security rows name their repo first in the target (`<repo>:scan:<id>`, `<repo>:finding:<n>`); a maintainer sees those of repos they can see.
-  const visible = operator ? [] : await visibleRepos(db, req);
-  const { total, rows } = await listAuditPage(db, { login: login || undefined, action: action || undefined, limit, offset, ...(operator ? {} : { visible, actions }) });
+  // Every other row that names a repo in its target is left out for a maintainer who cannot see the repo.
+  const [visible, hidden] = operator ? [[], []] : await Promise.all([visibleRepos(db, req), hiddenRepos(db, req)]);
+  const { total, rows } = await listAuditPage(db, { login: login || undefined, action: action || undefined, limit, offset, ...(operator ? {} : { visible, hidden: [...hidden], actions }) });
   const entries: AuditEntry[] = rows.map((r) => ({ at: r.at, login: r.login, action: r.action, target: r.target, details: r.details }));
   return { entries, total, actions };
 }
@@ -585,22 +488,8 @@ export async function optionalCheck(db: Db, req: Req, on: boolean): Promise<Trac
   return await oneRepo(db, req, name);
 }
 
-// An operator, or a maintainer with write access to the repo, switches the PR status comment on or off for a repo.
-export async function statusApproval(db: Db, req: Req, approved: boolean): Promise<TrackedRepo> {
-  const name = required(body(req).name, "name");
-  await requireRunRepo(req, name);
-  const changed = await refused(async () => {
-    try {
-      return await setStatusApproval(db, req.user.login, name, approved);
-    } catch (e) {
-      throw new RepoError((e as Error).message);
-    }
-  });
-  if (!changed) throw new HttpError(409, `PR status comments are already ${approved ? "on" : "off"} for ${name}`);
-  return await oneRepo(db, req, name);
-}
-
-// An operator, or a maintainer with write access to the repo, lets the pipeline act on a red default branch in a repo: rerun failed jobs, and open an issue on an operator's answer.
+// An operator, or a maintainer with write access to the repo, lets the pipeline act on a red default branch in a repo (rerun failed jobs,
+// push a fix PR, open an issue for an infrastructure failure), whether or not the repo's automatic work is on.
 export async function mainFixApproval(db: Db, req: Req, approved: boolean): Promise<TrackedRepo> {
   const name = required(body(req).name, "name");
   await requireRunRepo(req, name);

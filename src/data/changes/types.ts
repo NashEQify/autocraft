@@ -34,9 +34,9 @@ export type PatchFacts = { fixups: FixupRow[]; cifixes: CifixRow[]; conflicts: C
 
 /** A row in state `linting` with its patch. */
 export type StoredPatch =
-  | { kind: "fixup"; id: number; repo: string; number: number; head: string; source: FixupSource; attempt: number; patch: string; lintTask: number | null; lintRound: number; lintState: "pending" | "requeued"; session: string | null; operatorFix: number | null; changes: string[] }
-  | { kind: "cifix"; id: number; repo: string; number: number; head: string; attempt: number; patch: string; files: string[]; lintTask: number | null; lintRound: number; lintState: string; session: string | null }
-  | { kind: "conflict"; id: number; repo: string; number: number; head: string; attempt: number; patch: string; baseSha: string; files: string[]; lintTask: number | null; lintRound: number; session: string | null };
+  | { kind: "fixup"; id: number; repo: string; number: number; head: string; source: FixupSource; attempt: number; patch: string; lintTask: number | null; lintRound: number; lintState: "pending" | "requeued"; session: string | null; /** The fix session turn that wrote the patch. */ sessionTurn: number | null; operatorFix: number | null; changes: string[] }
+  | { kind: "cifix"; id: number; repo: string; number: number; head: string; attempt: number; patch: string; files: string[]; lintTask: number | null; lintRound: number; lintState: string; session: string | null; /** The fix session turn that wrote the patch. */ sessionTurn: number | null }
+  | { kind: "conflict"; id: number; repo: string; number: number; head: string; attempt: number; patch: string; baseSha: string; files: string[]; lintTask: number | null; lintRound: number; session: string | null; /** The fix session turn that wrote the resolution. */ sessionTurn: number | null };
 
 export type LintingRow = { kind: PatchKind; id: number; repo: string; number: number; head: string; lintTask: number | null; unsentSibling: number };
 
@@ -46,7 +46,11 @@ export type PushingRow = { kind: "fixup" | "cifix"; id: number; repo: string; nu
 export type MainFixRow = {
   repo: string; headSha: string; check: string; verdict: MainFixVerdict; state: string; reason: string | null; runId: number | null;
   runUrl: string | null; excerpt: string | null; issueNumber: number | null; prNumber: number | null; prUrl: string | null; patch: string | null;
-  files: string | null; lintTask: number | null; lintRound: number | null; lintState: string | null; session: string | null; createdAt: string; updatedAt: string;
+  files: string | null; lintTask: number | null; lintRound: number | null; lintState: string | null; session: string | null;
+  /** The fix session turn that wrote the stored patch (setting fix_sessions); absent or null for a patch of the patch path. */
+  sessionTurn?: number | null;
+  /** State unclassified: the model replies that sorted none of the head's failed checks. State rerun-requested: the requests GitHub refused since the last one it took. */
+  tries?: number; createdAt: string; updatedAt: string;
 };
 
 export type PatchCheckRow = {
@@ -69,17 +73,31 @@ export type CheckShape = { command: ModelCheckCommand; crate?: string; testName?
 export type UnsentAsk = { until: number } | "final";
 /** The planner's CI fix facts at one head; the caller adds `checksAt` (when the checks were fetched). */
 export type CifixFacts = {
-  states: string[]; tries: number; rerunAt: string | null; infraRuns: number[] | null; formattingTask: number | null; formatterEnded: boolean;
+  /** `rerunAt`: the head's latest rerun of failed jobs; `reruns`: how many it had; `rerunRuns`: the runs that rerun covered; `infraRuns`: the runs of a transient failure read since, due a rerun. */
+  states: string[]; tries: number; rerunAt: string | null; reruns: number; rerunRuns: number[] | null; infraRuns: number[] | null; formattingTask: number | null; formatterEnded: boolean;
   totalPushes: number; totalTries: number; skipReason: string | null; unsent?: UnsentAsk;
   /** The reason of the head's latest try (or of the cap), or null. */
   lastTry: string | null;
   /** A patch was posted as a comment at the head (an `asked` row that is not the plain ask to the contributor). */
   askedPatch: boolean;
-  /** Reads of the head's failure log that found none to read yet (`unread` rows), and when the next read is due (ms) while it waits. */
-  unreads: number; readAgainAt?: number;
+  /** Reads of the head's failure log that found none to read yet (`unread` rows), the first one's time, and when the next read is due (ms) while it waits. */
+  unreads: number; unreadSince: string | null; readAgainAt?: number;
+  /** A failure of AutoCraft's own or GitHub's at the head (a `retry` row, no try): the CI fix runs again at `at`. */
+  retry?: PatchRetry;
+  /** The head's infrastructure hold (INFRA_HOLD), while it lasts: the CI fix runs again at `at` or once a workspace gets ready. */
+  infraHold?: PatchRetry;
+  /** The head's infrastructure stop (INFRA_STOP): the CI fix waits for a release (a deploy, a person's go-on command) or a new head. */
+  infraStop?: string;
 };
-export type FixupAtHead = { recorded: string[]; unsent?: UnsentAsk };
-export type ConflictBucket = "merge" | "ask" | "ask-retry" | "asked" | "held" | "unapproved" | "linting" | "capped" | "done";
+export type FixupAtHead = { recorded: string[]; unsent?: UnsentAsk; /** The reason of the head's latest hold row (too-large, cannot-push, push-denied), which says why the fix-up made nothing there. */ held?: string; retry?: PatchRetry; /** The head's infrastructure hold (INFRA_HOLD), while it lasts. */ infra?: PatchRetry; /** The head's infrastructure stop (INFRA_STOP). */ infraStop?: string };
+/** A step's retry rows at a head: the backoff of its series (`retry`), the infrastructure hold (`hold`), both ending at `at`, or the infrastructure stop. */
+export type RetryWait = { kind: "retry" | "hold"; at: number; why: string } | { kind: "stop"; at?: undefined; why: string };
+/** A `retry` row's backoff at a head (src/core/rules.ts PATCH_RETRY_DELAYS_MS): the step runs again at `at` (ms); `why` is the failure. */
+export type PatchRetry = { at: number; why: string };
+/** retry: the last merge failed for a reason of AutoCraft's own or GitHub's and runs again after its backoff. */
+/** `permission`: GitHub refused the push for a permission the GitHub App lacks (grantFixes); the merge runs again once it is granted. */
+/** `infra`: the retries at the head failed on the infrastructure (INFRA_HOLD); the merge runs again once a workspace gets ready, or after INFRA_HOLD_MS. */
+export type ConflictBucket = "merge" | "ask" | "ask-retry" | "asked" | "held" | "unapproved" | "linting" | "capped" | "retry" | "permission" | "infra" | "infra-stop" | "done";
 export type LintFactOf = { step: PatchKind; source: FixupSource | "carry"; ended: boolean };
 export type MadeBy = { kind: PatchKind; from: string; id: number; source: FixupSource | null; reason: string | null; ciKind: string | null };
 export type OutcomeRow = { kind: PatchKind; state: string; reason: string | null; createdAt: string; unsent: number };

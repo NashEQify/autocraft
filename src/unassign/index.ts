@@ -20,7 +20,8 @@ const oneLine = (s: string, max = 200) => s.replace(/\s+/g, " ").trim().slice(0,
 
 export type UnassignResult = { unassigned: string[]; failed: string[]; due: number };
 
-export type UnassignParams = { repo: string; by: By; runId: string; log?: (line: string) => void; querier?: Querier; exec?: Exec; plans?: PlanSet };
+/** `number`: only this item (a per-item job). */
+export type UnassignParams = { repo: string; number?: number; by: By; runId: string; log?: (line: string) => void; querier?: Querier; exec?: Exec; plans?: PlanSet };
 
 /** Unassigns the pipeline's account from the items of one repo that the Plans say are off the path to merge. One item failing does not stop the others. */
 export async function runUnassign(db: Db, p: UnassignParams): Promise<UnassignResult> {
@@ -31,7 +32,7 @@ export async function runUnassign(db: Db, p: UnassignParams): Promise<UnassignRe
   const due = [
     ...(await planned(db, "unassign", opts)).map((x) => ({ pr: true, number: x.facts.number })),
     ...(await plannedItems(db, "unassign", opts)).filter((x) => x.facts.kind === "issue").map((x) => ({ pr: false, number: x.facts.number })),
-  ];
+  ].filter((d) => p.number === undefined || d.number === p.number);
   out.due = due.length;
   if (!due.length) return out;
   const g = await guardRepo(db, p.repo, null, p.by);

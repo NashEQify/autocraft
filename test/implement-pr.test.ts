@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 import { compileTimeChanges, DIFF_FLAGS, MAX_IMPLEMENTATION_FILES, MAX_IMPLEMENTATION_LINES, validateImplementation } from "../src/implement/diff.ts";
 import { implBranch, implPrBody, implTitle } from "../src/implement/template.ts";
 import { openImplementationPr } from "../src/implement/pr.ts";
@@ -106,6 +107,7 @@ test("the PR title follows the plan's kind and the body cleans model text, lists
 
 test("an implement grant opens the pipeline's own PR: the push is audited and counted for the implement breaker, a draft opens as a draft", async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "impl-write-")), "t.db"));
+  await putRepos(db, { name: "app" });
   const w = { db, login: "implement" };
   const grant = (kind: string) => ({ scope: "item", action: { kind, bucket: "build" }, repo: "app", number: 7, as: "app" }) as unknown as GuardedItem;
   const git = { git: async () => ({ code: 0, stdout: "", stderr: "" }) };

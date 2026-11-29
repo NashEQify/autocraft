@@ -81,7 +81,7 @@ test("the reference mount's read permission and the public-text backstop", async
   assert.equal(toolLine("Grep", { pattern: "x", path: "/reference" }), "Checking reference documentation");
   assert.equal(toolLine("Read", { file_path: "/reference/p0003.txt" }), "Checking reference documentation");
 
-  const r = JSON.stringify({ ref: "app#1", verdict: "take", sure: true, reason: "ok", fixes: [], risks: [], summary: "s", why: "w",
+  const r = JSON.stringify({ ref: "app#1", verdict: "take", decision: null, doubts: [], reason: "ok", fixes: [], risks: [], summary: "s", why: "w",
     public: { summary: "Fine.", points: ["Good change in a.rs:3", "See /reference/p0003.txt", "as on page p0012.txt"] } });
   assert.deepEqual(parseOpusReply(r, "app#1")!.public!.points, ["Good change in a.rs:3"]);
   const leakSummary = r.replace('"Fine."', '"Matches /reference"');

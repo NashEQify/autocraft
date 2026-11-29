@@ -15,6 +15,7 @@ import { WS_POD_PATH } from "../src/build/workspace.ts";
 import { SESSION_LIMITS, WorkspaceSession } from "../src/build/workspace-tools.ts";
 import { createWorkspace, moveWorkspace } from "../src/build/workspaces.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 import { SCRATCH } from "./scratch.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
@@ -48,6 +49,7 @@ const api = kube as unknown as KubeApi;
 
 await createEnv(db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 2, settings: { image: "autocraft:test" } }, "op");
 await db.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('open-app', 1)");
+await putRepos(db, { name: "open-app" });
 const ws = await createWorkspace(db, { repo: "open-app", baseSha: "a".repeat(40), envId: "pods", owner: "test" });
 assert.equal(ws, 1);
 await moveWorkspace(db, ws, ["requested"], "ready", { pod: "ws-1" });

@@ -5,6 +5,10 @@
 // written on: a list naming another item, or several, runs nothing. The app answers in the thread with the confirmation line, or
 // with what it understood when the text was not clear. A comment without the mention runs nothing.
 //
+// `@<app-slug> ask <question>` (and a comment a model reads as only a question) is no command: the question goes to Opus as the
+// commenter's message on the item (src/conversations/ask.ts), from an operator or a maintainer with write access, and the command waits
+// (state `asked`) until the answer settles it; the drain then posts the answer as the reply.
+//
 // The webhook keeps only the fields of github_commands (the parsed result, never the comment's text), and nothing of it reaches a
 // prompt. The runner carries the command out: the commenter must have an AutoCraft login with the GitHub id bound to it, the
 // comment must still exist with the same command in it, and then the act rule applies (actRefusal in src/github/identity.ts), with the write
@@ -22,20 +26,21 @@ import { WRITE_PERMISSIONS } from "../dash/server/provider.ts";
 import { exec as defaultExec, type Exec } from "../fixup/git.ts";
 import type { Querier } from "../mirror.ts";
 import { LOGIN } from "../access.ts";
-import { ownerOf, slugOf } from "../owners.ts";
+import { ownedBy, ownerOf, slugOf } from "../owners.ts";
 import { appPermission, type AppPermission } from "../remote/permission.ts";
 import { AppError, call, GITHUB_API } from "./app.ts";
-import { actRefusal, appSlug } from "./identity.ts";
+import { actRefusal, appSlug, isOwnLogin, ownLogins } from "./identity.ts";
 import { commentNames } from "./slugs.ts";
 import { installationToken } from "./install-token.ts";
 import { ghComment, WritePacedError, type Writer } from "./write.ts";
 import { envVar } from "../env.ts";
 import { t } from "../i18n/index.ts";
-import { runCommand, type Actor } from "../workflow/apply.ts";
+import { runCommand, type Actor, type CommandResult } from "../workflow/apply.ts";
 import { namesOption, READ_BACKGROUND_WAIT_MS, runText, type ReadDeps } from "../workflow/read.ts";
 import { commentLines } from "./comment-lines.ts";
-import { commentCondition, parseComment } from "../workflow/parse.ts";
-import { linkingComment, recordSaid } from "../workflow/said.ts";
+import { commentCondition, commentQuestion, parseComment, withoutMention } from "../workflow/parse.ts";
+import { linkAskTurn, linkingComment, recordSaid } from "../workflow/said.ts";
+import { askQuestion } from "../conversations/ask.ts";
 import type { ItemRef, Parsed } from "../workflow/types.ts";
 import type { Db } from "../db/index.ts";
 
@@ -57,7 +62,8 @@ const posInt = (v: unknown): number | null => (typeof v === "number" && Number.i
 /**
  * Queues the command of a new `issue_comment` in a tracked repo (`repo`, as webhooks.ts resolved it). A redelivery of the same
  * comment adds nothing, and a comment written more than STALE_MS before the delivery queues nothing. Comments by bots and apps are
- * left alone. Returns true when a command was queued.
+ * left alone, and so are AutoCraft's own accounts' (the box account, the app's bot), so no answer it posts is ever read as a command.
+ * Returns true when a command was queued.
  */
 export async function queueCommand(db: Db, repo: string, event: string, payload: unknown, slug: string | null | undefined, now: Date = new Date()): Promise<boolean> {
   if (event !== "issue_comment" || !slug) return false;
@@ -66,6 +72,7 @@ export async function queueCommand(db: Db, repo: string, event: string, payload:
   const comment = obj(p.comment), user = obj(comment.user), issue = obj(p.issue);
   if (user.type !== "User" || comment.performed_via_github_app) return false;
   const login = typeof user.login === "string" && LOGIN.test(user.login) ? user.login : null;
+  if (login && isOwnLogin(await ownLogins(db, repo, slug), login)) return false;
   const githubId = posInt(user.id), commentId = posInt(comment.id), number = posInt(issue.number);
   const created = typeof comment.created_at === "string" ? Date.parse(comment.created_at) : NaN;
   if (!login || !githubId || !commentId || !number || !Number.isFinite(created)) return false;
@@ -213,6 +220,16 @@ async function expire(db: Db, d: Drain, r: Row, now: Date): Promise<void> {
   await settle(db, d, r, "expired", answer ? NO_ACCESS_READ : null, now, { reply: answer });
 }
 
+/** The refusal of a question from someone the act rule refuses on the repo. */
+const ASK_NOT_ALLOWED = t("Only operators, and maintainers with write access to the repository, ask Opus.");
+
+/** Puts the comment's question to Opus as the commenter's message on its item, and links the comment's stored message to that turn. */
+async function putQuestion(db: Db, r: Row, operator: boolean, question: string): Promise<{ turnId: number } | { refusal: string }> {
+  return await askQuestion(db, { login: r.login, operator }, r.repo, r.number, question, {
+    limit: true, linked: async (turnId) => await linkAskTurn(db, { repo: r.repo, number: r.number, login: r.login, via: "github", turnId, commentId: Number(r.comment_id) }),
+  });
+}
+
 /** `reading`: a model reads the comment in the background (readInBackground), which settles and answers it. */
 type Outcome = "settled" | "retry" | "wait" | "reading";
 
@@ -249,7 +266,7 @@ const isOwnItem = (i: ItemRef, repo: string, number: number): boolean => {
   if (i.number !== number) return false;
   if (i.repo === repo) return true;
   const [owner, name] = i.repo.includes("/") ? i.repo.split("/", 2) as [string, string] : [null, i.repo];
-  return name === repo && (owner === null || owner.toLowerCase() === ownerOf(repo).toLowerCase());
+  return name === repo && (owner === null || ownedBy(repo, owner));
 };
 
 /**
@@ -318,6 +335,14 @@ async function carryOutAnswer(db: Db, d: Drain, r: Row, deps: CommandDeps, now: 
   const allowed = !await actRefusal(db, actor, r.repo);
   const reply = !await quietFor(db, d, r);
   const ref = refOf(r);
+  const question = c.kind === "ok" ? commentQuestion(c.body, names) : null;
+  if (question !== null) {
+    // A question on a quiet pull request is not answered there (only an operator gets this far).
+    const a = !allowed ? { refusal: ASK_NOT_ALLOWED } : !reply ? { refusal: "" } : await putQuestion(db, r, access.role === "operator", question);
+    if ("turnId" in a) await settle(db, d, r, "asked", null, now);
+    else await settle(db, d, r, "refused", a.refusal || null, now, { reply: reply && !!a.refusal, allowed });
+    return "settled";
+  }
   const items = again.kind !== "ambiguous" ? again.items ?? [] : [];
   if (items.length === 1 && !isOwnItem(items[0]!, r.repo, r.number)) {
     await settle(db, d, r, "refused", t("On GitHub a command acts on the item it is written on. Send it there, or from the dashboard, Discord or your agent."), now, { reply, allowed });
@@ -330,7 +355,7 @@ async function carryOutAnswer(db: Db, d: Drain, r: Row, deps: CommandDeps, now: 
   // An option of the open question named on its own runs as typed, pinned to the head like any typed command: no model reading.
   if (again.kind === "ambiguous" && allowed && deps.read !== null && !await namesOption(db, [{ repo: r.repo, number: r.number }], again)) {
     const body = c.kind === "ok" ? c.body : "";
-    readInBackground(db, d, r, deps, { actor, again, names, text: addressedText(body, names), condition: commentCondition(body, names) !== null, mention: mentionName, reply, allowed });
+    readInBackground(db, d, r, deps, { actor, again, names, text: addressedText(body, names), condition: commentCondition(body, names) !== null, mention: mentionName, reply, allowed, operator: access.role === "operator" });
     return "reading";
   }
   try {
@@ -370,7 +395,7 @@ function addressedText(body: string, names: readonly string[]): string {
  * is: deleted or changed meanwhile, the command ends unanswered; when GitHub cannot give it, the command stays queued and is tried again. It is pinned to the PR's head at the comment, as a typed one is. The row
  * stays queued meanwhile, and the drain passes over it (`reading`); after a restart the drain reads it again.
  */
-function readInBackground(db: Db, d: Drain, r: Row, deps: CommandDeps, o: { actor: Actor; again: Parsed; names: readonly string[]; text: string; condition: boolean; mention: string | undefined; reply: boolean; allowed: boolean }): void {
+function readInBackground(db: Db, d: Drain, r: Row, deps: CommandDeps, o: { actor: Actor; again: Parsed; names: readonly string[]; text: string; condition: boolean; mention: string | undefined; reply: boolean; allowed: boolean; operator: boolean }): void {
   const id = Number(r.comment_id);
   const clock = deps.now ?? (() => new Date());
   const nowMs = Date.now();
@@ -385,11 +410,25 @@ function readInBackground(db: Db, d: Drain, r: Row, deps: CommandDeps, o: { acto
     const p2 = await (deps.pr ?? prSince)(deps.querier, r.repo, r.number, r.created_at).catch(() => undefined);
     return p2 && !p2.changed ? { head: p2.head } : t("{ref} changed after the command was written. Send it again.", { ref: `${slugOf(r.repo)}#${r.number}` });
   };
+  // A reading of the comment as only a question puts it to Opus; the command then waits for the answer.
+  let asked = false;
+  const ask = async (question: string): Promise<CommandResult> => {
+    // The model read the addressed text, which starts with the mention.
+    const own = withoutMention(question, o.names).trim();
+    // The comment is read again first, as before any command the reading runs: changed or deleted meanwhile, nothing is asked.
+    if (o.reply) await pin(o.again);
+    const a = o.reply ? await putQuestion(db, r, o.operator, own || question) : { refusal: t("Nothing is said on a quiet pull request.") };
+    if ("turnId" in a) asked = true;
+    const line = "turnId" in a ? "" : a.refusal;
+    return { items: [{ repo: r.repo, number: r.number, outcome: "turnId" in a ? "run" : "refused", line, workflowId: null }], lines: line ? [line] : [] };
+  };
   const job = (async () => {
     let state: CommandState = "refused", line = NOT_RUN;
     try {
       const res = await linkingComment(db, id, r.login, () => runText(db, o.actor, "github", { parsed: o.again, items: [{ repo: r.repo, number: r.number }], ...(o.mention ? { mention: o.mention } : {}), at: clock().toISOString(), asked: () => r.created_at },
-        { text: o.text, own: [{ repo: r.repo, number: r.number }], named: false, condition: o.condition, waitMs: READ_BACKGROUND_WAIT_MS, parse: { repo: r.repo }, pin, ...(deps.read ? { deps: deps.read } : {}) }));
+        { text: o.text, own: [{ repo: r.repo, number: r.number }], named: false, condition: o.condition, waitMs: READ_BACKGROUND_WAIT_MS, parse: { repo: r.repo }, pin, ask, ...(deps.read ? { deps: deps.read } : {}) }));
+      // The drain posts the answer once the turn has settled it; it passes over rows still being read.
+      if (asked) { await settle(db, d, r, "asked", null, clock()); reading.delete(id); return; }
       const out = res.items[0];
       if (out?.question && o.reply) await markQuestionShown(db, r.repo, r.number, `${out.question.workflowId}:${out.question.recAt}`, clock().toISOString());
       state = out?.outcome === "run" ? "done" : "refused";
@@ -410,7 +449,7 @@ function readInBackground(db: Db, d: Drain, r: Row, deps: CommandDeps, o: { acto
     await settle(db, d, r, state, line, clock(), { reply: o.reply, allowed: o.allowed });
     const row = d.settled.get(id)!;
     // A paced answer is left to the next drain, which posts settled rows.
-    if (row.reply === null && (await answer(db, row, deps)) === "paced") reading.delete(id);
+    if (row.reply === null && (await answer(db, d, row, deps)) === "paced") reading.delete(id);
   })().catch((e) => {
     deps.log?.(`github command ${refOf(r)}: ${oneLine(String((e as Error)?.message ?? e))}`);
     reading.delete(id);
@@ -440,9 +479,14 @@ export function answerText(r: { login: string; state: string; result: string | n
 
 /**
  * Posts the answer. An answer to someone who may queue on the repo needs no comment approval there; any other needs it. A paced write
- * leaves it for the next drain; any other failure is recorded (write.ts audits it) and not retried.
+ * leaves it for the next drain; any other failure is recorded (write.ts audits it) and not retried. Nothing is posted on an item that
+ * became quiet since the command was settled. Text a model wrote (a question's answer, `model` set) carries the AI note naming the model.
  */
-async function answer(db: Db, r: Row, deps: CommandDeps): Promise<"posted" | "failed" | "paced"> {
+async function answer(db: Db, d: Drain, r: Row, deps: CommandDeps): Promise<"posted" | "failed" | "paced" | "none"> {
+  if (await quietFor(db, d, r)) {
+    await saveCommandProgress(db, [{ commentId: Number(r.comment_id), reply: "none" }]);
+    return "none";
+  }
   // An ignored command with an answer is the "link your account" answer to someone AutoCraft does not know: written as the app, not as them.
   const stranger = r.state === "ignored";
   const g = stranger
@@ -454,7 +498,7 @@ async function answer(db: Db, r: Row, deps: CommandDeps): Promise<"posted" | "fa
     reply = "failed";
   } else {
     try {
-      const out = await ghComment({ db, login: stranger ? AUDIT_LOGIN : r.login, mint: deps.mint }, g, deps.exec ?? defaultExec, "github-command-reply", { repo: r.repo, number: r.number, pr: r.pr === 1 }, { by: "fixed-operator" }, answerText(r), { comment: Number(r.comment_id), command: r.command });
+      const out = await ghComment({ db, login: stranger ? AUDIT_LOGIN : r.login, mint: deps.mint }, g, deps.exec ?? defaultExec, "github-command-reply", { repo: r.repo, number: r.number, pr: r.pr === 1 }, r.model ? { by: "model", kind: "answer", model: r.model } : { by: "fixed-operator" }, answerText(r), { comment: Number(r.comment_id), command: r.command });
       reply = out.code === 0 ? "posted" : "failed";
       if (out.code !== 0) deps.log?.(`github command ${refOf(r)}: the answer failed: ${oneLine(out.stderr || out.stdout)}`);
     } catch (e) {
@@ -504,7 +548,7 @@ export async function drainCommands(db: Db, deps: CommandDeps): Promise<number> 
       r = d.settled.get(Number(r.comment_id)) ?? r;
       if (r.state === "queued" || r.reply !== null) continue;
     } else calls++;
-    if ((await answer(db, r, deps)) === "paced") break;
+    if ((await answer(db, d, r, deps)) === "paced") break;
   }
   return settled;
 }

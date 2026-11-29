@@ -36,20 +36,22 @@ async function repo(): Promise<World> {
 }
 const command = async (w: World, text: string, number = 1) => (await runCommand(w.db, actor, "dashboard", { parsed: parse(text), items: [{ repo: "app", number }] })).items[0]!;
 const run = async (w: World, text: string, number = 1): Promise<void> => { const o = await command(w, text, number); assert.equal(o.outcome, "run", o.line); };
-const hold = (w: World, head: string) => w.db.run(w.db.k.insertInto("main.opus_reviews").values({
-  repo: "app", number: 1, head_oid: head, run_id: "rv", at: new Date().toISOString(), model: "m", mode: "full", verdict: "hold", sure: 1, reason: "r" }));
+/** Two failed fix-up tries at `head`: a step that failed twice, which stops an approved item. */
+const failedTwice = async (w: World, head: string) => {
+  for (const [state, attempt] of [["failed", 1], ["refused", 2]] as const) await w.db.run(w.db.k.insertInto("main.fixups").values({ repo: "app", number: 1, from_head: head, to_head: null, state, reason: null, files: "[]", attempt, created_at: new Date().toISOString(), source: "review" }));
+};
 const legs = async (w: World, number = 1) => await w.db.all(w.db.k.selectFrom("main.preapprovals").selectAll().where("number", "=", number).orderBy("id"));
 const ACTIVE = ["fixup", "review", "ci", "queued"];
 const activeLegs = async (w: World, number = 1) => (await legs(w, number)).filter((l) => ACTIVE.includes(l.state)).length;
 
-/** PR 1 started at Review with the merge approved and a merge leg, and a review that stops it. */
+/** PR 1 started at Review with the merge approved and a merge leg, and a failing step that stops it. */
 async function stopping(): Promise<World> {
   const w = await repo();
   await w.pr(1, { label: "feature" });
   await run(w, "review and merge");
   await advanceWorkflows(w.db);
   await pause();
-  await hold(w, "sha1");
+  await failedTwice(w, "sha1");
   return w;
 }
 
@@ -91,8 +93,9 @@ test("a stop at a blocker and a person's command, in any order: both stand, and 
     }[text], label);
     if (text === "urgent") assert.equal(last.weight, 10, label);
     assert.equal(await activeLegs(w), last.state === "running" ? 1 : 0, label);
-    // The leg ended by the command, or with the stop it belongs to.
-    assert.equal((await legs(w))[0]!.reason_code, n === 0 && text.startsWith("stop") ? "person" : "blocked", label);
+    // The leg the blocker parked: a stop ends it as the person's, a yes or an approval resumes it (its stop cleared), and otherwise it stays
+    // parked with the stop it belongs to.
+    assert.equal((await legs(w))[0]!.reason_code, text.startsWith("stop") ? "person" : last.state === "running" ? null : "blocked", label);
     assert.ok(last.blocker !== "other", `${label}: the leg's own end is not a blocker`);
     w.close();
   }
@@ -106,7 +109,7 @@ test("a pass that stops the item between the writes of a person's command loses 
     await advanceWorkflows(w.db);
     const history = await workflowHistory(w.db, "app", 1), last = history.at(-1)!;
     assert.deepEqual(history.map((x) => x.state), { urgent: ["blocked"], stop: ["stopped"], "stop, then review and merge": ["stopped", "running"] }[text], label);
-    if (text === "urgent") assert.deepEqual([last.weight, last.blocker], [10, "major-finding"], label);
+    if (text === "urgent") assert.deepEqual([last.weight, last.blocker], [10, "failed-twice"], label);
     assert.equal(await activeLegs(w), last.state === "running" ? 1 : 0, label);
     w.close();
   }
@@ -141,7 +144,7 @@ test("a blocker found while an integration batch holds the PR leaves the batch a
 
   await db.run(db.k.updateTable("merge_batches").set({ state: "failed" }));
   await advanceWorkflows(db);
-  assert.deepEqual([(await liveWorkflow(db, "app", 1))!.state, (await legs(w)).map((l) => [l.state, l.reason_code])], ["blocked", [["cancelled", "blocked"]]]);
+  assert.deepEqual([(await liveWorkflow(db, "app", 1))!.state, (await legs(w)).map((l) => [l.state, l.reason_code])], ["blocked", [["parked", "blocked"]]]);
 });
 
 /** Issue 7 started with Implement, its attempt's PR 8 open at our commit sha8; `approved`: its merge too. */
@@ -163,7 +166,7 @@ test("a stuck revision of an approved implementation stops the merge leg of its 
   const w = await implementation(true);
   await advanceWorkflows(w.db);
   assert.equal(await activeLegs(w, 8), 1);
-  await markStuck(w.db, (await currentAttempt(w.db, "app", 7))!.impl, "session-failed", null);
+  await markStuck(w.db, (await currentAttempt(w.db, "app", 7))!.impl, "blocked", null);
   await advanceWorkflows(w.db);
   const wf = (await liveWorkflow(w.db, "app", 7))!;
   assert.deepEqual([wf.state, wf.blocker, await activeLegs(w, 8)], ["blocked", "failed-twice", 0]);

@@ -3,8 +3,8 @@
 import { wholeReplyJson } from "../core/reply-json.ts";
 import { safePath } from "../fixup/patch.ts";
 import type { LintProblem } from "../replylint.ts";
-import { CLAIM_INCOMPLETE, evidenceAt, OPUS_MAX_FIXES, REFERENCE_LEAK, parseClaims, type Claim, parseStatementConflicts, type StatementConflict, type OwnerStatement } from "../review/opus-parse.ts";
-import { BLOCKING_CLASSES, blockingOf, type Blocking, type PremergeFinding } from "./types.ts";
+import { CLAIM_INCOMPLETE, DOUBT_CHARS, DOUBT_TRIED_CHARS, decisionShapeProblems, doubtAndDecisionTexts, evidenceAt, lintDoubtsAndDecision, OPUS_MAX_FIXES, parseDecision, parseDoubts, REFERENCE_LEAK, parseClaims, type Claim, type Doubt, type ParsedDoubt, parseStatementConflicts, type ReviewDecision, type StatementConflict, type OwnerStatement } from "../review/opus-parse.ts";
+import { BLOCKING_CLASSES, NO_FILE, blockingOf, notBlocking, type Blocking, type PremergeFinding } from "./types.ts";
 
 export const PREMERGE_MAX_FINDINGS = 30;
 export const PREMERGE_TITLE_CHARS = 160;
@@ -13,7 +13,13 @@ export const PREMERGE_FILE_CHARS = 300;
 export const PREMERGE_FIX_CHARS = 800;
 export const PREMERGE_SEARCHED_CHARS = 400;
 
-export type PremergeReview = { findings: PremergeFinding[]; searched: string | null; conflicts: StatementConflict[]; /** A claim is unverified or the claims list is missing: a person decides, no fix-up. */ unsure: boolean; /** The claims of the title and body as stored and posted. */ claims: Claim[] };
+export type PremergeReview = {
+  findings: PremergeFinding[]; searched: string | null; conflicts: StatementConflict[];
+  /** The review names a decision for a person (`decision`): the rule does not merge it without an answer. */ unsure: boolean;
+  /** The claims of the title and body as stored and posted. */ claims: Claim[];
+  /** The one question a person must answer, or null. */ decision: ReviewDecision | null;
+  /** Correctness questions it could not settle, unsettled claims among them: filed as follow-ups on a PR approved for merge, never a question. */ doubts: Doubt[];
+};
 
 const clean = (s: string) => s.replace(/\s+/g, " ").trim();
 
@@ -53,15 +59,24 @@ function entries(text: string, ref: string): { entries: Entry[]; searched: strin
 }
 
 /**
+ * The defects that doubts of a blocking class make: the review could not rule out a regression, a security problem, data loss or an off-purpose
+ * change. A doubt with no valid class makes a defect without one, which blocks.
+ */
+export const doubtFindings = (ds: readonly ParsedDoubt[]): PremergeFinding[] => ds.filter((d) => !notBlocking(d)).map((d) => ({
+  severity: "defect" as const, file: NO_FILE, line: 0, title: `Unsettled ${d.blocking?.class ?? "problem"}: ${d.doubt}`.slice(0, PREMERGE_TITLE_CHARS),
+  scenario: (d.tried ? `${d.doubt} Tried: ${d.tried}` : d.doubt).slice(0, PREMERGE_SCENARIO_CHARS), ...(d.blocking ? { blocking: d.blocking } : {}),
+}));
+
+/**
  * The defects that claims make. A claim whose code is wrong blocks: the PR does not do what it says. A claim that holds in the code the
  * PR changes but not on other paths or in edge cases does not: on a PR approved for merge it is filed as a follow-up.
  */
 export function claimFindings(claims: readonly Claim[], files: readonly string[]): PremergeFinding[] {
   return claims.filter((c) => c.impact === "code-wrong" || c.impact === "code-incomplete").map((c) => {
-    const at = evidenceAt(c.evidence, files), file = at && safePath(at.path) ? at.path : "(description)";
+    const at = evidenceAt(c.evidence, files), file = at && safePath(at.path) ? at.path : NO_FILE;
     const wrong = c.impact === "code-wrong";
     return {
-      severity: "defect" as const, file, line: at && file !== "(description)" ? at.line : 0,
+      severity: "defect" as const, file, line: at && file !== NO_FILE ? at.line : 0,
       title: `${wrong ? "Claim shows wrong code" : "Claim holds only in part"}: ${c.claim}`.slice(0, PREMERGE_TITLE_CHARS),
       scenario: (wrong ? `The claim "${c.claim}" is ${c.status} and the code is wrong. ${c.evidence}`
         : `The claim "${c.claim}" holds in the code the pull request changes, but not on every path or case. ${c.evidence}`).slice(0, PREMERGE_SCENARIO_CHARS),
@@ -77,8 +92,10 @@ const leaks = (...s: string[]) => s.some((x) => REFERENCE_LEAK.test(x));
  * valid. An entry without a valid severity, file, line, title or scenario is dropped, and so is one whose title or scenario
  * mentions the reference documentation or is in `drop`; a fix with a leak, an unsafe path or past the fix cap is dropped
  * from its finding. `drop`: texts the reply lint still flagged after the fix turn.
- * Claims: a claim of the title or body with impact "code-wrong" (blocking) or "code-incomplete" (not blocking) is a defect finding of its own. An "unknown" impact, or a missing
- * `claims` list when `body` is not empty, is no finding: it sets `unsure`, which sends the PR to a person. "description-only" is shown only.
+ * Claims: a claim of the title or body with impact "code-wrong" (blocking) or "code-incomplete" (not blocking) is a defect finding of its own. An "unknown" impact, a missing
+ * `claims` list when `body` is not empty, or entries that could not be read, is no finding: it is a doubt. "description-only" is shown only.
+ * Doubts: one of a blocking class, or with no valid class, is a defect finding; those of class null are stored as doubts. Only a decision sets
+ * `unsure`, which sends the PR to a person. A reply without a `decision` key or a `doubts` array, or with `sure: false` and no decision, is no review.
  */
 export function parsePremerge(text: string, ref: string, drop: ReadonlySet<string> = new Set(), known: readonly OwnerStatement[] = [], body = "", files: readonly string[] = []): PremergeReview | null {
   const r = entries(text, ref);
@@ -93,10 +110,22 @@ export function parsePremerge(text: string, ref: string, drop: ReadonlySet<strin
     findings.push({ ...rest, ...(fixOk ? { fix } : {}), ...(b ? { blocking: b } : {}) });
   }
   // A dropped fix does not free its place under the cap: the cap counts the fixes the model offered.
-  // Every valid claim reaches the findings and `unsure`; only the stored and posted texts are cleaned. A list that was not fully read is unsure.
-  const parsed = parseClaims((replyObject(text) ?? {}).claims, drop, false, files), claims = parsed?.claims ?? [];
-  const unsure = parsed === null ? !!body.trim() : parsed.rejected > 0 || claims.some((c) => c.impact === "unknown");
-  return { unsure, claims, findings: [...claimFindings(claims, files), ...findings].slice(0, PREMERGE_MAX_FINDINGS), searched: r.searched, conflicts: parseStatementConflicts(r.conflicts, known) };
+  // Every valid claim reaches the findings or the doubts; only the stored and posted texts are cleaned.
+  const o = replyObject(text) ?? {};
+  if (decisionShapeProblems(o).length) return null;
+  const parsed = parseClaims(o.claims, drop, false, files), claims = parsed?.claims ?? [];
+  const decision = parseDecision(o.decision, drop), asked = parseDoubts(o.doubts, drop);
+  const doubts: Doubt[] = [
+    ...asked.filter(notBlocking).map(({ doubt, tried }) => ({ doubt, tried })),
+    ...(parsed === null ? (body.trim() ? [{ doubt: "the claims of the pull request's description were not checked", tried: "" }] : []) : [
+      ...claims.filter((c) => c.impact === "unknown").map((c) => ({ doubt: `claim ${c.status}, impact unknown: ${c.claim}`.slice(0, DOUBT_CHARS), tried: c.evidence.slice(0, DOUBT_TRIED_CHARS) })),
+      ...(parsed.rejected > 0 ? [{ doubt: `${parsed.rejected} entries of the claims list were not read`, tried: "" }] : []),
+    ]),
+  ];
+  return {
+    unsure: decision !== null, decision, doubts, claims,
+    findings: [...claimFindings(claims, files), ...doubtFindings(asked), ...findings].slice(0, PREMERGE_MAX_FINDINGS), searched: r.searched, conflicts: parseStatementConflicts(r.conflicts, known),
+  };
 }
 
 /** The reference mentions in a valid reply that the model can fix itself; null when the reply is not valid. */
@@ -105,6 +134,7 @@ export function lintPremerge(text: string, ref: string, body = ""): LintProblem[
   if (!r) return null;
   const out: LintProblem[] = [];
   if (body.trim() && !Array.isArray(replyObject(text)?.claims)) out.push({ field: "claims", message: "is missing; list every behavioural claim of the title and body with its status and file:line evidence" });
+  out.push(...lintDoubtsAndDecision(replyObject(text) ?? {}));
   const msg = "mentions the reference folder or one of its pages; state the behaviour in your own words";
   for (const e of r.entries) {
     if (e.severity === "defect" && e.blocking === undefined) out.push({ field: `findings[${e.index}].blocking`, message: `is missing; give {"class": ${BLOCKING_CLASSES.map((c) => `"${c}"`).join(" | ")} | null, "why": "<one sentence>"}` });
@@ -121,7 +151,7 @@ export function premergeTexts(text: string, ref: string): { field: string; text:
   if (!r) return [];
   const pc = parseClaims(replyObject(text)?.claims, new Set(), true);
   const claims = (pc?.claims ?? []).flatMap((c, k) => { const i = pc!.indexes[k]!; return [{ field: `claims[${i}].claim`, text: c.claim }, ...(c.evidence ? [{ field: `claims[${i}].evidence`, text: c.evidence }] : [])]; });
-  return [...claims, ...r.entries.flatMap((e) => [
+  return [...claims, ...doubtAndDecisionTexts(replyObject(text)), ...r.entries.flatMap((e) => [
     { field: `findings[${e.index}].title`, text: e.title }, { field: `findings[${e.index}].scenario`, text: e.scenario },
     ...(e.blocking?.why ? [{ field: `findings[${e.index}].blocking.why`, text: e.blocking.why }] : []),
     ...(e.fix ? [{ field: `findings[${e.index}].fix.file`, text: e.fix.file }, { field: `findings[${e.index}].fix.change`, text: e.fix.change }] : []),

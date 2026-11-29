@@ -38,6 +38,7 @@ import * as mcp from "./mcp.ts";
 import * as userSettings from "./user-settings.ts";
 import * as maintain from "./maintain.ts";
 import * as itemsBrowse from "./items-browse.ts";
+import * as authors from "./authors.ts";
 import * as maintainItem from "./maintain-item.ts";
 import * as runners from "./runners.ts";
 import * as modelQueue from "./model-queue.ts";
@@ -47,7 +48,7 @@ import * as securityPage from "./security-page.ts";
 import * as insight from "./insight.ts";
 import * as pipeline from "./pipeline.ts";
 import * as outside from "./outside.ts";
-import { prompts } from "./prompts.ts";
+import * as prompts from "./prompts.ts";
 import { next } from "./next.ts";
 import { health } from "./health.ts";
 import { queueSlots } from "../../rank/position.ts";
@@ -61,7 +62,6 @@ import { mergedAsApproved, postmergeOf } from "./postmerge.ts";
 import * as nightly from "./nightly.ts";
 import { canSeeInternals } from "./staff.ts";
 import * as operator from "./operator.ts";
-import * as stuck from "./stuck.ts";
 import { actionsOf as releasesOf } from "../../operator-actions.ts";
 import { settle, unflagged } from "../../classify/settled.ts";
 import { classifyRun, loadItemAreas, loadSettled } from "../../data/triage/index.ts";
@@ -184,7 +184,7 @@ export async function itemCore(db: Db, req: Req): Promise<Item> {
     mergeable: MERGEABLE[it.mergeable ?? ""] ?? "unknown",
     labels, createdAt: it.created_at ?? "", updatedAt: it.updated_at ?? "",
     closedAt: it.closed_at, mergedAt: it.merged_at, mergedBy: it.merged_by,
-    pipelineOn: tracked.get(repo)?.pipeline === true,
+    pipelineOn: tracked.get(repo)?.on === true,
     related, classifications, area,
     // Stage notes quote review reasons, verification summaries and fix-up reasons: staff only.
     stages: (stageLog.get(ref) ?? []).map((s) => ({ stage: s.stage as Item["stages"][number]["stage"], at: s.at, by: s.actor ?? "", note: internals ? s.note : null })),
@@ -391,6 +391,8 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     // The Items browser: one page of the items matching a search with qualifiers, presets and quick-filter values.
     scoped(get("/api/maintain/browse", itemsBrowse.browse)),
     get("/api/maintain/items/:repo/:n", maintainItem.item),
+    // An author's item counts, for their page and the hover card on their name.
+    get("/api/authors/:login", authors.stats),
     get("/api/maintain/repos", maintain.repos),
     get("/api/me/settings", userSettings.settings),
     { method: "PUT", pattern: "/api/me/settings", handler: ok(userSettings.setSettings) },
@@ -400,6 +402,7 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     post("/api/runners/deny", runners.deny),
     post("/api/runners/revoke", runners.revoke),
     post("/api/runners/scopes", runners.scopes),
+    post("/api/runners/rename", runners.rename),
     get("/api/model-queue", modelQueue.get),
     post("/api/model-queue/:id/pick", modelQueue.pick),
     post("/api/model-queue/:id/unpick", modelQueue.unpick),
@@ -430,7 +433,6 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
       const repos = await mainCiRepos(db, await hiddenRepos(db, req));
       return { summary: summarize(repos), repos };
     }),
-    get("/api/stuck", stuck.stuckItems),
     get("/api/main-ci/summary", async (db, req) => summarize(await mainCiRepos(db, await hiddenRepos(db, req)))),
     heavy(get("/api/contributors", adm.listContributors)),
     heavy(get("/api/contributors/rule-preview", adm.previewRule)),
@@ -439,12 +441,6 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     get("/api/repos/all", adm.allRepos),
     post("/api/repos/track", async (db, req) => adm.track(db, req, true)),
     post("/api/repos/untrack", async (db, req) => adm.track(db, req, false)),
-    post("/api/repos/labels-approve", async (db, req) => await adm.labelsApproval(db, req, true)),
-    post("/api/repos/labels-revoke", async (db, req) => await adm.labelsApproval(db, req, false)),
-    post("/api/repos/merge-approve", async (db, req) => await adm.mergeApproval(db, req, true)),
-    post("/api/repos/merge-revoke", async (db, req) => await adm.mergeApproval(db, req, false)),
-    post("/api/repos/ci-approve", async (db, req) => await adm.ciApproval(db, req, true)),
-    post("/api/repos/ci-revoke", async (db, req) => await adm.ciApproval(db, req, false)),
     get("/api/sandbox/workspace", adm.workspaceInfo),
     { method: "GET", pattern: "/api/admin/discord", operator: true, handler: ok(discord.setup) },
     { method: "PUT", pattern: "/api/admin/discord/channel", operator: true, handler: ok(discord.putChannel) },
@@ -460,26 +456,16 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     { method: "PUT", pattern: "/api/admin/discord/react", operator: true, handler: ok(discord.putReact) },
     { method: "PUT", pattern: "/api/admin/discord/role-panel", operator: true, handler: ok(discord.putRolePanel) },
     { method: "PUT", pattern: "/api/sandbox/workspace", operator: true, handler: ok(adm.setWorkspaceInfo) },
-    get("/api/merge/single", adm.singleMerge),
-    { method: "PUT", pattern: "/api/merge/single", operator: true, handler: ok(adm.setSingleMerge) },
     { method: "GET", pattern: "/api/settings/inference", operator: true, handler: ok(inference.get) },
     { method: "PUT", pattern: "/api/settings/inference", operator: true, handler: ok(inference.put) },
     { method: "GET", pattern: "/api/settings/jev", operator: true, handler: ok(inference.getJev) },
     { method: "PUT", pattern: "/api/settings/jev", operator: true, handler: ok(inference.putJev) },
-    post("/api/repos/comment-approve", async (db, req) => await adm.commentApproval(db, req, true)),
-    post("/api/repos/comment-revoke", async (db, req) => await adm.commentApproval(db, req, false)),
-    post("/api/repos/push-approve", async (db, req) => await adm.pushApproval(db, req, true)),
-    post("/api/repos/push-revoke", async (db, req) => await adm.pushApproval(db, req, false)),
-    post("/api/repos/fixissue-approve", async (db, req) => await adm.fixIssueApproval(db, req, true)),
-    post("/api/repos/fixissue-revoke", async (db, req) => await adm.fixIssueApproval(db, req, false)),
-    post("/api/repos/prstatus-approve", async (db, req) => await adm.statusApproval(db, req, true)),
-    post("/api/repos/prstatus-revoke", async (db, req) => await adm.statusApproval(db, req, false)),
     post("/api/repos/mainfix-approve", async (db, req) => await adm.mainFixApproval(db, req, true)),
     post("/api/repos/mainfix-revoke", async (db, req) => await adm.mainFixApproval(db, req, false)),
     post("/api/repos/optional-check-add", async (db, req) => await adm.optionalCheck(db, req, true)),
     post("/api/repos/optional-check-remove", async (db, req) => await adm.optionalCheck(db, req, false)),
-    post("/api/repos/pipeline-on", async (db, req) => await adm.pipelineSwitch(db, req, true)),
-    post("/api/repos/pipeline-off", async (db, req) => await adm.pipelineSwitch(db, req, false)),
+    get("/api/repos/:repo/switch", async (db, req) => await adm.repoSwitch(db, req, req.params.repo!)),
+    post("/api/repos/:repo/switch", async (db, req) => await adm.flipRepoSwitch(db, req, req.params.repo!)),
     post("/api/repos/build-feature", adm.buildFeatureSwitch),
     { method: "GET", pattern: "/api/access", operator: true, handler: ok(adm.accessOverview) },
     { method: "POST", pattern: "/api/access/add", operator: true, handler: ok(async (db, req) => adm.accessAdd(db, req, opts.githubUserId ?? githubUserId)) },
@@ -498,18 +484,27 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     { method: "POST", pattern: "/api/pipeline/jobs/:id/cancel", handler: ok(pipeline.cancel) },
     get("/api/pipeline/state", pipeline.state),
     { method: "PUT", pattern: "/api/pipeline/state", operator: true, handler: ok(pipeline.putState) },
-    { method: "PUT", pattern: "/api/pipeline/blocker-thresholds", operator: true, handler: ok(pipeline.putBlockers) },
     { method: "PUT", pattern: "/api/pipeline/limits/:step", operator: true, handler: ok(pipeline.putLimit) },
     { method: "POST", pattern: "/api/pipeline/limits/:step/reset", operator: true, handler: ok(pipeline.resetLimit) },
     { method: "POST", pattern: "/api/pipeline/steps/:step/deadline-ack", operator: true, handler: ok(pipeline.ackStepDeadline) },
     { method: "POST", pattern: "/api/pipeline/trips/:stage/resume", handler: ok(pipeline.resumeTrip) },
     { method: "PUT", pattern: "/api/pipeline/outside-limits", operator: true, handler: ok(outside.putLimits) },
-    { method: "GET", pattern: "/api/pipeline/blocker-thresholds", handler: ok((db) => outside.getBlockerThresholds(db)) },
-    { method: "PUT", pattern: "/api/pipeline/blocker-thresholds", operator: true, handler: ok(outside.putBlockerThresholds) },
     { method: "GET", pattern: "/api/pipeline/outside/held", operator: true, handler: ok(outside.held) },
     { method: "POST", pattern: "/api/pipeline/outside/release", operator: true, handler: ok(outside.releaseAll) },
     { method: "POST", pattern: "/api/items/:repo/:n/release-outside", handler: ok(outside.release) },
-    get("/api/prompts", prompts),
+    get("/api/prompts", prompts.prompts),
+    get("/api/prompts/:id", prompts.prompt),
+    get("/api/prompts/:id/history", prompts.history),
+    get("/api/prompts/:id/diff", prompts.diff),
+    post("/api/prompts/:id/check", prompts.check),
+    post("/api/prompts/:id", prompts.save),
+    post("/api/prompts/:id/rollback", prompts.rollbackPrompt),
+    post("/api/prompts/:id/use-release", prompts.useReleasePrompt),
+    get("/api/prompt-guidance", prompts.guidanceList),
+    get("/api/repos/:repo/guidance", prompts.guidance),
+    post("/api/repos/:repo/guidance", prompts.saveGuidance),
+    post("/api/repos/:repo/guidance/check", prompts.checkGuidance),
+    post("/api/repos/:repo/guidance/rollback", prompts.rollbackGuidance),
     get("/api/agents", agents.list),
     get("/api/agents/refusals", agents.refusals),
     get("/api/agents/:id", agents.detail),

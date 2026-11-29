@@ -49,6 +49,8 @@ export type CallPoll = { call: PollRow | null; liveness: { alive: boolean; since
 export type UserSettings = {
   reserve: Reserve; repos: string[]; maxCalls: number | null; interactiveSlots: number | null; manualOnly: boolean;
   skipTasks: string[]; taskItems: "all" | "started" | "mine"; runnerPrivate: boolean;
+  /** Fix red main on the user's Task Runners (src/remote/fix-red-main.ts): main-fix calls of `fixRedMainRepos` (empty: every repo), Manual only or not. */
+  fixRedMain: boolean; fixRedMainRepos: string[];
 };
 export type RunnerRow = {
   tokenId: number; login: string; role: Role | null; label: string | null; machine: Machine | null; helperVersion: string | null; createdAt: string; expiresAt: string;
@@ -67,6 +69,8 @@ export type StartedWork = {
   prs: { repo: string; prNumber: number; started_by: string; approved_by: string | null; taken_by?: string[] }[];
   /** Merged PRs whose workflow ended done through the merge lately: only their post-merge review calls are its work (src/remote/started.ts). */
   merged: { repo: string; prNumber: number; started_by: string; approved_by: string | null }[];
+  /** Repos approved for Fix red main and who approved each: the main-fix step's calls in the repo are that person's work (src/remote/started.ts). */
+  mainfix: { repo: string; by: string }[];
 };
 export type RunnerSnapshot = {
   at: number; runners: RunnerRow[]; settings: Map<LowerLogin, UserSettings>; cooled: Map<LowerLogin, { until: string; reason: string }>;

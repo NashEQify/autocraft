@@ -122,8 +122,28 @@ export async function connectDb(target: string = dbTarget(), opts: ConnectOption
     await db.close();
     throw e;
   }
+  // The owner of each repo and the home owner (src/owners.ts) come from this database, as a SQLite handle's do (connect()).
+  // Without them every read and write of a repo would fail, so a handle that cannot read them is no handle: the process restarts.
+  const { watchRepoOwners } = await import("../repos.ts");
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await watchRepoOwners(db);
+      break;
+    } catch (e) {
+      if (attempt >= OWNER_LOAD_TRIES) {
+        await db.close();
+        throw new Error(`repo owners not read after ${attempt} tries: ${(e as Error)?.message ?? e}`, { cause: e });
+      }
+      console.error(`repo owners not read (try ${attempt} of ${OWNER_LOAD_TRIES}): ${(e as Error)?.message ?? e}`);
+      await new Promise((r) => setTimeout(r, OWNER_LOAD_BACKOFF_MS * 2 ** (attempt - 1)));
+    }
+  }
   return db;
 }
+
+/** Reads of the repo owners a Postgres connect makes before it fails, the first OWNER_LOAD_BACKOFF_MS apart, then doubling. */
+const OWNER_LOAD_TRIES = 4;
+const OWNER_LOAD_BACKOFF_MS = 500;
 
 let proc: Promise<{ db: Db; close: () => Promise<void> }> | undefined;
 

@@ -7,8 +7,8 @@ import { queryDb } from "../../src/db/query-db.ts";
 import {
   addAudit, addOwnCommits, addPushOutcomes, addTrackedRepo, countPushOutcomes, evaluatePushBreakers, listAudit, listAuditPage, listPushOutcomes, loadActBlocked,
   loadAssignments, loadAuditActions, loadAuditMax, loadBreakerSince, loadOwnCommits, loadPaceWaits, loadPushFacts, loadPushOutcomeEdges, loadRepoGuards,
-  loadStageLimits, loadStepApprovals, loadTrips, loadWriteLog, pushesUnsettled, resetLimitCounts, resolvePushes, resumeTrips, setStageLimit, setStepApproval,
-  tripMergeBreakers, tripStage,
+  loadMainFixApprovals, loadRepoSwitches, loadStageLimits, loadTrips, loadWriteLog, onRepos, pushesUnsettled, resetLimitCounts, resolvePushes, resumeTrips, setMainFixApproval,
+  setRepoSwitches, setStageLimit, tripMergeBreakers, tripStage,
 } from "../../src/data/control/index.ts";
 import { expectFlat } from "../helpers/query-count.ts";
 import { TEST_PG_URL, testDatabase } from "./../test-db.ts";
@@ -49,15 +49,17 @@ const refs = (n: number): { repo: string; number: number }[] => repos(n).map((re
 
 const seedRepos = async (db: Db, n: number): Promise<void> => {
   for (const r of repos(n)) await addTrackedRepo(db, { name: r, by: "op" });
-  await setStepApproval(db, repos(n).flatMap((repo) => [{ repo, step: "merge" as const, on: true }, { repo, step: "push" as const, on: true }]), "op");
+  await setRepoSwitches(db, repos(n).map((repo) => ({ repo, on: true })), "op");
+  for (const r of repos(n)) await setMainFixApproval(db, "op", r, true);
 };
 
-bothFlat("approval loaders and guards read in a fixed number of statements", seedRepos, async (db, n) => {
-  await db.together(() => Promise.all([loadStepApprovals(db, repos(n)), loadStepApprovals(db, "all"), loadStepApprovals(db, refs(n)), loadRepoGuards(db, repos(n)), loadActBlocked(db, repos(n))]));
+bothFlat("switch loaders and guards read in a fixed number of statements", seedRepos, async (db, n) => {
+  await db.together(() => Promise.all([loadRepoSwitches(db, repos(n)), loadRepoSwitches(db, "all"), loadRepoSwitches(db, refs(n)), onRepos(db, repos(n)), loadMainFixApprovals(db, repos(n)),
+    loadMainFixApprovals(db, "all"), loadRepoGuards(db, repos(n)), loadActBlocked(db, repos(n))]));
 });
 
-bothFlat("approval writer changes many rows in a fixed number of statements", async (db, n) => { for (const r of repos(n)) await addTrackedRepo(db, { name: r, by: "op" }); },
-  (db, n) => setStepApproval(db, repos(n).map((repo) => ({ repo, step: "merge" as const, on: true })), "op"));
+bothFlat("switch writer changes many rows in a fixed number of statements", async (db, n) => { for (const r of repos(n)) await addTrackedRepo(db, { name: r, by: "op" }); },
+  (db, n) => setRepoSwitches(db, repos(n).map((repo) => ({ repo, on: true })), "op"));
 
 const outcomeRows = (n: number) => refs(n).map((r) => ({ action: "fixup-push", repo: r.repo, number: r.number, from: `a${r.number}`, to: `b${r.number}` }));
 
@@ -132,12 +134,18 @@ both("a push is recorded once per head and action, and two breaking repos trip t
   assert.ok(trips.has("fixup") && trips.has("fixup:app") === false, "the window holds one broken push per repo");
 });
 
-both("the approval writer skips a row already at that state and refuses an untracked repo", async (db) => {
+both("the switch and Fix red main writers skip a repo already at that state and refuse an untracked repo", async (db) => {
   await addTrackedRepo(db, { name: "app", by: "op" });
-  assert.equal(await setStepApproval(db, [{ repo: "app", step: "merge", on: true }], "op"), 1);
-  assert.equal(await setStepApproval(db, [{ repo: "app", step: "merge", on: true }, { repo: "app", step: "ci", on: false }], "op"), 0);
-  await assert.rejects(setStepApproval(db, [{ repo: "nope", step: "merge", on: true }], "op"), /not tracked/);
-  assert.deepEqual((await listAudit(db, { actions: ["merge-approve", "ci-revoke"] })).map((r) => r.action), ["merge-approve"]);
-  assert.equal(await setStepApproval(db, [{ repo: "app", step: "merge", on: false }], "op"), 1);
-  assert.equal((await loadStepApprovals(db, ["app"])).size, 0);
+  assert.deepEqual((await setRepoSwitches(db, [{ repo: "app", on: true }], "op")).changed, ["app"]);
+  assert.deepEqual((await setRepoSwitches(db, [{ repo: "app", on: true }], "op")).changed, []);
+  await assert.rejects(setRepoSwitches(db, [{ repo: "nope", on: true }], "op"), /not tracked/);
+  assert.equal((await listAudit(db, { actions: ["repo-pipeline"] })).length, 1);
+  assert.equal(await setMainFixApproval(db, "op", "app", true), true);
+  assert.equal(await setMainFixApproval(db, "op", "app", true), false);
+  await assert.rejects(setMainFixApproval(db, "op", "nope", true), /not tracked/);
+  assert.deepEqual((await listAudit(db, { actions: ["mainfix-approve", "mainfix-revoke"] })).map((r) => r.action), ["mainfix-approve"]);
+  assert.equal(await setMainFixApproval(db, "op", "app", false), true);
+  assert.equal((await loadMainFixApprovals(db, ["app"])).size, 0);
+  assert.deepEqual((await setRepoSwitches(db, [{ repo: "app", on: false }], "op")).changed, ["app"]);
+  assert.equal((await loadRepoSwitches(db, ["app"])).get("app")?.on, false);
 });

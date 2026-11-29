@@ -64,7 +64,7 @@ for (let n = 1; n <= PRS; n++) {
 }
 for (let n = 101; n <= 100 + ISSUES; n++) await w.issue(n, { label: n % 2 ? "bugfix" : "feature", ...(n % 3 ? { impact: "medium" } : {}) });
 await direct.run(direct.k.updateTable("items").set({ embed_hash: "e", class_hash: "c", class_scheme: SCHEME_ID, text_refs: "[[],[]]" }).where("repo", "=", "app"));
-for (const step of ["labels", "prstatus"]) await direct.run(direct.k.insertInto("repo_step_approvals").values({ repo: "app", step, by: "op", at: iso(600) } as never));
+await direct.run(direct.k.insertInto("repo_step_approvals").values({ repo: "app", step: "mainfix", by: "op", at: iso(600) } as never));
 for (let i = 0; i < 25; i += 2) await direct.run(direct.k.insertInto("settings").values({ key: `build_feature:pr-builds:${i ? `app${i}` : "app"}`, value: "on" }));
 for (let n = 1; n <= 4; n++) await direct.run((direct.k as any).insertInto("item_stage").values({ repo: "app", number: n, stage: "reviewed", at: iso(90), reviewed: 1 }));
 const k = direct.k as unknown as import("kysely").Kysely<Record<string, Record<string, unknown>>>;

@@ -10,8 +10,8 @@ const SLUG = "autocraft-bot";
 
 const started = (over: Partial<ItemWorkflow> = {}): ItemWorkflow => ({
   id: 1, repo: "storytold/photocraft", number: 812, kind: "pr", entry: "review", weight: 5, state: "running", step: null,
-  startedBy: "mira", startedAt: "2026-11-24T09:02:00Z", startedVia: "github", baseHead: "abc", acceptedHead: null, version: 0,
-  approvedBy: null, approvedAt: null, approvedVia: null, stoppedBy: null, stoppedAt: null, takenBy: null,
+  startedBy: "mira", startedAt: "2026-11-24T09:02:00Z", startedVia: "github", baseHead: "abc", acceptedHead: null, personHead: "abc", version: 0,
+  approvedBy: null, approvedAt: null, approvedVia: null, stoppedBy: null, stoppedAt: null, takenBy: null, closedWaits: null,
   blocker: null, blockerParams: null, rec: null, recAt: null, recHead: null, plan: [], prNumber: null, reviewAskedAt: null, legacyPreapprovalId: null,
   updatedAt: "2026-11-24T09:02:00Z", ...over,
 });
@@ -130,7 +130,7 @@ describe("workflow commands", () => {
 
   test("fix with words that name no part is the fix-up's instruction; part words stay parts; a bare fix fixes the review's finding", () => {
     const rec: Recommendation = { text: "The review says to hold it.", parts: { fix: [], drop: [] }, merges: false, again: "review" };
-    const held = started({ state: "blocked", blocker: "major-finding", approvedBy: "mira", plan: [part(1, "Export dialog title typo")], rec });
+    const held = started({ state: "blocked", blocker: "failed-twice", approvedBy: "mira", plan: [part(1, "Export dialog title typo")], rec });
     // What the person wrote after fix, up to where the next command starts, is the instruction; the merge and weight beside it stay commands.
     for (const [text, said] of [
       ["fix the UV seam normals, then merge", "the UV seam normals"],
@@ -151,8 +151,16 @@ describe("workflow commands", () => {
       const p = parse(text);
       assert.ok(p.kind === "commands" && p.parts.every((x) => !("text" in x) || !x.text), text);
     }
-    // Negations, hedges and questions inside the words leave the message unread.
-    for (const text of ["fix the normals so they don't split", "maybe fix the normals", "fix the normals?", "fix the normals unless it is slow"]) assert.equal(parse(text).kind, "ambiguous", text);
+    // Hedges, conditions and questions inside the words leave the message unread; a negation in them says what the code should do.
+    for (const text of ["maybe fix the normals", "fix the normals?", "fix the normals unless it is slow", "fix the normals, maybe", "don't fix the normals"]) assert.equal(parse(text).kind, "ambiguous", text);
+    for (const [text, said] of [
+      ["fix the normals so they don't split", "the normals so they don't split"],
+      ["fix the export so it does not drop normals", "the export so it does not drop normals"],
+      ["implement: add a setting; it should default to off", "add a setting; it should default to off"],
+    ] as const) {
+      const p = parse(text);
+      assert.ok(p.kind === "commands" && p.parts.some((x) => "text" in x && x.text === said), `${text}: ${JSON.stringify(p)}`);
+    }
     // A bare fix where the review lists no fix: its finding is the instruction, and without one nothing runs.
     const finding = started({ ...held, plan: [], rec: { ...rec, finding: "Exports recompute normals without welding vertices split at UV seams." } });
     const bare = run("fix it", pr(finding));
@@ -160,6 +168,99 @@ describe("workflow commands", () => {
     const none = run("fix", pr(started({ ...held, plan: [] })));
     assert.ok(none.kind === "ambiguous" && none.ambiguity.why === "nothing-to-fix");
     assert.match(replyLine(none), /nothing to fix/);
+  });
+
+  test("words after an entry word's colon are instructions only when nothing else reads them", () => {
+    // Conditions, holds, refusals, weights, parts or items in view and doubts stay unread, as they were before instructions.
+    for (const text of [
+      "merge: wait for dylan", "merge: after CI is green", "merge: if CI passes", "merge: once CI is green", "merge: hold on", "merge: no", "merge: not yet",
+      "merge: later", "merge: maybe", "merge: the rest", "merge: both", "merge: all of them", "merge: weight 7", "review: urgent", "review: these two",
+      "implement: store it per document?",
+    ]) {
+      const p = parse(text, { repo: "photocraft" });
+      assert.ok(p.kind === "ambiguous" && !p.understood.includes("fix"), `${text}: ${JSON.stringify(p)}`);
+    }
+    // Any item makes it the list form, which reports what it cannot read.
+    const list = parse("merge: #12 and #15", { repo: "photocraft" });
+    assert.ok(list.kind === "commands" && list.items.map((i) => i.number).join() === "12,15" && list.parts.map((x) => x.word).join() === "merge");
+    for (const text of ["merge: photocraft#12, photocraft#15 urgent", "merge: photocraft#12 low", "merge: photocraft #12", "implement: like in #12"]) {
+      const p = parse(text, { repo: "photocraft" });
+      assert.ok(p.kind === "ambiguous" && p.understood.includes("photocraft#12") && !p.understood.includes("fix"), `${text}: ${JSON.stringify(p)}`);
+    }
+    // A colon inside a fix's words is theirs.
+    const inside = parse("fix the importer: conflict markers left in Cargo.toml");
+    assert.ok(inside.kind === "commands" && inside.parts.length === 1 && "text" in inside.parts[0]! && inside.parts[0].text === "the importer: conflict markers left in Cargo.toml");
+    const cond = parse("merge: once dylan approves");
+    assert.ok(cond.kind === "ambiguous" && cond.rest === "once dylan approves", "a leading once is a condition, whatever follows");
+    const said = parse("implement: store it per document");
+    assert.ok(said.kind === "commands" && said.parts.some((x) => x.word === "implement") && said.parts.some((x) => "text" in x && x.text === "store it per document"));
+  });
+
+  test("don't merge beside instructions counts only as their last clause", () => {
+    for (const [text, said] of [["fix the seams but don't merge", "the seams"], ["fix the seams and don't merge it yet please", "the seams"], ["implement: store it per document. Then hold", "store it per document"]] as const) {
+      const p = parse(text);
+      assert.ok(p.kind === "commands" && p.parts.some((x) => x.word === "no-merge") && p.parts.some((x) => "text" in x && x.text === said), `${text}: ${JSON.stringify(p)}`);
+    }
+    // Inside a clause the instructions open, or before more of them, it may be about the code or the merge.
+    for (const text of ["fix the import: when two rows share an id, don't merge.", "fix the seams, don't merge, and add a test", "fix the seams and don't merge it until Friday", "don't merge, fix the seams"]) {
+      const p = parse(text);
+      assert.ok(p.kind === "ambiguous" && /merge/.test(p.rest), `${text}: ${JSON.stringify(p)}`);
+    }
+    // Inside a sentence it is part of the instructions, where a merge conflict is code.
+    const code = parse("fix the merge conflict markers so the build does not break");
+    assert.ok(code.kind === "commands" && !code.parts.some((x) => x.word === "no-merge"));
+  });
+
+  test("instructions that talk about the merge or doubt the work leave the end open: nothing runs, and the reply offers both ends", () => {
+    for (const text of [
+      "fix the typo. Do not merge this one", "fix the typo; don't ship it yet", "fix the typo but don't land it", "fix the typo, I'll merge it myself",
+      "fix the typo and leave it for me to merge", "fix the typo, keep it open", "fix the typo, but let me look before it goes in",
+      "fix the typo but I'm not convinced we want this", "fix the typo, no rush", "fix: make sure we don't merge duplicate rows",
+      "fix the typo but hold off", "fix the typo, then I'll decide", "fix the typo as soon as dylan approves", "fix the typo, leave the PR as is after",
+      "fix the typo and ping me", "fix the typo and don't push it", "fix the typo once CI is green",
+    ]) {
+      const p = parse(text);
+      assert.ok(p.kind === "ambiguous" && p.ends, `${text}: ${JSON.stringify(p)}`);
+      const r = resolve(p, pr());
+      assert.equal(r.kind, "ambiguous", text);
+      const line = replyLine(r as Exclude<typeof r, { kind: "run" }>);
+      assert.ok(line.includes(", then merge`") && line.includes(", but don't merge`"), line);
+    }
+    // The offer reads back as the fix with each end.
+    const p = parse("fix the typo, I'll merge it myself");
+    assert.ok(p.kind === "ambiguous" && p.ends === "fix the typo");
+    for (const [reply, merges] of [["fix the typo, then merge", true], ["fix the typo, but don't merge", false]] as const) {
+      const r = run(reply, pr());
+      assert.ok(r.kind === "run" && r.run.instruction?.text === "the typo" && r.run.merges === merges, `${reply}: ${JSON.stringify(r)}`);
+    }
+    // Clauses that describe only the code, negations and conditions of the code included, leave the default end.
+    for (const text of ["fix the export so it does not drop normals", "fix the crash when the file is empty", "fix: never drop normals", "fix the first row of the table"]) {
+      const keep = run(text, pr());
+      assert.ok(keep.kind === "run" && keep.run.merges, `${text}: ${JSON.stringify(keep)}`);
+    }
+    const cond = parse("fix the typo as soon as dylan approves");
+    assert.ok(cond.kind === "ambiguous" && cond.ends === "fix the typo", "the offer keeps the code clause");
+  });
+
+  test("first fix before a start, and then merge after instructions on an issue, read as written", () => {
+    const first = run("review and merge, but first fix the typo in the README", pr());
+    assert.ok(first.kind === "run" && first.run.start === "review" && first.run.approve && first.run.instruction?.text === "the typo in the README", JSON.stringify(first));
+    const issue = run("fix the export so normals are kept, then merge", { kind: "issue", workflow: null });
+    assert.ok(issue.kind === "run" && issue.run.start === "implement" && issue.run.approve && issue.run.instruction?.text === "the export so normals are kept", JSON.stringify(issue));
+  });
+
+  test("instructions on an issue start its implementation only with implement or fix; don't merge never takes back an approved merge", () => {
+    const issue: ItemState = { kind: "issue", workflow: null };
+    for (const text of ["implement: store it per document", "fix the crash on empty files"]) {
+      const r = run(text, issue);
+      assert.ok(r.kind === "run" && r.run.start === "implement" && r.run.approve && r.run.instruction !== null, `${text}: ${JSON.stringify(r)}`);
+    }
+    const merge = run("merge: store it per document", issue);
+    assert.ok(merge.kind === "refused" && merge.refusal.why === "issue-merge-queue", JSON.stringify(merge));
+    // A part named beside don't merge on an approved item: the merge would still run, so nothing does.
+    const approved = started({ approvedBy: "mira", plan: [part(1, "UV seams")] });
+    const back = run("fix the seams, don't merge", pr(approved));
+    assert.ok(back.kind === "refused" && back.refusal.why === "merge-approved", JSON.stringify(back));
   });
 
   test("merge is the merge queue on an unstarted pull request and approval on a started item", () => {
@@ -170,29 +271,25 @@ describe("workflow commands", () => {
     assert.equal(run("merge", { kind: "issue", workflow: null }).kind, "refused");
   });
 
-  test("the word merge approves a recommendation without the review it would run again; a yes runs it", () => {
+  test("the word merge on a recommendation runs it as a yes would, then merges", () => {
     const rec: Recommendation = { text: "Review it again, then merge.", parts: { fix: [], drop: [] }, merges: true, again: "review" };
     const wf = started({ state: "blocked", blocker: "failed-twice", rec, recAt: "2026-11-24T10:00:00Z" });
-    const merge = run("merge", pr(wf)), yes = run("yes", pr(wf));
-    assert.ok(merge.kind === "run" && merge.run.again === null && merge.run.approve && merge.run.answers);
-    assert.ok(yes.kind === "run" && yes.run.again === "review" && yes.run.approve);
+    for (const text of ["merge", "yes", "proceed", "ship"]) {
+      const r = run(text, pr(wf));
+      assert.ok(r.kind === "run" && r.run.again === "review" && r.run.approve && r.run.merges && r.run.answers, text);
+    }
     // A question of the implementation is answered as a yes answers it.
     const answer = { question: { implementation: 1, round: 1 }, option: "retry" };
     const asked = run("merge", { kind: "issue", workflow: started({ kind: "issue", entry: "implement", state: "recommending", rec: { text: "Try again.", parts: { fix: [], drop: [] }, merges: true, answer } }) });
     assert.ok(asked.kind === "run" && asked.run.pick?.option === "retry" && asked.run.approve);
   });
 
-  test("nothing merges past the pre-merge review's defects: merge, and dropping their last part, are refused", () => {
-    const stopped = (parts: number[]) => started({
-      state: "blocked", blocker: "major-finding", blockerParams: { premerge: parts }, plan: [part(1, "a"), part(2, "b")], approvedBy: "mira", recAt: "2026-11-24T10:00:00Z",
-      rec: { text: "Fix them.", parts: { fix: parts, drop: [] }, merges: true, ...(parts.length ? {} : { again: "review" as const }) },
-    });
-    for (const [text, parts] of [["merge", []], ["merge", [1, 2]], ["drop 1 and 2, merge", [1, 2]], ["drop 1 and 2", [1, 2]]] as const) {
-      const r = run(text, pr(stopped([...parts])));
-      assert.ok(r.kind === "refused" && r.refusal.why === "premerge-defects", text);
-    }
-    const one = run("drop 2, merge", pr(stopped([1, 2])));
-    assert.ok(one.kind === "run" && one.run.fix.join() === "1" && one.run.again === "fixup");
+  test("merge on a recommendation that fixes first makes the fixes, then merges; drop still drops", () => {
+    const wf = started({ state: "recommending", plan: [part(1, "a"), part(2, "b")], recAt: "2026-11-24T10:00:00Z", rec: { text: "Fix 1 and 2, then merge.", parts: { fix: [1, 2], drop: [] }, merges: true } });
+    const merge = run("merge", pr(wf));
+    assert.ok(merge.kind === "run" && merge.run.again === "fixup" && merge.run.fix.join() === "1,2" && merge.run.approve && merge.run.merges, JSON.stringify(merge));
+    const one = run("drop 2, merge", pr(wf));
+    assert.ok(one.kind === "run" && one.run.fix.join() === "1" && one.run.drop.includes(2) && one.run.again === "fixup" && one.run.merges);
   });
 
   test("yes needs an open recommendation, and a yes to one ending in a merge approves it", () => {
@@ -252,13 +349,13 @@ describe("workflow commands", () => {
 
   test("the recommendation line names what a bare yes runs", () => {
     const rec = (over: Partial<Recommendation>): Recommendation => ({ text: "Looks fine.", parts: { fix: [], drop: [] }, merges: false, ...over });
-    assert.match(recommendationLine(rec({ merges: true }))!, /yes to merge it/);
-    assert.match(recommendationLine(rec({ merges: true, parts: { fix: [1, 2], drop: [] } }))!, /yes to fix 1 and 2, then merge/);
+    assert.match(recommendationLine(rec({ merges: true }))!, /go ahead and merge it/);
+    assert.match(recommendationLine(rec({ merges: true, parts: { fix: [1, 2], drop: [] } }))!, /go ahead: fix 1 and 2, then merge/);
     const noMerge = recommendationLine(rec({ parts: { fix: [1], drop: [] } }))!;
-    assert.match(noMerge, /yes to fix 1; it comes back to you/);
+    assert.match(noMerge, /go ahead: fix 1; it comes back to you/);
     assert.doesNotMatch(noMerge, /merge/);
-    assert.match(recommendationLine(rec({ close: true }))!, /yes to close it/);
-    assert.match(recommendationLine(rec({}))!, /write what to do instead/);
+    assert.match(recommendationLine(rec({ close: true }))!, /go ahead and close it/);
+    assert.match(recommendationLine(rec({}))!, /Reply with what to do/);
     // The clause matches what the resolver runs for a bare yes.
     const r = run("yes", pr(started({ state: "recommending", rec: rec({ merges: true }) })));
     assert.ok(r.kind === "run" && r.run.merges);

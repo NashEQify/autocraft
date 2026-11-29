@@ -50,7 +50,7 @@ export const nobodyFixesFor = (f: PrFacts): boolean =>
 export function fixPath(f: PrFacts): FixPath {
   const fx = fixupOf(f);
   switch (fx?.bucket) {
-    case "fix": return "fix";
+    case "fix": case "retry": return "fix";
     // Pushed, or stored for its lint run; a push the branch refused, or tries used up with nobody asked, moves the PR no more.
     case "hold": return f.fixup?.recorded.some((s) => s === "pushed" || s === "linting") ? "fix" : null;
     case "ask": case "ask-retry": case "asked": return f.authorIsPipeline ? null : "contributor";

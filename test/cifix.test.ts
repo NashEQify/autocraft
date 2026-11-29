@@ -4,17 +4,15 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, mock, test } from "node:test";
 import { spawnSync } from "node:child_process";
-import { setCommentApproval } from "../src/act/approval.ts";
 import { storeArtifact, tempPath } from "../src/build/artifacts.ts";
 import { FORMAT_ARTIFACT, gitFormatDiff, runCifix, type CifixDeps } from "../src/cifix/index.ts";
 import { formattingOnly, guardPatch } from "../src/cifix/guard.ts";
-import { parseFailedLog } from "../src/cifix/logs.ts";
+import { ASK_PATCH_MAX, ASK_TOO_LARGE_REASON, diffLineCounts } from "../src/cifix/template.ts";
+import { parseFailedLog, parseJobLog, readFailure } from "../src/cifix/logs.ts";
 import { triage, unrelatedTests } from "../src/cifix/triage.ts";
 import type { CifixPr, CiFailure } from "../src/cifix/types.ts";
 import { REPO_PATH } from "../src/sandbox/command.ts";
-import { setPushApproval } from "../src/fixup/approval.ts";
 import { exec, type Exec, type ExecResult } from "../src/fixup/git.ts";
-import { setCiApproval } from "../src/merge/ci-approval.ts";
 import { CLIPPY_ARTIFACT } from "../src/prepush/index.ts";
 import type { Querier } from "../src/mirror.ts";
 import { saveOpus } from "../src/review/opus.ts";
@@ -24,6 +22,7 @@ import { reportingTaskRunner } from "./fake-runner.ts";
 import { SCRATCH } from "./scratch.ts";
 import { insertWorkflow } from "../src/workflow/store.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
+import { ownersOnly, putRepos } from "./helpers/repos.ts";
 import { rowid } from "../src/db/kx.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
@@ -40,7 +39,7 @@ function git(cwd: string, ...args: string[]): string {
   return r.stdout.trim();
 }
 
-type Opts = { canModify?: boolean; push?: boolean; comment?: boolean; ci?: boolean; verdict?: string; overall?: string; head?: string };
+type Opts = { canModify?: boolean; verdict?: string; overall?: string; head?: string };
 
 /** One PR (#7) at `head`, started with fix-up, whose gate check failed. */
 async function fresh(head: string, o: Opts = {}): Promise<Db> {
@@ -49,9 +48,7 @@ async function fresh(head: string, o: Opts = {}): Promise<Db> {
   await db.run(db.k.insertInto("opus_reviews").values({ repo: "app", number: 7, head_oid: head, run_id: "rv", at: T0, model: "m", verdict: o.verdict ?? "take", reason: "looks right", fixes: "[]", sure: 1, mode: "full" }));
   await db.run(db.k.insertInto("pr_checks").values({ repo: "app", number: 7, head_oid: head, state: "OPEN", is_draft: 0, overall: o.overall ?? "failure", checks: '[{"name":"gate / test","state":"failure"}]', mergeable: "MERGEABLE", maintainer_can_modify: o.canModify === false ? 0 : 1, fetched_at: T1 }));
   await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: T0, pipeline: 1 }).onConflict((oc) => oc.doNothing()));
-  if (o.push !== false) await setPushApproval(db, "op", "app", true);
-  if (o.comment) await setCommentApproval(db, "op", "app", true);
-  if (o.ci) await setCiApproval(db, "op", "app", true);
+  await putRepos(db, { name: "app" });
   await insertWorkflow(db, { repo: "app", number: 7, kind: "pr", entry: "fixup", state: "running", startedBy: "op", startedAt: T0, startedVia: "dashboard" });
   await acting(db, ["op"]);
   await reportingTaskRunner(db);
@@ -125,6 +122,55 @@ describe("triage", () => {
     assert.equal(unrelatedTests(f, ["crates/ui/src/frame.rs"]), null);
     const built: CiFailure = { head: "h", checks: [{ name: job, conclusion: "failure", runId: 1, steps: [{ ...steps[0]!, tail: `error[E0425]: cannot find value\n${steps[0]!.tail}` }] }] };
     assert.equal(unrelatedTests(built, ["crates/ui-egui/src/autosave_name.rs"]), null);
+  });
+
+  test("a failed job of a run still in progress is read from its own job log, one tail per failed step", async () => {
+    const checks = { check_runs: [
+      { id: 501, name: "ci / gate (linux)", status: "completed", conclusion: "failure", details_url: "https://github.com/o/r/actions/runs/9/job/501" },
+      { id: 502, name: "ci / gate (windows)", status: "in_progress", conclusion: null, details_url: "https://github.com/o/r/actions/runs/9/job/502" },
+    ] };
+    const job = { steps: [
+      { name: "Set up job", conclusion: "success" }, { name: "Run actions/checkout@v4", conclusion: "success" }, { name: "Install tools", conclusion: "success" },
+      { name: "Lint", conclusion: "failure" }, { name: "Run the tests", conclusion: "failure" }, { name: "Upload report", conclusion: "skipped" },
+      { name: "Post Run actions/checkout@v4", conclusion: "success" }, { name: "Complete job", conclusion: "success" },
+    ] };
+    const raw = "\uFEFF" + [
+      "Current runner version: 1", "##[group]Run actions/checkout@v4", "with: x", "##[endgroup]",
+      "##[group]Run ./.github/actions/tools", "##[endgroup]", "##[start-action display=Install tools;id=tools]", "##[group]Run ./install.sh", "##[endgroup]", "installed", "##[end-action id=tools;outcome=success]",
+      "##[group]Run cargo clippy -- -D warnings", "##[endgroup]", "\u001b[1merror\u001b[0m: unused variable `n`", "##[error]Process completed with exit code 1.",
+      "##[group]Run cargo test --workspace", "##[endgroup]", "\u001b[31merror[E0599]\u001b[0m: no method named `width` found", "##[error]Process completed with exit code 101.",
+      "Post job cleanup.", "[command]/usr/bin/git config --local cleanup",
+    ].map((l, i) => `2026-11-28T05:10:${String(i).padStart(2, "0")}.0000000Z ${l}`).join("\r\n") + "\r\n";
+    const gh = async (args: string[]): Promise<string> => {
+      if (args[0] === "run") throw new Error("gh run view failed: run 9 is still in progress; logs will be available when it is complete");
+      if (args[1]!.includes("/check-runs")) return JSON.stringify(checks);
+      if (/^repos\/[^/]+\/r\/actions\/jobs\/501\/logs$/.test(args[1]!) && args.includes("--allow-escape-sequences")) return raw;
+      if (/^repos\/[^/]+\/r\/actions\/jobs\/501$/.test(args[1]!)) return JSON.stringify(job);
+      throw new Error(`unexpected gh ${args.join(" ")}`);
+    };
+    ownersOnly({ r: "o" });
+    const r = await readFailure(gh, "r", "h");
+    assert.equal(r.kind, "failure");
+    const [check] = r.kind === "failure" ? r.failure.checks : [];
+    assert.deepEqual(check?.steps.map((s) => s.step), ["Lint", "Run the tests"]);
+    const [lint, tests] = check!.steps;
+    assert.ok(lint!.tail.includes("error: unused variable") && !lint!.tail.includes("E0599") && !lint!.tail.includes("installed"));
+    assert.ok(tests!.tail.includes("error[E0599]: no method") && tests!.tail.trimEnd().endsWith("exit code 101.") && !tests!.tail.includes("cleanup") && !tests!.tail.includes("clippy"));
+    // Without the step list the log is cut at its last error and named after the nearest step start, not an earlier composite step.
+    assert.deepEqual(parseJobLog("j", raw).map((s) => s.step), ["cargo test --workspace"]);
+  });
+});
+
+describe("gate checks", () => {
+  const read = (gate: object) => readFailure(async () => JSON.stringify({ check_runs: [
+    { id: 1, name: "lint", status: "completed", conclusion: "failure" }, { id: 2, name: "ci-gate", ...gate },
+  ] }), "r", "h");
+  test("a failed optional check next to a gate still running is unread; once the gate passed it is skipped", async () => {
+    ownersOnly({ r: "o" });
+    const running = await read({ status: "in_progress", conclusion: null });
+    assert.equal(running.kind, "unread");
+    assert.equal(running.kind === "unread" && running.permanent, false);
+    assert.equal((await read({ status: "completed", conclusion: "success" })).kind, "skip");
   });
 });
 
@@ -367,7 +413,7 @@ test("a stored patch whose comment did not reach GitHub is posted again after th
     const opts = { canModify: false, commentUnsent: true };
     const w = world(opts);
     w.deps.now = () => new Date();
-    const db = await fresh(w.head, { canModify: false, comment: true });
+    const db = await fresh(w.head, { canModify: false });
     const out: string[] = [];
     const run = () => runCifix(db, { repo: "app", dryRun: false }, (l) => out.push(l), w.deps);
     const states = async () => (await db.all(db.k.selectFrom("ci_fixes").select("state").orderBy(rowid("ci_fixes")))).map((r) => r.state);
@@ -406,7 +452,7 @@ test("a stored patch whose comment did not reach GitHub is posted again after th
 test("nothing is posted on a quiet pull request: no ask, and no patch as a comment", async () => {
   for (const tries of [0, 2]) {
     const w = world({ canModify: false });
-    const db = await fresh(w.head, { canModify: false, comment: true });
+    const db = await fresh(w.head, { canModify: false });
     await db.run(db.k.insertInto("security_scans").values({ id: 1, repo: "app", state: "done", started_by: "op", started_at: T0 }));
     await db.run(db.k.insertInto("security_findings").values({ repo: "app", number: 50, scan_id: 1, area: "a", title: "t", severity: "high", urgent: 0, state: "landing", refs: "[]", reach: "r", impact: "i", fingerprint: "fp", created_at: T0, updated_at: T0, fix_pr: 7 }));
     for (let i = 1; i <= tries; i++) await db.run(db.k.insertInto("ci_fixes").values({ repo: "app", number: 7, head: w.head, attempt: i, kind: "code", state: "failed", created_at: T0 }));
@@ -417,5 +463,60 @@ test("nothing is posted on a quiet pull request: no ask, and no patch as a comme
     await db.run(db.k.updateTable("security_findings").set({ state: "dismissed" }));
     await run();
     assert.ok(w.log.some((l) => l.startsWith("comment:") || l === "model"), `${tries} tries, no longer quiet`);
+  }
+});
+
+test("a CI fix over the comment limit is posted as its files and line counts, never as a cut patch, and held for a person", async () => {
+  const long = `+const S: &str = "${"x".repeat(ASK_PATCH_MAX)}";\n`;
+  const big = GOOD.replace("@@ -1,2 +1,2 @@", "@@ -1,2 +1,3 @@") + long;
+  const w = world({ canModify: false, reply: big });
+  const db = await fresh(w.head, { canModify: false });
+  const out: string[] = [];
+  const run = () => runCifix(db, { repo: "app", dryRun: false }, (l) => out.push(l), w.deps);
+  await run();
+  const task = (await db.all(db.k.selectFrom("build_tasks").select("id")))[0]?.id;
+  assert.ok(task !== undefined, out.join("\n"));
+  await db.run(db.k.updateTable("build_tasks").set({ state: "done", ended_at: new Date().toISOString() }).where("id", "=", task));
+  const tmp = tempPath(task);
+  writeFileSync(tmp, '{"reason":"build-finished","success":true}\n');
+  await storeArtifact(db, task, CLIPPY_ARTIFACT, tmp);
+  await run();
+  const comments = w.log.filter((l) => l.startsWith("comment:"));
+  assert.equal(comments.length, 1, out.join("\n"));
+  assert.match(comments[0]!, /too large to post as a comment/);
+  assert.match(comments[0]!, /`src\/lib\.rs`: \+3 −2/);
+  assert.ok(!comments[0]!.includes("```") && !comments[0]!.includes("xxxx"), "no part of the patch is posted");
+  const rows = await db.all(db.k.selectFrom("ci_fixes").select(["state", "reason"]).orderBy(rowid("ci_fixes")));
+  assert.deepEqual(rows.at(-1), { state: "cannot-push", reason: ASK_TOO_LARGE_REASON });
+  // Paths git quotes, or writes with spaces, are listed as they are.
+  assert.deepEqual(diffLineCounts('diff --git "a/src/\\303\\251 a.rs" "b/src/\\303\\251 a.rs"\n@@ -1 +1 @@\n-x\n+y\ndiff --git a/src/b c.rs b/src/b c.rs\n@@ -1 +1,2 @@\n-x\n+y\n+z\n').map((f) => [f.path, f.added, f.removed]),
+    [["src/é a.rs", 1, 1], ["src/b c.rs", 2, 1]]);
+});
+
+test("a failure log that stays unreadable is read again hourly after the backoffs, never a counted try until GitHub no longer has it", async () => {
+  const at = Date.parse(T2);
+  mock.timers.enable({ apis: ["Date"], now: at });
+  try {
+    const w = world();
+    const gh = w.deps.gh;
+    let gone = false;
+    w.deps.gh = async (args) => { if (args[0] === "run") throw new Error(gone ? "HTTP 410: Gone" : "HTTP 404: Not Found"); return await gh(args); };
+    w.deps.now = () => new Date();
+    const db = await fresh(w.head);
+    const states = async () => (await db.all(db.k.selectFrom("ci_fixes").select("state").orderBy(rowid("ci_fixes")))).map((r) => r.state);
+    const run = async (min: number) => { mock.timers.setTime(at + min * 60_000); await reportingTaskRunner(db, `runner-${min}`); await acting(db, ["op"]); await runCifix(db, { repo: "app", dryRun: false }, () => {}, w.deps); };
+    // 5, 15 and 60 minutes after the first three reads, then every hour.
+    for (const min of [0, 6, 22, 83, 144]) await run(min);
+    assert.deepEqual(await states(), ["unread", "unread", "unread", "unread", "unread"]);
+    await run(190);
+    assert.equal((await states()).length, 5, "not read again within the hour");
+    await run(205);
+    assert.deepEqual(await states(), Array(6).fill("unread"), "no failed try while the log may still be served");
+    gone = true;
+    await run(266);
+    assert.deepEqual(await states(), [...Array(6).fill("unread"), "failed"], "a log GitHub no longer has is a failed try");
+    assert.equal(w.log.filter((l) => l === "model").length, 0);
+  } finally {
+    mock.timers.reset();
   }
 });

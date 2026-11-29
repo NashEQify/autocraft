@@ -3,6 +3,7 @@
 // and hold counts. A fix or hold without a class (stored before reviews classed them, or a reply that gave none) blocks.
 import { notBlocking, type Blocking } from "../premerge/types.ts";
 import { keptFixes } from "../workflow/work.ts";
+import { REFERENCE_LEAK } from "../review/opus-parse.ts";
 
 type Fix = { file: string; change: string; title?: string; blocking?: Blocking };
 
@@ -24,17 +25,39 @@ export const holdGoesOn = (verdict: string, hold: Blocking | null | undefined, a
 export const verdictToAct = <V extends string>(verdict: V, fixes: readonly Fix[], dropped: readonly string[] | undefined, approved: boolean, hold?: Blocking | null, blockedBy: readonly string[] = []): V | "take" =>
   holdGoesOn(verdict, hold, approved, blockedBy) || (verdict === "take-fix" && fixes.length > 0 && fixesToMake(fixes, dropped, approved).length === 0) ? "take" : verdict;
 
-/** A review as the follow-up rules read it: its verdict, fixes, hold class and the items a hold waits for. */
-export type ReviewForFollowUps<F extends Fix> = { verdict: string; fixes: readonly F[]; hold?: Blocking | null; blockedBy?: readonly string[] };
+/** Changed lines of a PR that do something other than what its title and body set out to do, as its review counted and named them. `checked`: the note passed the reply checks when the review was parsed. */
+export type OutsidePurpose = { lines: number; note: string; checked?: true };
+
+/** Fewer changed lines outside the purpose than this are not filed: a stray line opens no public issue and holds no merge back. */
+export const OUTSIDE_FILE_MIN_LINES = 20;
+
+/** The note a follow-up may carry: checked at parse (a review stored before the checks covered it files none), at least OUTSIDE_FILE_MIN_LINES lines, and clean of the reference. */
+const fileableOutside = (o: OutsidePurpose | null | undefined): OutsidePurpose | null =>
+  o && o.checked === true && o.lines >= OUTSIDE_FILE_MIN_LINES && o.note.trim() && !REFERENCE_LEAK.test(o.note) ? o : null;
+
+/** The follow-up line of lines outside the PR's purpose: "Outside the pull request's purpose (24 lines): <note>". */
+export const outsideText = (o: OutsidePurpose): string => `Outside the pull request's purpose (${o.lines} lines): ${o.note.trim()}`;
+
+/** A correctness question the review could not settle (review/opus-parse.ts Doubt). */
+type DoubtLike = { doubt: string; tried: string };
+
+/** A review as the follow-up rules read it: its verdict, fixes, hold class, the items a hold waits for, its lines outside the PR's purpose and its unsettled doubts. */
+export type ReviewForFollowUps<F extends Fix> = { verdict: string; fixes: readonly F[]; hold?: Blocking | null; blockedBy?: readonly string[]; outside?: OutsidePurpose | null; doubts?: readonly DoubtLike[] };
 
 /**
- * What the review of a PR approved for merge files as follow-ups: its fixes that do not block it and nobody dropped, and the reason of
- * a hold that goes on (null when the hold gave none: there is nothing to file).
+ * What the review of a PR approved for merge files as follow-ups: its fixes that do not block it and nobody dropped, the reason of
+ * a hold that goes on (null when the hold gave none: there is nothing to file), and, when the PR goes on, its lines outside the PR's purpose
+ * and the doubts it could not settle.
  */
-export const reviewFollowUps = <F extends Fix>(r: ReviewForFollowUps<F>, dropped: readonly string[] | undefined): { fixes: F[]; hold: string | null } => ({
-  fixes: r.verdict === "take-fix" ? followUpFixes(r.fixes, dropped) : [],
-  hold: holdGoesOn(r.verdict, r.hold, true, r.blockedBy) && r.hold!.why.trim() ? r.hold!.why : null,
-});
+export const reviewFollowUps = <F extends Fix>(r: ReviewForFollowUps<F>, dropped: readonly string[] | undefined): { fixes: F[]; hold: string | null; outside: OutsidePurpose | null; doubts: DoubtLike[] } => {
+  const goesOn = r.verdict === "take" || r.verdict === "take-fix" || holdGoesOn(r.verdict, r.hold, true, r.blockedBy);
+  return {
+    fixes: r.verdict === "take-fix" ? followUpFixes(r.fixes, dropped) : [],
+    hold: holdGoesOn(r.verdict, r.hold, true, r.blockedBy) && r.hold!.why.trim() ? r.hold!.why : null,
+    outside: goesOn ? fileableOutside(r.outside) : null,
+    doubts: goesOn ? (r.doubts ?? []).filter((d) => d.doubt.trim() && !REFERENCE_LEAK.test(d.doubt + d.tried)) : [],
+  };
+};
 
 /** A review's claim as the follow-up rules read it: its impact and the fix it named. */
 type ClaimLike = { impact?: string; fix?: { file: string; change: string } };

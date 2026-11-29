@@ -1,5 +1,6 @@
 // @AutoCraft commands in a channel: a reply to a message that names items acts on all of them or on the one named, answers in a
-// thread, and a sender with no linked login runs nothing.
+// thread, a sender with no linked login runs nothing, and `ask <question>` is answered by Opus on the asker's own Task Runner as a
+// reply to the question.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -12,8 +13,14 @@ import type { CommandDef, DiscordRest, EditBody, MessageBody } from "../src/disc
 import type { Search } from "../src/discord/search.ts";
 import { handleDispatch } from "../src/discord/store.ts";
 import { followOf, threadTarget } from "../src/discord/threads.ts";
+import { DiscordAnswers } from "../src/discord/answers.ts";
+import { answerPending } from "../src/conversations/run.ts";
+import { setUserInteractiveSlots } from "../src/remote/interactive-slots.ts";
+import { setEnabled } from "../src/runner/autopilot.ts";
+import { fakeTaskRunner } from "./fake-runner.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "discord-at-"));
@@ -52,7 +59,7 @@ const started = async (): Promise<string[]> =>
 
 before(async () => {
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "photocraft" }]).onConflict((oc) => oc.doNothing()));
-  await db.run(db.k.insertInto("repos").values([{ name: "photocraft", owner: "storytold", visibility: "public" }]).onConflict((oc) => oc.doNothing()));
+  await putRepos(db, [{ name: "photocraft", owner: "storytold", visibility: "public" }]);
   await db.run(db.k.insertInto("discord_channels").values([{ channel_id: "c1", guild_id: "g1", guild_name: "G", name: "dev", watched: 1 }]));
   for (const n of [4, 7]) {
     await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: n, kind: "pr", state: "OPEN", title: `Fix ${n}`, body: "", url: `https://github.com/storytold/photocraft/pull/${n}` }));
@@ -105,7 +112,7 @@ test("a sender with no linked login gets one short reply and nothing runs", asyn
 
 test("an item of a private repo shows a status line and its link, never the recommendation", async () => {
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "hidden" }]).onConflict((oc) => oc.doNothing()));
-  await db.run(db.k.insertInto("repos").values([{ name: "hidden", owner: "storytold", visibility: "private" }]).onConflict((oc) => oc.doNothing()));
+  await putRepos(db, [{ name: "hidden", owner: "storytold", visibility: "private" }]);
   await db.run(db.k.insertInto("items").values({ repo: "hidden", number: 3, kind: "pr", state: "OPEN", title: "Fix 3", body: "", url: "https://github.com/storytold/hidden/pull/3" }));
   await db.run(db.k.insertInto("main.repo_permissions").values({ login: "nora", repo: "hidden", permission: "write", checked_at: new Date().toISOString() }));
   const at = new Date().toISOString();
@@ -143,7 +150,7 @@ test("a replayed message runs its command once", async () => {
 
 test("a write permission cached over a minute ago is read again through the GitHub App, which decides", async () => {
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "texturecraft" }]).onConflict((oc) => oc.doNothing()));
-  await db.run(db.k.insertInto("repos").values([{ name: "texturecraft", owner: "storytold", visibility: "public" }]).onConflict((oc) => oc.doNothing()));
+  await putRepos(db, [{ name: "texturecraft", owner: "storytold", visibility: "public" }]);
   for (const n of [1, 2]) {
     await db.run(db.k.insertInto("items").values({ repo: "texturecraft", number: n, kind: "pr", state: "OPEN", title: `Fix ${n}`, body: "", url: `https://github.com/storytold/texturecraft/pull/${n}` }));
   }
@@ -171,7 +178,7 @@ test("a write permission cached over a minute ago is read again through the GitH
 
 test("`status` in reply to a message that links a pull request answers with that pull request only, not search results", async () => {
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "texturecraft" }]).onConflict((oc) => oc.doNothing()));
-  await db.run(db.k.insertInto("repos").values([{ name: "texturecraft", owner: "storytold", visibility: "public" }]).onConflict((oc) => oc.doNothing()));
+  await putRepos(db, [{ name: "texturecraft", owner: "storytold", visibility: "public" }]);
   for (const n of [763, 764, 765, 775]) {
     await db.run(db.k.insertInto("items").values({ repo: "texturecraft", number: n, kind: "pr", state: n === 775 ? "OPEN" : "MERGED", title: `Change ${n}`, body: "", url: `https://github.com/storytold/texturecraft/pull/${n}` }));
   }
@@ -194,7 +201,7 @@ test("`status` in reply to a message that links a pull request answers with that
 
 test("`fix and merge <item>` to the bot's role starts the fix-up with the merge approved, as it does to the bot", async () => {
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "texturecraft" }]).onConflict((oc) => oc.doNothing()));
-  await db.run(db.k.insertInto("repos").values([{ name: "texturecraft", owner: "storytold", visibility: "public" }]).onConflict((oc) => oc.doNothing()));
+  await putRepos(db, [{ name: "texturecraft", owner: "storytold", visibility: "public" }]);
   for (const n of [850, 851]) {
     await db.run(db.k.insertInto("items").values({ repo: "texturecraft", number: n, kind: "pr", state: "OPEN", title: `Change ${n}`, body: "", head_oid: `sha${n}`, url: `https://github.com/storytold/texturecraft/pull/${n}` }));
   }
@@ -215,4 +222,37 @@ test("`fix and merge <item>` to the bot's role starts the fix-up with the merge 
   }
   assert.deepEqual(JSON.parse(outcome[0]!).slice(0, 2), ["fixup", "nora"]);
   assert.equal(outcome[1], outcome[0]);
+});
+
+test("a maintainer's @AutoCraft ask queues an Interactive call bound to their Task Runner and the answer replies to the question", async () => {
+  await setEnabled(db, true, "test");
+  await setUserInteractiveSlots(db, "nora", "maintainer", 1);
+  const ANSWER = "The preview encoder converts to RGB before it writes the PNG.";
+  const runner = await fakeTaskRunner(db, (call) => (call.promptId === "interactive.conversation-turn" ? ANSWER : undefined), "nora", "maintainer");
+  try {
+    const sent = rest.sent.length;
+    await say("q-1", "u70", "<@100> ask photocraft#4 why does the preview lose the alpha channel");
+    const ack = rest.sent.slice(sent);
+    assert.equal(ack.length, 1);
+    assert.equal(ack[0]!.body.message_reference?.message_id, "q-1");
+    assert.match(ack[0]!.body.content ?? "", /Asked Opus/);
+    assert.ok(!rest.threads.some((th) => th.messageId === "q-1"), "a question starts no thread");
+
+    await answerPending(db, { kind: "maintainer", checkout: async () => null, usageRun: "t", log: () => {} });
+    const call = await db.get(db.k.selectFrom("main.remote_calls").select(["prompt_id", "for_login"]).where("prompt_id", "like", "%conversation%"));
+    assert.equal(call?.prompt_id, "interactive.conversation-turn", "a Discord question takes Interactive slots");
+    assert.equal(call?.for_login, "nora", "it runs only on the asker's own Task Runner");
+
+    const answers = new DiscordAnswers({ db, keys, rest, log: (l) => assert.fail(l) });
+    await answers.sync();
+    await answers.sync();
+    const posted = rest.sent.slice(sent + 1);
+    assert.equal(posted.length, 1, "the answer is posted once");
+    assert.equal(posted[0]!.channelId, "c1");
+    assert.equal(posted[0]!.body.message_reference?.message_id, "q-1");
+    assert.ok(posted[0]!.body.content?.includes(ANSWER), posted[0]!.body.content ?? "");
+    assert.deepEqual(posted[0]!.body.allowed_mentions, { parse: [] });
+  } finally {
+    await runner.stop();
+  }
 });

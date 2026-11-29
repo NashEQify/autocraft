@@ -86,6 +86,42 @@ export async function endWorkspace(db: Db, id: number, now = Date.now()): Promis
   return await moveWorkspace(db, id, LIVE_STATES, "ended", {}, now);
 }
 
+/** What a reseed did: the new base commit, or why not. `outdated`: the pod's helper has no `reseed` (an older image made it). */
+export type ReseedResult = { ok: true; baseCommit: string } | { ok: false; outdated: boolean; reason: string };
+
+/**
+ * Replaces a ready workspace's tree with `sha`'s (`ws reseed`, fed the commit's tar from `src`), dropping the tree's changes, and
+ * moves the row to it: base_sha, base_commit, no checkpoint (the old one was against the old tree), and restored `reseed` with its
+ * time, which a checkpoint read before it compares against. Throws when the pod check fails or the exec never started.
+ */
+export async function reseedWorkspace(db: Db, api: KubeApi, id: number, sha: string, src: { bytes: number; open: () => AsyncIterable<Buffer> }, timeoutMs: number, now = Date.now): Promise<ReseedResult> {
+  const r = await execWs(db, api, id, ["reseed"], { tool: "seed", args: { reseed: sha, bytes: src.bytes }, stdin: src.open(), timeoutMs, touch: true }, now);
+  const h = r.header;
+  if (h?.kind === "error") return { ok: false, outdated: h.code === "usage" && /^unknown subcommand/.test(h.message), reason: `ws reseed: ${describeHeader(h)}` };
+  const commit = h?.kind === "ok" ? h.fields[0] ?? "" : "";
+  if (!/^[0-9a-f]{40}$/.test(commit)) return { ok: false, outdated: false, reason: `ws reseed: ${r.error ?? describeHeader(h)}${r.stderr ? `: ${r.stderr.trim().split("\n").pop()}` : ""}` };
+  const at = new Date(now()).toISOString();
+  const moved = await patchWorkspaces(db, [{ id, whereState: ["ready"], set: { base_sha: sha, base_commit: commit, checkpoint: null, checkpoint_at: null, checkpoint_error: null, error: null, restored: "reseed", restored_at: at, updated_at: at } }]);
+  return moved ? { ok: true, baseCommit: commit } : { ok: false, outdated: false, reason: `workspace ${id} left ready during the reseed` };
+}
+
+/**
+ * Parks a ready workspace now, without waiting for its idle time: the row goes to parked and the pod is deleted, the volume kept.
+ * No checkpoint is taken and the stored one is dropped: work a fix session must keep is stored with its step, so a workspace rebuilt
+ * from no volume holds the clean base commit (restored `empty`), and a reseed or a restore starts every step's tree anew. False
+ * when it was not ready.
+ */
+export async function parkWorkspace(db: Db, api: KubeApi, id: number, now = Date.now()): Promise<boolean> {
+  const w = await getWorkspace(db, id);
+  if (w?.state !== "ready") return false;
+  if (!await moveWorkspace(db, id, ["ready"], "parked", { pod: null, checkpoint: null, checkpoint_at: null }, now)) return false;
+  if (w.pod) {
+    const env = (await loadEnvs(db, { ids: [w.env_id] }))[0];
+    await api.deletePod(envSettings(env ?? { settings: null }).namespace, w.pod).catch(() => {});
+  }
+  return true;
+}
+
 // ---- the helper's output -------------------------------------------------------
 
 export type WsHeader =
@@ -127,11 +163,18 @@ export function capJson(v: unknown, depth = 0): unknown {
 
 // ---- exec ----------------------------------------------------------------------
 
+/**
+ * A failure of a workspace's infrastructure, not of what runs in it: the workspace or its pod is gone or not running (but not killed by
+ * its own workload, such as out of memory), or the exec connection to the pod failed before the command's exit status
+ * (ExecResult.transport). Steps read it as no try of their own work (src/fixup/push-error.ts infraOf).
+ */
+export class WorkspaceInfraError extends BuildError {}
+
 /** The namespace and pod of a workspace whose pod is up, after checking that the pod labelled with its id is the one the row names. */
 export async function workspacePod(db: Db, api: KubeApi, id: number): Promise<{ ns: string; pod: string; row: WorkspaceRow }> {
   const row = await getWorkspace(db, id);
-  if (!row) throw new BuildError(404, `no workspace ${id}`);
-  if ((row.state !== "seeding" && row.state !== "ready") || !row.pod) throw new BuildError(409, `workspace ${id} is ${row.state}, with no pod to run in`);
+  if (!row) throw new WorkspaceInfraError(404, `no workspace ${id}`);
+  if ((row.state !== "seeding" && row.state !== "ready") || !row.pod) throw new WorkspaceInfraError(409, `workspace ${id} is ${row.state}, with no pod to run in`);
   const env = (await loadEnvs(db, { ids: [row.env_id] }))[0];
   const ns = envSettings(env ?? { settings: null }).namespace;
   // An earlier pod of the workspace may still be shutting down (a resume while its node is gone); it never runs anything.
@@ -140,7 +183,10 @@ export async function workspacePod(db: Db, api: KubeApi, id: number): Promise<{ 
   if (pods.length !== 1 || !pod || pod.metadata.labels?.["craft.build/workspace"] !== String(id)) {
     throw new BuildError(409, `workspace ${id}: the pod labelled with its id is not ${row.pod}`);
   }
-  if (pod.status?.phase !== "Running") throw new BuildError(409, `workspace ${id}: its pod is not running`);
+  if (pod.status?.phase !== "Running") {
+    const oom = [...(pod.status?.initContainerStatuses ?? []), ...(pod.status?.containerStatuses ?? [])].some((s) => s.state?.terminated?.reason === "OOMKilled");
+    throw oom ? new BuildError(409, `workspace ${id}: its pod ran out of memory (OOMKilled)`) : new WorkspaceInfraError(409, `workspace ${id}: its pod is not running`);
+  }
   return { ns, pod: row.pod, row };
 }
 
@@ -151,7 +197,7 @@ export async function execInWorkspace(db: Db, api: KubeApi, id: number, argv: st
 }
 
 /** One helper call's raw outcome: the parsed first line and the bytes after it, uncleaned (file content, images). */
-export type WsRaw = { header: WsHeader | null; body: Buffer; stderr: string; truncated: boolean; error?: string };
+export type WsRaw = { header: WsHeader | null; body: Buffer; stderr: string; truncated: boolean; error?: string; transport?: true };
 
 /** Splits the helper's stdout into its header line and the raw bytes after it. */
 export function splitHeader(stdout: Buffer): { header: WsHeader | null; body: Buffer } {
@@ -167,7 +213,7 @@ export function splitHeader(stdout: Buffer): { header: WsHeader | null; body: Bu
 export async function execHelper(db: Db, api: KubeApi, id: number, argv: string[], opts: ExecOptions, at?: { ns: string; pod: string }): Promise<WsRaw> {
   const { ns, pod } = at ?? await workspacePod(db, api, id);
   const r = await api.exec(ns, pod, WS_CONTAINER, [WS_POD_PATH, ...argv], opts);
-  return { ...splitHeader(r.stdout), stderr: cleanOutput(r.stderr).slice(0, 8192), truncated: r.truncated, ...(r.error !== undefined ? { error: r.error } : {}) };
+  return { ...splitHeader(r.stdout), stderr: cleanOutput(r.stderr).slice(0, 8192), truncated: r.truncated, ...(r.error !== undefined ? { error: r.error } : {}), ...(r.transport ? { transport: r.transport } : {}) };
 }
 
 /** Takes the workspace's next `ws run` call number. */
@@ -185,7 +231,7 @@ export type WsCallOptions = {
   /** Counts as activity: the workspace is not parked for 30 min after it. The launcher's own calls do not count. */
   touch?: boolean;
 };
-export type WsCallResult = { callId: number; n: number | null; header: WsHeader | null; output: string; stderr: string; error?: string; truncated: boolean };
+export type WsCallResult = { callId: number; n: number | null; header: WsHeader | null; output: string; stderr: string; error?: string; truncated: boolean; transport?: true };
 
 /**
  * Runs `ws <argv>` in the workspace's pod and records it. For `run`, the call number is taken from the row's counter and
@@ -223,7 +269,7 @@ export async function execWs(db: Db, api: KubeApi, id: number, argv: string[], o
   const header = r.header;
   const out: WsCallResult = {
     callId, n, header, output: cleanOutput(r.body).slice(0, MAX_CALL_OUTPUT), stderr: r.stderr,
-    truncated: r.truncated, ...(r.error !== undefined ? { error: r.error } : {}),
+    truncated: r.truncated, ...(r.error !== undefined ? { error: r.error } : {}), ...(r.transport ? { transport: r.transport } : {}),
   };
   await finish(header && header.kind !== "error" && r.error === undefined ? "done" : "failed",
     { header, output: out.output, ...(out.stderr ? { stderr: out.stderr } : {}), ...(r.error ? { error: r.error } : {}), ...(r.truncated ? { truncated: true } : {}) });

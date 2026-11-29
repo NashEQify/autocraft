@@ -16,10 +16,11 @@ import { useUser } from "../../../shell/UserContext";
 import { Button } from "../../../ui/atoms/Button";
 import { ErrorLine } from "../../../ui/atoms/ErrorLine";
 import { Pending } from "../../../ui/atoms/Pending";
+import { TextLink } from "../../../ui/atoms/TextLink";
 import { ItemRef } from "../../../ui/molecules/ItemRef";
 import { PENDING_STEP } from "../../queue/pendingStep";
 import { BATCH_STATE } from "../../queue/mergeParts";
-import { QueueRow as ModelCallRow } from "../../agents/queue";
+import { QueuedCallRow } from "../../../ui/organisms/QueuedCallRow";
 import { WarningIcon } from "@phosphor-icons/react";
 import { ConfirmButton } from "../../admin/parts";
 import { RecentlyMerged } from "../../queue/RecentlyMerged";
@@ -115,7 +116,10 @@ function MergeQueue({ project, meta }: { project: string | null; meta: MaintainQ
   };
   return (
     <section aria-label={t("Merge queue")} className="flex flex-col gap-1">
-      <h2 className="mt-2 text-sm font-semibold text-ink/70">{t("Merge queue")}</h2>
+      <div className="mt-2 flex items-baseline justify-between gap-3">
+        <h2 className="text-sm font-semibold text-ink/70">{t("Merge queue")}</h2>
+        <TextLink to="/next" className="text-sm max-md:inline-flex max-md:min-h-11 max-md:items-center">{t("By step")}</TextLink>
+      </div>
       <div className="divide-y divide-line rounded-lg border border-line bg-panel">
         {first.batches.map((b) => (
           <div key={b.id}>
@@ -184,6 +188,7 @@ function HeldItems({ project, meta }: { project: string | null; meta: MaintainQu
 }
 
 function ModelCalls({ user }: { user: ViewProps["user"] }) {
+  const api = useApi();
   const q = useQuery<ModelQueue>("model-queue", (a) => a.modelQueue.get());
   const write = useWrite();
   const base = useMemo(() => nowMs(), [q.data]);
@@ -198,7 +203,8 @@ function ModelCalls({ user }: { user: ViewProps["user"] }) {
       {calls.length ? (
         <ul className="rounded-lg border border-line bg-panel">
           {calls.map((c) => (
-            <ModelCallRow key={c.id} c={c} user={user} waited={c.waitedMs + Math.max(0, now - base)} write={write} />
+            <QueuedCallRow key={c.id} c={c} user={user} waited={c.waitedMs + Math.max(0, now - base)} busy={write.busy}
+              onPick={() => void write.run(`pick:${c.id}`, () => api.modelQueue.pick(c.id))} onUnpick={() => void write.run(`unpick:${c.id}`, () => api.modelQueue.unpick(c.id))} />
           ))}
         </ul>
       ) : (

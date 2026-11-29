@@ -30,10 +30,9 @@ export const run = async (w: World, text: string, number = 1) => {
   assert.equal(o.outcome, "run", `${text}: ${o.line}`);
 };
 
-/** A feature PR nobody started, in a repo that approved neither merges nor pushes; its facts are ready for a merge at sha1. */
-export async function unstarted(pipeline = true): Promise<World> {
-  const w = current = await (await (await world()).repo(["merge", "push"])).acting(MAINT);
-  await w.db.run(w.db.k.updateTable("main.tracked_repos").set({ pipeline: pipeline ? 1 : 0 }));
+/** A feature PR nobody started, in a repo whose automatic work is on (`on` false: off); its facts are ready for a merge at sha1. */
+export async function unstarted(on = true): Promise<World> {
+  const w = current = await (await (await world()).repo(on)).acting(MAINT);
   return await (await (await w.pr(1, { label: "feature" })).verified(1)).premerge(1, "clean");
 }
 export const settle = (w: World) => untilQuiet(w.db, [() => advanceWorkflows(w.db), () => advancePreapprovals(w.db)], 5);

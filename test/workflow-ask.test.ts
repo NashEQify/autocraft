@@ -14,15 +14,16 @@ import { noteMergeable, unknownOf } from "../src/merge/mergeable.ts";
 import { advancePreapprovals } from "../src/preapproval/index.ts";
 import { advanceWorkflows } from "../src/workflow/advance.ts";
 import { runCommand, type Actor } from "../src/workflow/apply.ts";
-import { questionFor } from "../src/workflow/ask.ts";
+import { questionFor, waitCloses } from "../src/workflow/ask.ts";
 import { parse } from "../src/workflow/parse.ts";
 import { resolve } from "../src/workflow/resolve.ts";
 import { yesClause } from "../src/workflow/status.ts";
 import { eventsOf, liveWorkflow } from "../src/workflow/store.ts";
 import type { ItemWorkflow } from "../src/workflow/types.ts";
 import { legWait } from "../src/workflow/waits.ts";
-import { setCommentApproval } from "../src/act/approval.ts";
 import { setFeature } from "../src/build/features.ts";
+import { permissionsChanged } from "../src/github/webhooks.ts";
+import { ownerOf } from "../src/owners.ts";
 import { savePremerge } from "../src/premerge/store.ts";
 import { factsOf, prng, randomPrRows, rnd } from "./random-pr.ts";
 import { OPERATOR, T0, T1, untilQuiet, world, type World } from "./world-db.ts";
@@ -47,7 +48,7 @@ const actions = async (w: World) => (await w.prPlan(1)).actions.map((a) => a.kin
 
 /** A PR with a take review, green CI and a clean pre-merge review, `text` said on it by MAINT. */
 async function started(text: string, o: { review?: boolean } = {}, author?: string): Promise<World> {
-  const w = current = await (await (await world()).repo(["merge", "push"])).acting(MAINT, ANN);
+  const w = current = await (await (await world()).repo(false)).acting(MAINT, ANN);
   if (author) await w.db.run(w.db.k.insertInto("settings").values({ key: "pipeline_login", value: author }));
   await w.pr(1, { label: "feature", ...(author ? { author } : {}) });
   await (await w.verified(1)).premerge(1, "clean");
@@ -76,13 +77,20 @@ test("a person wait of a started PR has a question that a yes runs, unless its p
     const refused = (a: (typeof p.actions)[number]) => (a.permission && !a.permission.ok ? a.permission.why : null);
     const busy = p.actions.some((a) => worksOn(a) && (refused(a)?.who !== "person" || refused(a)?.code === "blocked"));
     const gone = f.standing?.merge?.standing === "no" || f.standing?.work?.standing === "no" || !!f.mergeLacksAccess;
-    const own = p.waitCode === "implement-stuck" || p.waitCode === "implement-question" || (approved && p.state === "opus-hold");
+    const own = p.waitCode === "implement-stuck" || p.waitCode === "implement-question" || (approved && (p.state === "opus-hold" || p.state === "opus-close"));
     if (!gone && !busy && !own && p.waitCode && needsQuestion(p.waitCode, p.waitKind!, approved)) assert.ok(q, at);
     if (!q) continue;
     asked++;
     if (!gone && p.state !== "opus-close" && p.state !== "opus-hold") assert.ok(p.waitCode && needsQuestion(p.waitCode, p.waitKind!, approved) && !busy, at);
     assert.ok(yesClause(q.rec), at);
     assert.equal(approved && !q.rec.merges, false, at);
+    // Asking stops an approved PR's merge leg: a question kept with only its wait may close then only where the plan, with the leg gone
+    // and the question closed, would come back with that same wait; else the leg starts again without a yes and asks again, in a loop.
+    if (approved && q.rec.cause?.code === "wait") {
+      const wait = q.rec.cause.wait, after = factsOf({ ...rows, legs: [], workflow: { ...rows.workflow!, state: "running", blocker: null } });
+      const again = questionFor(after, decidePr(after), { approved, review: null, parts: [], conflict: null });
+      assert.ok(again?.params.code === wait || !waitCloses(wait, true), at);
+    }
     const row = { entry: w.entry, state: approved ? "blocked" : "recommending", approvedBy: w.approvedBy, plan: [], rec: q.rec, blocker: q.blocker } as unknown as ItemWorkflow;
     const r = resolve({ kind: "yes", items: [] }, { kind: "pr", workflow: row });
     assert.ok(r.kind === "run" && (r.run.again || r.run.merges || r.run.goesOn || r.run.end || r.run.fix.length), at);
@@ -141,7 +149,7 @@ test("started work whose person lost access is asked for before anything merges,
   assert.ok((await w.prPlan(1)).actions.some((a) => a.kind === "review" && a.permission?.ok));
 });
 
-test("a PR that failed alone in a batch, or whose screenshots show a regression, is not merged until a yes, which merges it without asking again", async () => {
+test("a PR that failed alone in a batch is not merged until a yes, which merges it without asking again; screenshots that show a regression get a fix-up instead", async () => {
   for (const what of ["batch-failed", "screenshots"] as const) {
     const w = await started("review and merge");
     assert.equal(await leg(w), "queued");
@@ -154,6 +162,13 @@ test("a PR that failed alone in a batch, or whose screenshots show a regression,
     assert.ok(!(await actions(w)).includes("merge"), what);
     if (what === "screenshots") assert.equal((await mergeVerdicts(w.db, "app", [{ number: 1, head: "sha1" }], { batch: true })).get(1)!.ok, false, "a batch that holds it goes on without it");
     await settle(w);
+    if (what === "screenshots") {
+      assert.deepEqual([(await wf(w)).state, (await wf(w)).rec], ["running", null], "no question");
+      assert.ok((await w.rows("SELECT instructions FROM operator_fixups WHERE number = 1")).some((r) => /regression/.test(String(r.instructions))));
+      assert.ok(!(await actions(w)).includes("merge"));
+      w.close();
+      continue;
+    }
     assert.deepEqual(await shown(w), ["blocked", what, MAINT]);
     await say(w, "yes", ANN);
     await settle(w);
@@ -194,6 +209,11 @@ const ON_GITHUB = {
     cause: (w: World) => w.db.run(w.db.k.insertInto("main.ci_run_approvals").values({ repo: "app", number: 1, head_oid: "sha1", cross_repo: 1, runs: JSON.stringify([{ id: 7, event: "pull_request" }]), approved: "[]", failed: JSON.stringify({ 7: 99 }), checked_at: T1 })),
     settle: (w: World) => w.db.run(w.db.k.updateTable("main.ci_run_approvals").set({ runs: "[]" })),
   },
+  // GitHub refused the app the permission: granting it (the installation's delivery) lets AutoCraft approve the runs itself.
+  "ci-approval-denied": {
+    cause: (w: World) => w.db.run(w.db.k.insertInto("main.ci_run_approvals").values({ repo: "app", number: 1, head_oid: "sha1", cross_repo: 1, runs: JSON.stringify([{ id: 7, event: "pull_request" }]), approved: "[]", failed: JSON.stringify({ denied: 1 }), checked_at: T1 })),
+    settle: async (w: World) => { await permissionsChanged(w.db, "installation", { action: "new_permissions_accepted", installation: { account: { login: ownerOf("app") } } }); },
+  },
 } as const;
 
 test("what a person settles on GitHub is asked about; a yes looks again, and once it is settled the question closes by itself and the approved merge goes on", async () => {
@@ -211,6 +231,31 @@ test("what a person settles on GitHub is asked about; a yes looks again, and onc
     assert.deepEqual(await shown(w), ["running", null, MAINT], code);
     assert.ok(["review", "ci", "queued"].includes(String(await leg(w))), code);
     assert.match(String((await eventsOf(w.db, "app", 1)).at(-1)!.line), /closed without an answer/, code);
+    w.close();
+  }
+});
+
+test("a conflict on an approved PR that a person has to resolve is asked about while it conflicts, and the question closes by itself once GitHub says it merges; so does one kept with only the wait that asked it", async () => {
+  for (const kept of ["conflict", "wait"] as const) {
+    const w = await started("review and merge");
+    await w.db.run(w.db.k.updateTable("main.items").set({ base_ref: "main", mergeable: "CONFLICTING", maintainer_can_modify: 0 }).where("number", "=", 1));
+    await checks(w, { mergeable: "CONFLICTING" });
+    await w.db.run(w.db.k.updateTable("main.pr_checks").set({ maintainer_can_modify: 0 }));
+    await w.db.run(w.db.k.insertInto("main.conflict_merges").values({ repo: "app", number: 1, from_head: "sha1", to_head: null, base_sha: "base", state: "asked", attempt: 1, created_at: new Date().toISOString() }));
+    await settle(w);
+    assert.deepEqual(await shown(w), ["blocked", "conflict-person", MAINT], kept);
+    if (kept === "wait") {
+      const row = await wf(w);
+      await w.db.run(w.db.k.updateTable("main.item_workflows").set({ rec: JSON.stringify({ ...row.rec, cause: { code: "wait", wait: "conflict-person" } }) }).where("id", "=", row.id));
+    }
+    await settle(w);
+    assert.deepEqual(await shown(w), ["blocked", "conflict-person", MAINT], `${kept}: it still conflicts`);
+    await w.db.run(w.db.k.updateTable("main.items").set({ mergeable: "MERGEABLE" }).where("number", "=", 1));
+    await checks(w, { mergeable: "MERGEABLE" });
+    await settle(w);
+    assert.deepEqual(await shown(w), ["running", null, MAINT], kept);
+    assert.ok(["review", "ci", "queued"].includes(String(await leg(w))), `${kept}: ${await leg(w)}`);
+    assert.ok((await eventsOf(w.db, "app", 1)).some((e) => /closed without an answer/.test(String(e.line))), kept);
     w.close();
   }
 });
@@ -248,7 +293,7 @@ test("an approver who can act again goes on with their approval, unasked; where 
   }
 });
 
-test("a yes does not bring the question of a pre-merge stop back: where no fix is known, it asks to fix the defects", async () => {
+test("a pre-merge stop of an approved PR with no fix round left gets a fix-up of its defects as the approver, with no question", async () => {
   const w = current = await (await (await world()).repo()).acting(MAINT, ANN);
   await w.pr(1, { label: "feature" });
   await (await w.verified(1)).premerge(1, "defect", false);
@@ -257,21 +302,17 @@ test("a yes does not bring the question of a pre-merge stop back: where no fix i
   await w.review(1);
   await w.db.run(w.db.k.updateTable("main.opus_reviews").set({ at: new Date().toISOString() }));
   await settle(w);
-  const x = await wf(w);
-  assert.deepEqual([x.state, x.rec?.parts.fix.length, x.rec?.again], ["blocked", 1, undefined], x.rec?.text ?? "");
-  await say(w, "yes");
-  await settle(w);
-  assert.deepEqual([(await wf(w)).state, await leg(w)], ["running", "fixup"]);
+  assert.deepEqual([(await wf(w)).state, (await wf(w)).rec, await leg(w)], ["running", null, "fixup"]);
   assert.ok((await w.prPlan(1)).actions.some((a) => a.kind === "fixup" && a.params?.source === "operator"));
 });
 
-test("a merge entry whose verification failed is asked once, after its pre-merge review: a yes merges it, or has the defects fixed first", async () => {
+test("a merge entry whose verification failed gets a fix-up after its pre-merge review, with no question, and merges nothing before it", async () => {
   for (const [found, fixable] of [["clean", true], ["defect", true], ["defect", false]] as const) {
-    const w = current = await (await (await world()).repo(["merge", "push"])).acting(MAINT, ANN);
+    const w = current = await (await (await world()).repo(false)).acting(MAINT, ANN);
     await w.pr(1, { label: "feature" });
     await say(w, "merge");
     await pause();
-    await w.verified(1, "error");
+    await w.verified(1, "failed");
     await w.db.run(w.db.k.updateTable("main.verifications").set({ finished_at: new Date().toISOString() }));
     await settle(w);
     assert.deepEqual([await actions(w), (await wf(w)).state], [["premerge"], "running"]);
@@ -279,21 +320,28 @@ test("a merge entry whose verification failed is asked once, after its pre-merge
     if (found === "defect" && !fixable) await w.premergeRoundsSpent(1);
     await settle(w);
     const x = await wf(w);
-    assert.deepEqual([x.state, x.blocker, x.rec?.merges], ["blocked", "major-finding", true]);
-    // Defects nobody's round fixes come first: the fix is a new head, which is verified again.
-    assert.equal(x.rec!.parts.fix.length, found === "defect" && !fixable ? 1 : 0, x.rec!.text);
-    await say(w, "yes", ANN);
-    await settle(w);
-    assert.equal((await wf(w)).state, "running");
+    assert.deepEqual([x.state, x.rec], ["running", null], `${found} ${fixable}`);
     const due = (await w.prPlan(1)).actions;
-    if (found === "clean") assert.ok(due.some((a) => a.kind === "merge") && await leg(w) === "queued");
-    else assert.ok(due.some((a) => a.kind === "fixup" && a.params?.source === (fixable ? "premerge" : "operator")));
+    assert.ok(due.some((a) => a.kind === "fixup") && !due.some((a) => a.kind === "merge"), `${found} ${fixable}: ${JSON.stringify(due.map((a) => a.kind))}`);
     w.close();
   }
+  // An errored verification is no finding: no fix-up and no merge, and the plan waits for AutoCraft to run it again.
+  const w = current = await (await (await world()).repo(false)).acting(MAINT, ANN);
+  await w.pr(1, { label: "feature" });
+  await say(w, "merge");
+  await pause();
+  await w.verified(1, "error");
+  await w.db.run(w.db.k.updateTable("main.verifications").set({ finished_at: new Date().toISOString() }));
+  await w.premerge(1, "clean");
+  await settle(w);
+  const x = await wf(w), p = await w.prPlan(1);
+  assert.deepEqual([x.state, x.rec], ["running", null]);
+  assert.ok(!p.actions.some((a) => a.kind === "fixup" || a.kind === "merge"), JSON.stringify(p.actions.map((a) => a.kind)));
+  assert.equal(p.waitCode, "verification", String(p.wait));
 });
 
 test("the word merge past a pre-merge review that failed for good hands the approved PR over, which merges once verified on green CI", async () => {
-  const w = current = await (await (await world()).repo(["merge", "push"])).acting(MAINT, ANN);
+  const w = current = await (await (await world()).repo(false)).acting(MAINT, ANN);
   await w.pr(1, { label: "feature" });
   await say(w, "review and merge");
   await w.review(1);
@@ -378,19 +426,22 @@ test("where a commit of AutoCraft's came after the failed review's question, the
   assert.deepEqual([await leg(w), await actions(w)], ["review", ["review"]]);
 });
 
-test("an earlier review of the commit whose review failed is named, and the word merge does not pass over what it asks", async () => {
-  const w = await reviewFailed("review and merge", async (x) => {
+test("an earlier review of the commit whose review failed is named, and the word merge has what it asks done first", async () => {
+  const earlier = async (x: World) => {
     await x.review(1, { verdict: "take-fix", fixes: [{ file: "src/a.rs", change: "rename a" }, { file: "src/b.rs", change: "rename b" }] });
     await say(x, "review", MAINT);
-  });
-  assert.match((await wf(w)).rec!.text, /asks to fix 1 and 2/);
-  assert.doesNotMatch((await wf(w)).rec!.text, /Write merge/);
-  for (const [text, left] of [["merge", "1 and 2"], ["drop 1, merge", "2"]] as const) {
+  };
+  for (const [text, fixed] of [["merge", "1,2"], ["drop 1, merge", "2"]] as const) {
+    const w = await reviewFailed("review and merge", earlier);
+    assert.match((await wf(w)).rec!.text, /asks to fix 1 and 2/);
+    assert.doesNotMatch((await wf(w)).rec!.text, /Write merge/);
     const o = await sendAs(w, text);
-    assert.equal(o.outcome, "ambiguous", o.line);
-    assert.match(o.line, new RegExp(`without fixing ${left},`));
+    assert.equal(o.outcome, "run", o.line);
+    assert.deepEqual([(await wf(w)).entry, (await wf(w)).rec], ["review", null], text);
+    assert.match(o.line, new RegExp(`fixing ${fixed.replace(",", " and ")}, then merging`, "i"), o.line);
+    w.close();
   }
-  assert.equal((await wf(w)).entry, "review");
+  const w = await reviewFailed("review and merge", earlier);
   assert.match(await say(w, "drop 1 and 2, merge", ANN), /dropping 1 and 2.*without the review/i);
   assert.equal((await wf(w)).entry, "merge");
   w.close();
@@ -398,14 +449,13 @@ test("an earlier review of the commit whose review failed is named, and the word
   const v = await reviewFailed("review and merge", async (x) => { await x.review(1, { verdict: "hold" }); await say(x, "review", MAINT); });
   assert.match((await wf(v)).rec!.text, /says to hold it/);
   const o = await sendAs(v, "merge");
-  assert.equal(o.outcome, "ambiguous", o.line);
-  assert.match(o.line, /hold/);
-  assert.equal((await wf(v)).entry, "review");
+  assert.equal(o.outcome, "run", o.line);
+  assert.deepEqual([(await wf(v)).entry, (await wf(v)).rec], ["review", null], "the review is made again before the merge");
 });
 
 /** Issue 7 implemented by PR 1, whose review failed for good at sha1; `before` runs before that question is answered. */
 async function implementedFailed(): Promise<World> {
-  const w = current = await (await (await world()).repo(["merge", "push"])).acting(MAINT, ANN);
+  const w = current = await (await (await world()).repo(false)).acting(MAINT, ANN);
   await w.issue(7);
   await setFeature(w.db, "implement", true, MAINT, "app");
   await say(w, "implement and merge", MAINT, 7);
@@ -475,7 +525,7 @@ test("the word merge where the review failed for good waits for the mirror to sh
   assert.equal((await wf(w, 7)).kind, "issue");
 });
 
-test("the word merge on red CI that nothing repairs is refused and the question stays; green CI closes it and the approved merge goes on", async () => {
+test("the word merge on red CI that nothing repairs runs the recommendation", async () => {
   const w = await started("review and merge");
   await pause();
   await w.db.run(w.db.k.updateTable("main.pr_checks").set({ overall: "failure", checks: JSON.stringify([{ name: "test", state: "failure" }]) }));
@@ -484,28 +534,23 @@ test("the word merge on red CI that nothing repairs is refused and the question 
   assert.deepEqual(await shown(w), ["blocked", "ci-fix-failed", MAINT]);
   const asked = await wf(w);
   await pause();
+  assert.equal(asked.rec?.again, "review");
   const o = (await runCommand(w.db, { login: ANN, canWrite: async () => true }, "github", { parsed: parse("merge"), items: [{ repo: "app", number: 1 }] })).items[0]!;
-  assert.equal(o.outcome, "refused");
-  assert.match(o.line, /CI fails on the head; it merges when CI is green\. Already asked: CI fails, and the CI fix could not repair it/);
-  await settle(w);
-  assert.deepEqual([(await wf(w)).recAt, (await wf(w)).rec], [asked.recAt, asked.rec]);
-  await w.db.run(w.db.k.updateTable("main.pr_checks").set({ overall: "success", checks: "[]" }));
-  await settle(w);
-  assert.deepEqual([...await shown(w), await leg(w)], ["running", null, MAINT, "queued"]);
+  assert.equal(o.outcome, "run", o.line);
+  assert.deepEqual([(await wf(w)).state, (await wf(w)).rec], ["running", null]);
 });
 
 test("red CI that ended the merge leg is one question: green CI closes it and a new leg starts", async () => {
   for (const own of [false, true]) {
     const w = await started("review and merge", {}, own ? "op-bot" : undefined);
-    if (!own) await setCommentApproval(w.db, OPERATOR, "app", false);
     await pause();
     await w.db.run(w.db.k.updateTable("main.preapprovals").set({ state: "ci" }));
     await w.db.run(w.db.k.updateTable("main.pr_checks").set({ overall: "failure", checks: JSON.stringify([{ name: "test", state: "failure" }]) }));
     await w.db.run(w.db.k.insertInto("main.ci_fixes").values({ repo: "app", number: 1, head: "sha1", kind: "code", state: "capped", attempt: 1, created_at: new Date().toISOString() }));
     await settle(w);
     const asked = await wf(w), blocked = async () => (await eventsOf(w.db, "app", 1)).filter((e) => e.kind === "blocked").length;
-    // The approver is asked as soon as the CI fix gives up; the question's block ends the leg.
-    assert.deepEqual([asked.state, asked.rec?.cause?.code, await leg(w), await blocked()], ["blocked", "red-ci", "cancelled", 1], `own: ${own}`);
+    // The approver is asked as soon as the CI fix gives up; the question's block parks the leg, the merge approval kept.
+    assert.deepEqual([asked.state, asked.rec?.cause?.code, await leg(w), await blocked()], ["blocked", "red-ci", "parked", 1], `own: ${own}`);
     await pause();
     await w.db.run(w.db.k.updateTable("main.pr_checks").set({ overall: "success", checks: "[]" }));
     await settle(w);
@@ -514,7 +559,7 @@ test("red CI that ended the merge leg is one question: green CI closes it and a 
   }
 });
 
-test("the word merge on a merge entry's red CI is refused and the question stays", async () => {
+test("the word merge on a merge entry's red CI runs the recommendation", async () => {
   const w = await started("merge", { review: false });
   await pause();
   await w.db.run(w.db.k.updateTable("main.pr_checks").set({ overall: "failure", checks: JSON.stringify([{ name: "test", state: "failure" }]) }));
@@ -523,7 +568,7 @@ test("the word merge on a merge entry's red CI is refused and the question stays
   const asked = await wf(w);
   assert.equal(asked.rec?.cause?.code, "red-ci");
   const o = await sendAs(w, "merge");
-  assert.deepEqual([o.outcome, (await wf(w)).recAt], ["refused", asked.recAt], o.line);
+  assert.deepEqual([o.outcome, (await wf(w)).rec], ["run", null], o.line);
 });
 
 test("a quiet pull request whose fixes nobody can make or be asked for comes back, also where its merge is not approved", async () => {
@@ -534,33 +579,36 @@ test("a quiet pull request whose fixes nobody can make or be asked for comes bac
   const f = { ...(await w.plan()).prs.find((p) => p.facts.number === 1)!.facts, quiet: true };
   assert.equal(f.fixup?.fixes, 1);
   const q = questionFor(f, decidePr(f), { approved: false, review: { verdict: "take-fix", sure: true, rec: null }, parts: [{ n: 1, title: "rename a", source: "review", state: "planned" }], conflict: null });
-  assert.deepEqual([q?.rec.parts, q?.rec.merges], [{ fix: [], drop: [1] }, true]);
+  assert.deepEqual([q?.rec.parts, q?.rec.author, q?.rec.goes], [{ fix: [], drop: [] }, undefined, "look"], "nobody can be asked on it: a person makes the fix on its branch");
 });
 
-test("fixes nobody can make are asked about once: a yes or the word merge drops them, names them and merges, approved before or not", async () => {
+test("fixes nobody can make that block the merge are never dropped: the author is asked, after a yes where the merge is approved, at once where it is not", async () => {
   const cases: Record<string, (w: World) => Promise<unknown>> = {
     protected: (w) => w.review(1, { verdict: "take-fix", fixes: [{ file: ".git/config", change: "drop the hook path" }, { file: "../deny.toml", change: "allow the licence" }] }),
     "cannot run": async (w) => {
       await w.db.run(w.db.k.updateTable("main.pr_checks").set({ maintainer_can_modify: 0 }));
-      await setCommentApproval(w.db, OPERATOR, "app", false);
       await w.review(1, { verdict: "take-fix", fixes: [{ file: "src/a.rs", change: "rename a" }, { file: "src/b.rs", change: "rename b" }] });
     },
   };
-  for (const [name, set] of Object.entries(cases)) for (const start of ["review and merge", "review"]) for (const answer of ["yes", "merge"]) {
-    const w = current = await (await (await world()).repo(["merge", "push"])).acting(MAINT, ANN);
+  for (const [name, set] of Object.entries(cases)) for (const start of ["review and merge", "review"]) {
+    const w = current = await (await (await world()).repo(false)).acting(MAINT, ANN);
     await w.pr(1, { label: "feature" });
     await (await w.verified(1)).premerge(1, "clean");
     await say(w, start);
     await set(w);
     await w.db.run(w.db.k.updateTable("main.opus_reviews").set({ at: new Date().toISOString() }));
     await settle(w);
-    const x = await wf(w), at = `${name}, ${start}, ${answer}: ${x.rec?.text}`;
-    assert.deepEqual([x.state, x.rec?.parts, x.rec?.merges, x.rec?.again], [start === "review" ? "recommending" : "blocked", { fix: [], drop: [1, 2] }, true, undefined], at);
-    assert.match(x.rec!.text, /1 and 2/);
-    assert.match(await say(w, answer, ANN), /dropping 1 and 2, then merging/i);
+    const x = await wf(w), at = `${name}, ${start}: ${x.rec?.text}`;
+    if (start === "review") {
+      assert.deepEqual([x.state, !!x.blockerParams?.author], ["waiting", true], at);
+      w.close();
+      continue;
+    }
+    assert.deepEqual([x.state, x.rec?.parts, x.rec?.author], ["blocked", { fix: [], drop: [] }, "ask"], at);
+    assert.match(x.rec!.text, /could not make fix 1 .*fix 2.*Ask the author/, at);
+    await say(w, "yes", ANN);
     await settle(w);
-    assert.deepEqual([(await wf(w)).state, await leg(w)], ["running", "queued"], at);
-    assert.ok((await actions(w)).includes("merge"), at);
+    assert.deepEqual([(await wf(w)).state, (await wf(w)).approvedBy !== null], ["waiting", true], at);
     w.close();
   }
 });
@@ -590,7 +638,7 @@ test("CI fixes that failed twice on a PR approved for merge come back to a perso
 });
 
 test("an implementation that ended without a pull request is asked about, and a yes implements the issue again", async () => {
-  const w = current = await (await (await world()).repo(["merge", "push"])).acting(MAINT, ANN);
+  const w = current = await (await (await world()).repo(false)).acting(MAINT, ANN);
   await w.issue(7);
   await setFeature(w.db, "implement", true, MAINT, "app");
   await say(w, "implement", MAINT, 7);

@@ -55,6 +55,18 @@ export async function queuedOfItems(db: Db, refs: readonly Ref[], o: { shown: bo
   return out;
 }
 
+/**
+ * Per queued job of `ids`, why the runner's start pass passes it over now (jobWaits), for the job list and a job's page; absent when no
+ * rule holds it back. `shown`: as queuedOfItems.
+ */
+export async function queuedJobWaits(db: Db, ids: readonly number[], o: { shown: boolean; nowMs?: number }): Promise<Map<number, string>> {
+  if (!ids.length) return new Map();
+  const nowMs = o.nowMs ?? Date.now();
+  const [live, v, snapshot, cfg] = await db.together(() => Promise.all([loadLiveJobs(db), loadView(db, nowMs), loadQueue(db, nowMs), freshConfig(db, [KEY_ENABLED, STEP_PARALLEL_KEY])]));
+  const want = new Set(ids), jobs = live.filter((j) => j.state === "queued" && want.has(j.id));
+  return jobs.length ? await jobWaits(db, { live, v, snapshot, cfg, shown: o.shown }, jobs) : new Map();
+}
+
 type Reads = { live: readonly LiveJob[]; v: Awaited<ReturnType<typeof loadView>>; snapshot: Awaited<ReturnType<typeof loadQueue>>; cfg: Awaited<ReturnType<typeof freshConfig>>; shown: boolean };
 
 /** Per queued job of `jobs`, why the runner's start pass passes it over now (startJobs, in its order); absent when nothing does. */

@@ -13,9 +13,9 @@ import { loadStatements, type Statement } from "../data/conversations/index.ts";
 import { loadImplementFacts, type ImplementFacts } from "../data/implement/index.ts";
 import { loadIssueReviewFacts, type IssueReviewFact } from "../data/issuereview/index.ts";
 import { loadHolds as loadOutsideHolds, type HoldInfo } from "../data/intake/index.ts";
-import { loadMergeFacts, loadOwnIntegration, type MergeFacts } from "../data/merge/index.ts";
+import { loadMergeFacts, loadOwnIntegration, loadVsMain, type MergeFacts, type VsMainRow } from "../data/merge/index.ts";
 import {
-  loadAuthorPermissions, loadComments, loadDiffFacts, loadFormalReviews, loadGates, loadItems, loadItemsWithHashes, loadOpenPrLinks, loadPrMirror, loadRepoCiSignals, loadRepos,
+  loadAuthorPermissions, loadComments, loadDiffFacts, loadFiles, loadFormalReviews, loadGates, loadItems, loadItemsWithHashes, loadMainCiTimes, loadOpenPrLinks, loadPrMirror, loadRepoCiSignals, loadRepos,
   type DiffFactsRow, type Gate, type PrMirror, type RepoCiSignals, type RepoRow, type ReviewFact,
 } from "../data/mirror/index.ts";
 import type { CommentOut, ItemHashes, ItemOf, OpenPrRow } from "../data/mirror/types.ts";
@@ -27,11 +27,13 @@ import { listWorkflows, loadActions, loadActionsDue, loadInScope, loadLandedAppr
 import type { ItemWorkflow } from "../workflow/types.ts";
 import { ACTION_WAITS } from "./may.ts";
 import { ownPushes, type HeadReview, type LandedApproval, type RecordedPush } from "./evidence.ts";
-import { PIPELINE_LOGIN_KEY } from "./rules.ts";
+import { ciReportBound, PIPELINE_LOGIN_KEY } from "./rules.ts";
 import { authorWritesIn } from "../fixup/author-permission.ts";
 import { longLivedAll } from "../fixup/pushable.ts";
 import type { Settled } from "../classify/settled.ts";
-import { redMainRepos } from "../mainci/index.ts";
+import { redMainHeads } from "../mainci/index.ts";
+import type { RedMain } from "../mainci/no-new.ts";
+import { publishBackoffs } from "../merge/batch-store.ts";
 import { loadBlockerReads, type BlockerReads } from "../review/blockers.ts";
 import { CARRIED, carriedReviews, type Carried } from "../review/carry.ts";
 import { loadHoldInputs } from "../review/gate.ts";
@@ -46,6 +48,8 @@ export type PrPassData = {
   mirror: Map<RefKey, PrMirror>;
   repos: Map<string, RepoRow>;
   ciSignals: Map<string, RepoCiSignals>;
+  /** Per repo, how long its CI may stay unreported at a head AutoCraft updated (src/core/rules.ts ciReportBound); absent repos take the default. */
+  ciReportMs: Map<string, number>;
   /** Diff facts keyed "repo#number@head", every head stored for the keyed PRs. */
   diff: Map<string, DiffFactsRow>;
   formal: Map<RefKey, ReviewFact[]>;
@@ -81,8 +85,12 @@ export type PrPassData = {
   statements: Map<number, Statement>;
   /** Role and cached permission of the people the PRs' live workflows act for. */
   act: Map<PermKey, ActFacts>;
-  /** Repos whose default branch is red. */
-  mainRed: Set<string>;
+  /** Repos whose default branch is red: its red settled head and failing checks (src/mainci/index.ts redMainHeads). */
+  mainRed: Map<string, RedMain>;
+  /** The loaded PR heads' failing checks compared with the red main's, per head (src/mainci/no-new.ts). */
+  vsMain: Map<string, VsMainRow>;
+  /** Per repo whose last batches could not be published, when its next batch may start (ms; it may be past). */
+  batchBackoff: Map<string, number>;
   quiet: Set<string>;
   longLived: Awaited<ReturnType<typeof longLivedAll>>;
   authorWrites: ReturnType<typeof authorWritesIn>;
@@ -97,6 +105,8 @@ export type PrPassData = {
   postSource: Awaited<ReturnType<typeof postSourcesOf>>;
   /** The reviews that may carry to the PR's head (`carryHead`), whether or not they are stale. */
   carried: Map<RefKey, Carried>;
+  /** The changed paths at the current head of the open PRs with a live workflow (approved work lands together where they overlap). */
+  files: Map<RefKey, string[]>;
 };
 
 const refKey = (repo: string, number: number): RefKey => `${repo}#${number}`;
@@ -182,23 +192,25 @@ export async function loadPrPass(db: Db, keys: KeySource, o: PrPassOptions, endW
   const logins = [...o.base.own];
   const keyRepos = reposOf(keys);
   const dupeRepo = o.repo ?? (keyRepos?.length === 1 ? keyRepos[0] : undefined);
-  const [control, mirror, repos, ciSignals, diff, formal, gates, ranks, dupes, merge, patches, pushes, mainFixPrs, workflow, live, implement, review, assignments, outsideHolds, scoped, mergeActions, mainRed, quiet, longLived, authorPerms, holds, repins, made, landedApprovals, mergeEntryReviews] =
+  const [control, mirror, repos, ciSignals, diff, formal, gates, ranks, dupes, merge, patches, pushes, mainFixPrs, workflow, live, implement, review, assignments, outsideHolds, scoped, mergeActions, mainRed, quiet, longLived, authorPerms, holds, repins, made, landedApprovals, mergeEntryReviews, batchBackoff, vsMain, mainCiTimes] =
     await Promise.all([
       loadControl(db), loadPrMirror(db, keys), loadRepos(db, { all: true }), loadRepoCiSignals(db), loadDiffFacts(db, keys),
       loadFormalReviews(db, keys), loadGates(db, keys), loadRanks(db, keys), o.dupes?.() ?? loadDupeState(db, dupeRepo ? { repo: dupeRepo } : {}), loadMergeFacts(db, keys), loadPatchFacts(db, keys), loadPushFacts(db, keys),
       loadMainFixPrs(db), loadWorkflowFacts(db, keys, { nowMs: o.now }), listWorkflows(db, { live: true }), loadImplementFacts(db, keys),
       loadReviewFacts(db, keys, { now: o.now, own: logins }), loadAssignments(db, {}), loadOutsideHolds(db, keys),
       loadInScope(db, keys), loadActions(db, { kinds: ["merge"], states: ACTION_WAITS }),
-      redMainRepos(db), listQuietPrs(db, { repo: o.repo }), longLivedAll(db, keyRepos), loadAuthorPermissions(db), loadHoldInputs(db, keys, o.now), loadRepinPushes(db, keys), loadMadePushes(db, keys), loadLandedApprovals(db, keys), loadMergeEntryReviews(db, keys),
+      redMainHeads(db, o.now), listQuietPrs(db, { repo: o.repo }), longLivedAll(db, keyRepos), loadAuthorPermissions(db), loadHoldInputs(db, keys, o.now), loadRepinPushes(db, keys), loadMadePushes(db, keys), loadLandedApprovals(db, keys), loadMergeEntryReviews(db, keys),
+      publishBackoffs(db, new Date(o.now)), loadVsMain(db, keys), loadMainCiTimes(db),
     ]);
   const own = new Map<RefKey, RecordedPush[]>([...new Set([...made.keys(), ...patches.keys(), ...pushes.keys(), ...repins.keys()])]
     .map((key) => [key, ownPushes(made.get(key) ?? [], patches.get(key)?.pushes ?? [], pushes.get(key)?.moves ?? [], repins.get(key) ?? [])]));
   const data: PrPassData = {
-    now: o.now, control, mirror, repos, ciSignals, diff, formal, gates, ranks, duplicates: prDuplicates(dupes), merge, patches, pushes, ownPushes: own, landedApprovals, mergeEntryReviews, mainFixPrs, workflow,
+    now: o.now, control, mirror, repos, ciSignals, ciReportMs: new Map([...mainCiTimes].map(([repo, times]) => [repo, ciReportBound(times)])), diff, formal, gates, ranks, duplicates: prDuplicates(dupes), merge, patches, pushes, ownPushes: own, landedApprovals, mergeEntryReviews, mainFixPrs, workflow,
     workflowRows: new Map(live.map((w) => [w.id, w])), implement, review, assignments, outsideHolds, ownLogins: o.base.own,
-    inScope: scoped, mergeActions, mainRed, quiet, longLived, authorWrites: authorWritesIn(control.settings.get(PIPELINE_LOGIN_KEY), authorPerms, o.now), holds,
+    inScope: scoped, mergeActions, mainRed, vsMain, batchBackoff, quiet, longLived, authorWrites: authorWritesIn(control.settings.get(PIPELINE_LOGIN_KEY), authorPerms, o.now), holds,
     tasks: new Map(), ownCommits: new Set(), statements: new Map(), act: new Map(),
     settled: new Map(), tiers: new Map(), postSource: async () => null, blockers: { item: new Map(), pending: new Set(), latest: new Map() }, carried: new Map(),
+    files: new Map(),
   };
   await endWave();
 
@@ -223,14 +235,16 @@ export async function loadPrPass(db: Db, keys: KeySource, o: PrPassOptions, endW
   for (const [key, r] of review.latest) if (mirror.get(key)?.item.state === "OPEN") for (const b of r.blocked_by) blockers.add(b);
   const authors = rows.scoped.flatMap((key) => { const i = mirror.get(key)!.item; return i.author ? [{ login: i.author, id: i.author_id ?? null }] : []; });
   const actors = [...workflow.live, ...workflow.ofPr].flatMap(([key, w]) => (workflow.actors.get(w.id) ?? []).map((login) => ({ login, repo: asRef(key).repo })));
-  const [tasks, ownCommits, premerge, membersInScope, settled, tiers, postSource, reads, act] = await Promise.all([
+  const approved = [...workflow.live.keys()].filter((key) => mirror.get(key)?.item.state === "OPEN").map(asRef);
+  const [tasks, ownCommits, premerge, membersInScope, settled, tiers, postSource, reads, act, files] = await Promise.all([
     loadTaskStates(db, patchTaskIds(patches)), loadOwnCommits(db, pairs),
     loadPremerge(db, entryHeads), loadInScope(db, members), loadSettled(db, rows.scoped.map(asRef), o.base.run), tiersOf(db, authors),
     postSourcesOf(db, rows.all.filter((key) => review.latest.get(key)?.mode === CARRIED || workflow.live.get(key)?.approved)), loadBlockerReads(db, blockers),
     actors.length ? loadActFacts(db, actors) : Promise.resolve(new Map<PermKey, ActFacts>()),
+    approved.length ? loadFiles(db, approved) : Promise.resolve(new Map<RefKey, { path: string }[]>()),
   ]);
   for (const k of membersInScope) data.inScope.add(k);
-  Object.assign(data, { tasks, ownCommits, settled, tiers, postSource, blockers: reads, act });
+  Object.assign(data, { tasks, ownCommits, settled, tiers, postSource, blockers: reads, act, files: new Map([...files].map(([key, rows]) => [key, rows.map((r) => r.path)])) });
   for (const [k, v] of premerge) data.review.premerge.set(k, v);
   await endWave();
 
@@ -293,7 +307,7 @@ export async function loadItemPass(db: Db, keys: KeySource, o: { now: number; ba
       loadInScope(db, keys),
       listQuietPrs(db, { repo: o.repo }), loadMainFixPrs(db, repos), loadOwnIntegration(db, repos),
       loadAssignments(db, o.repo ? { repo: o.repo } : {}), loadRepos(db, { all: true }), loadOpenPrLinks(db, repos ?? reposOf(keys)),
-      loadActionsDue(db, { kinds: ["close", "comment-close"], ...(repos && { repos }) }), loadIssueReviewFacts(db, keys),
+      loadActionsDue(db, { kinds: ["close", "comment-close", "ask-author"], ...(repos && { repos }) }), loadIssueReviewFacts(db, keys),
     ]);
   const data: ItemPassData = {
     now: o.now, run: o.base.run, control, items, triage, outsideHolds, stages, workflow, implement, inScope: scoped,

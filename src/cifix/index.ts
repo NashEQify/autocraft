@@ -1,7 +1,9 @@
 // CI fix: a PR we want whose gate check failed at its reviewed head gets one of three things, by what the log says:
 //   format  the formatter runs in a build environment (never on this host) and its diff is pushed; no model;
-//   infra   the failed jobs are rerun once per head (the `cifix-rerun` step);
-//   code    Sonnet writes a patch from the log and the PR's code, Opus checks it, then it is pushed.
+//   infra   the failed jobs are rerun, up to twice per head (the `cifix-rerun` step);
+//   code    Sonnet writes a patch from the log and the PR's code, Opus checks it, then it is pushed. With fix sessions on for the
+//           step (setting fix_sessions), the PR's fix session edits the tree in its workspace instead, and its diff takes the
+//           patch's place.
 // A branch we can't push to gets the patch as a comment where the repo allows comments. At most two tries per head.
 // The log and the PR are untrusted data: nothing from them is run here, and a model only reads them.
 //
@@ -11,12 +13,12 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { absolute } from "../build/artifacts.ts";
 import { createTask, warmKeyOf } from "../build/tasks.ts";
-import { askClaude, POOL_MAX, pool } from "../classify/run.ts";
+import { askClaude, POOL_MAX, pool, type WorkspaceAsk } from "../classify/run.ts";
 import { isHalt, poolRoom, takersCut } from "../agents/call.ts";
 import { pushesAreUnsettled } from "../fixup/unsettled.ts";
 import { audit } from "../dash/audit.ts";
-import { optionalChecks } from "../optional-checks.ts";
-import { finishInfraRerun, finishPatch, loadPatchFacts, recordPushing, startInfraRerun, storePatch } from "../data/changes/index.ts";
+import { finishInfraRerun, finishPatch, loadPatchFacts, recordPushing, retryOutcome, startInfraRerun, storePatch } from "../data/changes/index.ts";
+import { infraOf, transientError } from "../fixup/push-error.ts";
 import { loadTaskStates } from "../data/build/index.ts";
 import { loadArtifactFiles } from "../data/build/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
@@ -26,7 +28,7 @@ import { Git, exec, fixupDir, type Exec } from "../fixup/git.ts";
 import { DIFF_CAP, FILE_CAP, PR_QUERY, TOTAL_CAP, noteLive, scrubReason, whoAmI, type PrNode } from "../fixup/index.ts";
 import { commitIdentity } from "../github/identity.ts";
 import { outsideShown, shownSize, viewFile } from "../fixup/excerpt.ts";
-import { buildScriptsAt, editable, validatePatch } from "../fixup/patch.ts";
+import { buildScriptsAt, editable, validatePatch, type BuildScripts } from "../fixup/patch.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { patchGiveaway, QUIET_PATCH_REFUSAL } from "../security/rules.ts";
 import { readGate } from "../merge/changes-requested.ts";
@@ -46,24 +48,35 @@ import { CLAUDE_PROMPTS } from "../prompts/index.ts";
 import { cachedDiff, ghDiff, type DiffFetcher } from "../review/diff.ts";
 import { REPO_PATH } from "../sandbox/command.ts";
 import { checkoutForPr } from "../sandbox/index.ts";
+import { checkoutDiff } from "../fixup/diff-view.ts";
 import { MAX_PUSHES_PER_PR, MAX_TRIES_PER_PR, type CifixCandidate } from "./candidates.ts";
 import { selectCifix } from "./select.ts";
 import { formattingOnly, guardPatch, TEST_PATH } from "./guard.ts";
-import { readFailure } from "./logs.ts";
-import { askCiText, askText, commentText, commitMessage } from "./template.ts";
-import { formatDiffPaths, matchPrFiles, triage, unrelatedTests } from "./triage.ts";
-import { CIFIX_ASK_REASON, CIFIX_UNREAD_DELAYS_MS } from "../core/rules.ts";
+import { ownFailure } from "../mainci/no-new.ts";
+import { ASK_TOO_LARGE_REASON, askCiText, askText, commentText, commitMessage } from "./template.ts";
+import { formatDiffPaths, matchPrFiles, triage, unrelatedTests, type Triage } from "./triage.ts";
+import { CIFIX_ASK_REASON, CIFIX_INFRA_AGAIN_REASON, CIFIX_INFRA_RERUNS, type InfraKind } from "../core/rules.ts";
 import { CheckTool, applyCheck, refusal } from "../checktool/index.ts";
 import { foldFormat, queueLintFor, readLint } from "../prepush/index.ts";
 import { findingsWord, lintVerdict, testsNoteOf } from "../prepush/tests.ts";
 import { dropSessions, SessionLedger, sessionAsk, storeSessions, sweepSessions, type SessionAsk } from "../prepush/resume.ts";
 import type { LintPrevious } from "../fixup/patch.ts";
+import { failureLocations } from "../core/failure-locations.ts";
 import type { CiFailure, CifixPr } from "./types.ts";
 import { jobItem } from "../runner/job-items.ts";
 import { ownerOf, slugOf } from "../owners.ts";
 import { leaseItem } from "../runner/leases.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
+import { assertFence } from "../db/fence.ts";
+import { guardedApi, inClusterApi } from "../build/kube-api.ts";
+import { CIFIX_SESSION_RULES, type CifixGate } from "../fixsession/gates.ts";
+import type { CifixTurn, FixStep as TurnStep } from "../fixsession/messages.ts";
+import { fixSessionsOn } from "../fixsession/switch.ts";
+import { lintParent, prStep, runStep, type StepEnv, type StepOutcome } from "../fixsession/turn.ts";
+import { inCheckWorkspace, workspacePatch, type CheckInWorkspace } from "../fixsession/check.ts";
+import { endStepPod } from "../fixsession/park.ts";
+import { openSession, WorkspaceUnavailable } from "../fixsession/workspace.ts";
 
 export { MAX_TRIES, type CifixCandidate } from "./candidates.ts";
 export { selectCifix } from "./select.ts";
@@ -76,8 +89,8 @@ const CHECK = CLAUDE_PROMPTS["fixup.check"];
 const MAX_FILES = 8;
 /** Characters of the failure log the Opus check sees. */
 const CHECK_LOG_CAP = 8000;
-/** How long a rerun gets to produce new check results before the PR is given up on. */
-const RERUN_WAIT_MS = 2 * 3600_000;
+/** A failure log still unreadable this long after the first unread read of the head is a failed try. */
+const UNREAD_END_MS = 24 * 3600_000;
 
 /**
  * The formatter step. /src is a writable overlay inside the step, so the formatted copy is made beside an untouched
@@ -119,7 +132,7 @@ export type CifixDeps = {
   /** The model's reply to the cifix.patch prompt, or null when it gave none. */
   ask: (db: Db, input: CifixPr[], checkout?: string, tool?: CheckTool, session?: SessionAsk) => Promise<string | null>;
   /** The model's reply to the fixup.check prompt (Opus), or null when it gave none. */
-  check: (db: Db, input: FixupCheckInput[], checkout?: string) => Promise<string | null>;
+  check: (db: Db, input: FixupCheckInput[], checkout?: string, ws?: WorkspaceAsk) => Promise<string | null>;
   /** Host directory with a read-only checkout of the PR head for the sandboxed model calls, or null to ask without tools. */
   checkout?: (repo: string, number: number, head: string) => Promise<string | null>;
   now: () => Date;
@@ -127,6 +140,8 @@ export type CifixDeps = {
   root: string;
   /** Stands in for the app lane's token and client (tests). */
   lane?: Pick<Writer, "mint" | "appClient">;
+  /** The workspace and model calls of a CI fix in a fix session (setting fix_sessions); tests replace the cluster and the model. */
+  session?: (db: Db, log: (line: string) => void) => StepEnv;
 };
 
 /** The note for a comment about a model-written patch. */
@@ -136,8 +151,13 @@ export function defaultDeps(): CifixDeps {
   return {
     querier: new Client(1000), exec, fetchDiff: ghDiff, gh: ghExec, now: () => new Date(), root: fixupDir(),
     ask: async (db, input, checkout, tool, session) => (await askClaude("cifix.patch", PROMPT.models[0]!, input, db, { checkout, check: tool, session }))?.text ?? null,
-    check: async (db, input, checkout) => (await askClaude("fixup.check", CHECK.models[0]!, input, db, { checkout }))?.text ?? null,
+    check: async (db, input, checkout, workspace) => (await askClaude("fixup.check", CHECK.models[0]!, input, db, { checkout, ...(workspace && { workspace }) }))?.text ?? null,
     checkout: (r, n, h) => checkoutForPr(r, n, h, console.log),
+    session: (db, log) => {
+      const cluster = inClusterApi();
+      if (!cluster) throw new Error("this runner is not in the cluster, so it cannot reach a fix session's workspace");
+      return { db, api: guardedApi(cluster, () => assertFence(db)), log };
+    },
   };
 }
 
@@ -148,6 +168,8 @@ export type CifixSummary = {
   failed: { ref: string; reason: string }[]; held: { ref: string; reason: string }[];
   /** Asks that threw: nothing is stored for them, so the next job tries them again. */
   unasked: { ref: string; reason: string }[];
+  /** Fix sessions that wait (their workspace is not ready, registry wait FIX_WORKSPACE_WAIT, or another job works the session): nothing is recorded, and a later job goes on. */
+  waiting: { ref: string; reason: string }[];
 };
 
 const refOf = (c: { repo: string; number: number }) => `${c.repo}#${c.number}`;
@@ -164,20 +186,13 @@ export function gitFormatDiff(text: string): string {
 }
 
 const DIFF_FILE = /^diff --git a\/(\S+) b\/\S+$/gm;
-const LOCATION = /^\s*--> ([\w./-]+\.rs):\d+/;
-const ERROR_LINE = /^\s*error(\[E\d+\])?: /;
-
-/** Files named on the compiler location line (`--> path:line`) directly after an `error` line. The log is untrusted, so no other mention counts. */
+/** The Rust files a failure's compiler errors name (failureLocations), first seen first. */
 export function errorFiles(log: string): string[] {
-  const lines = log.split("\n");
-  const out: string[] = [];
-  lines.forEach((l, i) => {
-    if (i === 0 || !ERROR_LINE.test(lines[i - 1]!)) return;
-    const m = LOCATION.exec(l);
-    if (m && !out.includes(m[1]!)) out.push(m[1]!);
-  });
-  return out;
+  return [...new Set(failureLocations(log).filter((x) => x.what === "error" && x.file.endsWith(".rs")).map((x) => x.file))];
 }
+
+/** The files a failure's panics name. */
+const panicFiles = (log: string): string[] => [...new Set(failureLocations(log).filter((x) => x.what === "panic").map((x) => x.file))];
 
 type Fix = { patch: string; files: string[]; changed: number };
 
@@ -195,13 +210,13 @@ class Recorder {
   }
 
   /** The model patch waits for its lint task: a first row, or the same row with the next round's patch and task. No task: a patch without a Rust file kept for posting again. */
-  async linting(c: CifixCandidate, patch: string, files: string[], task: number | null, lintState: "pending" | "requeued", round: number, session: string | null): Promise<void> {
-    await storePatch(this.db, { kind: "cifix", storedId: c.lint?.rowid, repo: c.repo, number: c.number, head: c.head, patch, files, lintTask: task, lintRound: round, lintState, session, attempt: c.attempt, at: this.at() });
+  async linting(c: CifixCandidate, patch: string, files: string[], task: number | null, lintState: "pending" | "requeued", round: number, session: string | null, sessionTurn: number | null = null): Promise<void> {
+    await storePatch(this.db, { kind: "cifix", storedId: c.lint?.rowid, repo: c.repo, number: c.number, head: c.head, patch, files, lintTask: task, lintRound: round, lintState, session, sessionTurn, attempt: c.attempt, at: this.at() });
   }
 
   /** Stored patches whose Plan no longer lists the push (head moved, a Hold or Close answer, approval revoked) are dropped. */
-  async dropUnlisted(repo: string, listed: number[]): Promise<void> {
-    await dropUnlistedPatches(this.db, "cifix", repo, new Set(listed));
+  async dropUnlisted(repo: string, listed: number[]): Promise<{ repo: string; number: number }[]> {
+    return await dropUnlistedPatches(this.db, "cifix", repo, new Set(listed));
   }
 
   /**
@@ -224,8 +239,20 @@ class Recorder {
 }
 
 /** The failure text the models and the check see: every failed step's tail, with its check and step names. */
-function logText(f: CiFailure): CifixPr["failure"] {
+export function logText(f: CiFailure): CifixPr["failure"] {
   return f.checks.map((c) => ({ check: c.name, steps: c.steps.map((s) => ({ job: s.job, step: s.step, log: s.tail })) }));
+}
+
+const failureText = (f: CiFailure): string => f.checks.flatMap((x) => x.steps.map((s) => s.tail)).join("\n");
+
+/**
+ * The files a CI fix may edit: the files a compiler error points at first, then the files the diff changes, then the files a panic
+ * points at, at most MAX_FILES; nothing else, and never a test file.
+ */
+export function cifixFiles(failure: CiFailure, diffText: string, scripts: BuildScripts): string[] {
+  const text = failureText(failure);
+  return [...new Set(errorFiles(text).concat([...diffText.matchAll(DIFF_FILE)].map((m) => m[1]!), panicFiles(text)))]
+    .filter((p) => editable(p, scripts) && !TEST_PATH.test(p)).slice(0, MAX_FILES);
 }
 
 /** What `patchFromFailure` needs to know about the commit and the failure it patches. */
@@ -300,13 +327,15 @@ async function guardTree(git: Git, head: string, tree: string): Promise<string |
 export async function patchFromFailure(db: Db, d: Pick<CifixDeps, "ask" | "check" | "root">, r: PatchRequest): Promise<PatchResult> {
   const no = (state: "failed" | "refused", reason: string): PatchResult => ({ ok: false, state, reason });
   const { git, ref, title, repo, head, failure } = r;
-  const text = failure.checks.flatMap((x) => x.steps.map((s) => s.tail)).join("\n");
+  const text = failureText(failure);
   const scripts = await buildScriptsAt(git, head);
-  // Files a compiler error points at come first, then the files the diff changes; nothing else is editable. Test files are not editable by a CI fix.
-  const named = [...new Set(errorFiles(text).concat([...r.diffText.matchAll(DIFF_FILE)].map((m) => m[1]!)))]
-    .filter((p) => editable(p, scripts) && !TEST_PATH.test(p)).slice(0, MAX_FILES);
+  const cited = errorFiles(text);
+  const named = cifixFiles(failure, r.diffText, scripts);
   // With a sandbox checkout the model reads the files itself, so they are listed by path and no size limit applies.
   const checkout = (await r.checkout()) ?? undefined;
+  if (!checkout && r.diffText.length > DIFF_CAP) return no("failed", `the PR diff is over the ${DIFF_CAP} character limit and no checkout could be made`);
+  // The model and the patch check read the same diff: with a checkout, one over the cap keeps the sections of the files the log names.
+  const diffText = checkout ? checkoutDiff(r.diffText, new Set(cited), Math.min(DIFF_CAP, CHECK_DIFF_CAP)) : r.diffText;
   const repoDir = checkout ? { repo_dir: REPO_PATH } : {};
   const shown: CifixPr["files"] = [];
   let total = 0;
@@ -324,7 +353,7 @@ export async function patchFromFailure(db: Db, d: Pick<CifixDeps, "ask" | "check
   if (!shown.length) return no("failed", "the failure names no file a CI fix may edit");
   const quiet = !!r.quiet || (await loadQuiet(db, [`${repo}#${r.number}`])).size > 0;
   const tool = new CheckTool({ db, step: "cifix", repo, number: r.number || null, head, base: r.base, applies: applyCheck(git, d.root, head, (p) => refusal(validatePatch(p, shown.map((s) => s.path), (x) => editable(x, scripts)))) });
-  const reply = await d.ask(db, [{ ref, title, failure: logText(failure), ...(quiet ? { quiet } : {}), files: shown, diff: r.diffText, ...(r.previous ? { previous: r.previous } : {}), ...repoDir }], checkout, tool, r.session);
+  const reply = await d.ask(db, [{ ref, title, failure: logText(failure), ...(quiet ? { quiet } : {}), files: shown, diff: diffText, ...(r.previous ? { previous: r.previous } : {}), ...repoDir }], checkout, tool, r.session);
   if (reply === null) return no("failed", "the model gave no answer");
   const v = validatePatch(reply, shown.map((s) => s.path), (x) => editable(x, scripts));
   if (!v.ok) return no("refused", v.reason);
@@ -334,21 +363,28 @@ export async function patchFromFailure(db: Db, d: Pick<CifixDeps, "ask" | "check
   if (guard) return no("refused", guard);
   if (v.patch.length > CHECK_PATCH_CAP) return no("refused", `the patch is over the ${CHECK_PATCH_CAP} character limit for the check`);
   const names = failure.checks.map((x) => x.name);
-  const check = async (patch: string): Promise<string | null> => {
-    const input: FixupCheckInput = {
-      ref, title, fixes: [], diff: r.diffText.slice(0, CHECK_DIFF_CAP), patch, ...repoDir,
-      review_reason: r.reviewReason ?? `The check ${names.join(", ")} fails at this head. The patch must make it pass without changing what the pull request does.`,
-      ci_failure: { checks: names, log: JSON.stringify(logText(failure)).slice(0, CHECK_LOG_CAP) },
-    };
-    const reply2 = await d.check(db, [input], checkout);
-    if (reply2 === null) return "the patch check gave no answer";
-    const verdict = parseCheck(reply2);
-    if (!verdict.ok) return `the patch check gave no valid answer: ${verdict.error}`;
-    await recordCheck(db, { kind: "fixup", repo, number: r.number, subject: head, patch, round: r.round, model: CHECK.models[0]!, check: verdict.check, at: r.at() });
-    await audit(db, r.actor, "cifix-check", ref, { run: r.runId, head, verdict: verdict.check.verdict, reasons: verdict.check.reasons });
-    return verdict.check.verdict === "reject" ? `rejected: Opus rejected the patch: ${checkLine(verdict.check)}` : null;
+  return { ok: true, v, shown, names, model: PROMPT.models[0]!, check: (patch) => opusCheck(db, d, r, diffText, checkout, patch) };
+}
+
+/**
+ * The Opus check of a CI fix's patch, reading `diffText` and, with a checkout, the files: null when it approves, else the refusal
+ * (`rejected: ...` when Opus said no).
+ */
+export async function opusCheck(db: Db, d: Pick<CifixDeps, "check">, r: Pick<PatchRequest, "ref" | "title" | "repo" | "number" | "head" | "round" | "failure" | "reviewReason" | "runId" | "actor" | "at">, diffText: string, checkout: string | undefined, patch: string, place?: CheckInWorkspace): Promise<string | null> {
+  const { ref, title, repo, head, failure } = r;
+  const names = failure.checks.map((x) => x.name);
+  const input: FixupCheckInput = {
+    ref, title, fixes: [], diff: diffText.slice(0, CHECK_DIFF_CAP), ...(place ? workspacePatch(place) : { patch }), ...(checkout && !place ? { repo_dir: REPO_PATH } : {}),
+    review_reason: r.reviewReason ?? `The check ${names.join(", ")} fails at this head. The patch must make it pass without changing what the pull request does.`,
+    ci_failure: { checks: names, log: JSON.stringify(logText(failure)).slice(0, CHECK_LOG_CAP) },
   };
-  return { ok: true, v, shown, names, model: PROMPT.models[0]!, check };
+  const reply2 = place ? await d.check(db, [input], undefined, place.ws) : await d.check(db, [input], checkout);
+  if (reply2 === null) return "the patch check gave no answer";
+  const verdict = parseCheck(reply2);
+  if (!verdict.ok) return `the patch check gave no valid answer: ${verdict.error}`;
+  await recordCheck(db, { kind: "fixup", repo, number: r.number, subject: head, patch, round: r.round, model: CHECK.models[0]!, check: verdict.check, at: r.at() });
+  await audit(db, r.actor, "cifix-check", ref, { run: r.runId, head, verdict: verdict.check.verdict, reasons: verdict.check.reasons });
+  return verdict.check.verdict === "reject" ? `rejected: Opus rejected the patch: ${checkLine(verdict.check)}` : null;
 }
 
 export async function runCifix(db: Db, params: CifixParams, log: (line: string) => void = console.log, deps?: CifixDeps): Promise<CifixSummary> {
@@ -367,7 +403,7 @@ async function runCifixWith(db: Db, params: CifixParams, log: (line: string) => 
   if (params.limit !== undefined && !(Number.isInteger(params.limit) && params.limit >= 0)) throw new Error("limit must be a whole number ≥ 0");
   const at = () => (deps?.now() ?? new Date()).toISOString();
   const runId = `cifix-${repo}-${at().replace(/[-:]/g, "").slice(0, 15)}`;
-  const summary: CifixSummary = { runId, repo, dryRun, pushed: [], asked: [], queued: [], infra: [], skipped: [], failed: [], held: [], unasked: [] };
+  const summary: CifixSummary = { runId, repo, dryRun, pushed: [], asked: [], queued: [], infra: [], skipped: [], failed: [], held: [], unasked: [], waiting: [] };
   const sel = await selectCifix(db, repo, undefined, undefined, params.by, params.approved, params.number);
   const collect = params.limit === undefined ? sel.collect : sel.collect.slice(0, params.limit);
   const work = await takersCut(db, sel.work, params.limit === undefined ? undefined : params.limit - collect.length, repo, (c) => c.number);
@@ -380,13 +416,54 @@ async function runCifixWith(db: Db, params: CifixParams, log: (line: string) => 
   }
   const d = deps ?? defaultDeps();
   const rec = new Recorder(db, at);
-  await rec.dropUnlisted(repo, sel.listed);
+  /**
+   * A CI fix that failed for a reason of AutoCraft's own or the infrastructure's: no try, a `retry` row; it runs again after its backoff
+   * (retryWaitOf). Once the retries at the head are spent (retriesSpent) the failure is a failed try, unless it is the infrastructure's
+   * (`infra`): then the head holds, asking nobody, until a workspace gets ready or INFRA_HOLD_MS pass.
+   */
+  const retryFix = async (c: CifixCandidate, raw: string, infra: InfraKind | null): Promise<void> => {
+    const ref = refOf(c);
+    const rows = ((await loadPatchFacts(db, [{ repo, number: c.number }])).get(ref)?.cifixes ?? []).map((r) => ({ ...r, fromHead: r.head }));
+    const out = retryOutcome(rows, c.head, Date.parse(at()), raw, infra);
+    const reason = scrubReason(out.reason, d.root);
+    await rec.set(c, "code", out.state, reason);
+    const what = out.state === "failed" ? "failed" : out.held ? "held on the infrastructure" : "tried again later";
+    if (out.state === "failed") summary.failed.push({ ref, reason });
+    else summary.waiting.push({ ref, reason: `${what}: ${reason}` });
+    log(`  ${ref}: ${what}: ${reason}`);
+  };
+  const dropped = await rec.dropUnlisted(repo, sel.listed);
   const gw: Writer = { db, login: ACTOR, ...d.lane };
   const git = new Git(d.exec, d.root, repo);
   const titles = new Map([...await loadItems(db, [...sel.work, ...sel.collect.map((x) => x.c), ...sel.lint].map((c) => ({ repo: c.repo, number: c.number })), "card")].map(([k, r]) => [k, (r.title ?? "").slice(0, 300)]));
   const titleOf = (c: { repo: string; number: number }) => titles.get(refOf(c)) ?? "";
   let whoP: ReturnType<typeof whoAmI> | undefined;
   let handled = 0;
+  // Read once per job: a switch flipped meanwhile applies from the next job.
+  const sessions = await fixSessionsOn(db, "cifix", repo);
+  let sessionEnv: StepEnv | undefined;
+  const envOf = (): StepEnv => {
+    if (!d.session) throw new Error("fix sessions are on for cifix, but this job has no fix session environment");
+    return (sessionEnv ??= { movedStat: async (from, to) => (await git.git(["diff", "--stat", from, to])).stdout.trim().split("\n").pop() ?? "", ...d.session(db, log) });
+  };
+  /** The CI fix's step on the PR's fix session ended (it did not wait): the pod is parked, or kept live for a pending lint follow-up. */
+  const endStep = async (c: { number: number }): Promise<void> => {
+    let env: StepEnv;
+    try {
+      env = envOf();
+    } catch {
+      return;
+    }
+    await endStepPod(env, { repo, number: c.number }, (raw) => scrubReason(oneLine(raw), d.root));
+  };
+  // A stored change the plan no longer lists has no lint follow-up any more; another job working the PR parks it itself.
+  if (sessions) {
+    for (const x of dropped) {
+      const release = await leaseItem(db, `pr:${repo}#${x.number}`, log);
+      if (!release) continue;
+      try { await endStep(x); } finally { await release(); }
+    }
+  }
 
   /** Why `readPr` returned null for a PR; items run at once, so it is kept per PR. */
   const gone = new Map<number, string>();
@@ -400,8 +477,11 @@ async function runCifixWith(db: Db, params: CifixParams, log: (line: string) => 
   };
 
   const isQuiet = async (number: number): Promise<boolean> => (await loadQuiet(db, [`${repo}#${number}`])).size > 0;
-  /** Applies a validated patch to the PR head: pushed to the branch, or posted as a comment where the branch is closed to us. */
-  const deliver = async (c: CifixCandidate, kind: "format" | "code", pr: PrNode, v: Fix, checkName: string, check?: (patch: string) => Promise<string | null>, shown: CifixPr["files"] = [], folded: string | null = null, ses: SessionAsk = {}): Promise<void> => {
+  /**
+   * Applies a validated patch to the PR head: pushed to the branch, or posted as a comment where the branch is closed to us. `check`
+   * returns null to go on, or the reason recorded: `rejected: ...` as rejected, `refused: ...` as refused, any other as failed.
+   */
+  const deliver = async (c: CifixCandidate, kind: "format" | "code", pr: PrNode, v: Fix, checkName: string, check?: (patch: string) => Promise<string | null>, shown: CifixPr["files"] = [], folded: string | null = null, ses: SessionAsk = {}, sessionTurn: number | null = null): Promise<"stored" | "done"> => {
     const ref = refOf(c);
     const fail = async (state: "failed" | "refused" | "rejected" | "superseded", raw: string) => {
       const reason = scrubReason(raw, d.root);
@@ -410,20 +490,20 @@ async function runCifixWith(db: Db, params: CifixParams, log: (line: string) => 
       log(`  ${ref}: ${state}: ${reason}`);
     };
     const writes = pr.headRepository ? await ensureAuthorWrites(db, repo, c.number, pr.headRepository.nameWithOwner) : "no";
-    if (writes === "unknown") { log(`  ${ref}: skipped: the author's permission could not be read yet`); return; }
+    if (writes === "unknown") { log(`  ${ref}: skipped: the author's permission could not be read yet`); return "done"; }
     // A patch planned as a comment is not pushed without an approval of the push, also when the branch is open to us by now.
     const canPush = c.mayPush && !!pr.headRepository && pushable(pr.headRepository.nameWithOwner, repo, pr.maintainerCanModify, pr.headRefName, await longLivedOf(db, repo), !!pr.headRef?.branchProtectionRule, writes === "yes");
     if (!canPush && (!c.mayComment || await isQuiet(c.number))) {
       await rec.set(c, kind, "cannot-push", HOLD_CANNOT_PUSH, { files: v.files });
       summary.held.push({ ref, reason: HOLD_CANNOT_PUSH });
       log(`  ${ref}: held: ${HOLD_CANNOT_PUSH}`);
-      return;
+      return "done";
     }
     const head = await git.fetchPr(ownerOf(repo), repo, c.number);
     if (head !== c.head) {
       await noteLive(db, repo, c.number, { ...pr, headRefOid: head }, at());
       await fail("failed", `fetched head ${short(head)} is not the checked ${short(c.head)}`);
-      return;
+      return "done";
     }
     const scratch = mkdtempSync(join(d.root, ".index-"));
     let applied;
@@ -432,24 +512,24 @@ async function runCifixWith(db: Db, params: CifixParams, log: (line: string) => 
     } finally {
       rmSync(scratch, { recursive: true, force: true });
     }
-    if (!applied.ok) { await fail("refused", applied.reason); return; }
+    if (!applied.ok) { await fail("refused", applied.reason); return "done"; }
     if (kind === "format") {
       // Formatting alone, whatever produced the diff: the same limits as any patch, and by tokens on the whole files before and after.
       const guard = await guardTree(git, head, applied.tree);
-      if (guard) { await fail("refused", guard); return; }
+      if (guard) { await fail("refused", guard); return "done"; }
       for (const f of v.files) {
         const before = await git.file(head, f), after = await git.file(applied.tree, f);
         const why = !before.ok ? before.reason : !after.ok ? after.reason : formattingOnly(f, before.content, after.content);
-        if (why) { await fail("refused", why); return; }
+        if (why) { await fail("refused", why); return "done"; }
       }
     }
     if (check) {
       const refusal = await check(v.patch);
-      if (refusal !== null) { await fail(refusal.startsWith("rejected:") ? "rejected" : "failed", refusal.replace(/^rejected: /, "")); return; }
+      if (refusal !== null) { await fail(refusal.startsWith("rejected:") ? "rejected" : refusal.startsWith("refused:") ? "refused" : "failed", refusal.replace(/^(rejected|refused): /, "")); return "done"; }
     }
     // The model calls took minutes: read the PR again before writing.
     const now = await readPr(c);
-    if (!now) { await fail("failed", gone.get(c.number) ?? ""); return; }
+    if (!now) { await fail("failed", gone.get(c.number) ?? ""); return "done"; }
     // A maintainer's changes request may have come in during the model calls; an unreadable answer counts as blocked.
     const blocked = await readGate(db, d.querier, ownerOf(repo), repo, c.number, log);
     if (blocked !== null) {
@@ -457,46 +537,53 @@ async function runCifixWith(db: Db, params: CifixParams, log: (line: string) => 
       await rec.set(c, kind, "skipped", reason, { files: v.files });
       summary.skipped.push(ref);
       log(`  ${ref}: skipped: ${reason}`);
-      return;
+      return "done";
     }
     const g = await guard(db, { repo, number: c.number }, c.lint ? { kind: "lint", bucket: "cifix", head: c.head, source: "review" } : { kind: "cifix", bucket: kind === "format" ? "collect" : "work", head: c.head }, params.by ?? CLI_BY, liveOf(db, d.querier));
     if ("refused" in g) {
       // Nothing is recorded: the head is tried again once the refusal's reason is gone.
       summary.skipped.push(ref);
       log(`  ${ref}: skipped: ${g.refused}`);
-      return;
+      return "done";
     }
     // A model patch is stored and linted before it is pushed or posted (the collect step does that); a patch without a Rust file needs no lint.
     if (kind === "code" && folded === null) {
       // Checked here: the collect step has no excerpts to check against.
       const early = outsideShown(shown, await git.diffText(head, applied.tree));
-      if (early) { await fail("refused", early); return; }
+      if (early) { await fail("refused", early); return "done"; }
       const round = c.lint ? c.lint.round + 1 : 1;
       const task = await queueLintFor(db, { step: "cifix", repo, number: c.number, head: c.head, base: now.baseRefOid ?? null, patch: v.patch });
       if (task !== null) {
-        await rec.linting(c, v.patch, v.files, task, "pending", round, ses.kept ? storeSessions({ "": ses.kept }, new Date(at())) : null);
+        await rec.linting(c, v.patch, v.files, task, "pending", round, ses.kept ? storeSessions({ "": ses.kept }, new Date(at())) : null, sessionTurn);
         if (ses.kept) ledger.stored({ "": ses.kept });
         log(`  ${ref}: patch stored; lint task ${task} queued (round ${round})`);
-        return;
+        return "stored";
       }
     }
     if (!canPush) {
-      const shownPatch = folded ?? v.patch;
-      const cm = await ghAskComment(gw, d.exec, "cifix-comment", g, codeNote, askText(checkName, shownPatch), { run: runId, head: c.head });
+      const ask = askText(checkName, folded ?? v.patch);
+      const cm = await ghAskComment(gw, d.exec, "cifix-comment", g, codeNote, ask.text, { run: runId, head: c.head });
       if (cm.code !== 0) {
         // Not sent: nothing reached GitHub, so the step tries again after a backoff. Otherwise GitHub may have posted it.
         const reason = `the comment ${cm.sent === false ? "was not sent" : "failed"}: ${scrubReason(oneLine(cm.stderr), d.root)}`;
         // A patch that needed no lint task is stored in place of any earlier round's, so the retry posts it without new model work.
-        if (cm.sent === false && kind === "code" && folded === null) await rec.linting(c, v.patch, v.files, null, "pending", c.lint ? c.lint.round + 1 : 1, null);
+        if (cm.sent === false && kind === "code" && folded === null) await rec.linting(c, v.patch, v.files, null, "pending", c.lint ? c.lint.round + 1 : 1, null, sessionTurn);
         await rec.set(c, kind, cm.sent === false ? "comment-unsent" : "comment-failed", reason, { files: v.files });
         summary.failed.push({ ref, reason });
         log(`  ${ref}: ${reason}`);
-        return;
+        return "done";
+      }
+      if (!ask.whole) {
+        // The comment names the files only: nobody can apply the fix from it, so a person takes the failure on.
+        await rec.set(c, kind, "cannot-push", ASK_TOO_LARGE_REASON, { files: v.files });
+        summary.held.push({ ref, reason: ASK_TOO_LARGE_REASON });
+        log(`  ${ref}: held: ${ASK_TOO_LARGE_REASON}`);
+        return "done";
       }
       await rec.set(c, kind, "asked", null, { files: v.files });
       summary.asked.push(ref);
       log(`  ${ref}: posted the patch as a comment at ${short(c.head)}`);
-      return;
+      return "done";
     }
     const who = await (whoP ??= whoAmI(d.exec));
     const author = await commitIdentity(db, repo, async () => who);
@@ -505,10 +592,10 @@ async function runCifixWith(db: Db, params: CifixParams, log: (line: string) => 
     const touched = changes.map((x) => x[3]!).sort().join("\n");
     if (changes.some((x) => x[2] !== "M" || x[0] !== x[1] || (x[0] !== "100644" && x[0] !== "100755")) || touched !== [...v.files].sort().join("\n")) {
       await fail("refused", "the commit would change files or modes outside the validated diff");
-      return;
+      return "done";
     }
     const outside = outsideShown(shown, await git.diffText(head, commit));
-    if (outside) { await fail("refused", outside); return; }
+    if (outside) { await fail("refused", outside); return "done"; }
     await rec.pushing(c, kind, commit, v.files);
     const push = await pushBranch(gw, git, "cifix-push", g, { remote: pr.headRepository!.nameWithOwner, branch: pr.headRefName, sha: commit }, { run: runId, from: head, to: commit, files: v.files, changed: v.changed, kind });
     if (push.code !== 0) {
@@ -521,7 +608,7 @@ async function runCifixWith(db: Db, params: CifixParams, log: (line: string) => 
         summary.held.push({ ref, reason: HOLD_CANNOT_PUSH });
         log(`  ${ref}: held: ${HOLD_CANNOT_PUSH}`);
       } else await fail("failed", `push failed: ${err}`);
-      return;
+      return "done";
     }
     await rec.set(c, kind, "pushed", null, { files: v.files, toHead: commit });
     summary.pushed.push(ref);
@@ -534,6 +621,7 @@ async function runCifixWith(db: Db, params: CifixParams, log: (line: string) => 
       if (isHalt(e)) throw e;
       log(`  ${ref}: comment failed: ${scrubReason(oneLine(String((e as Error).message ?? e)), d.root)}`);
     }
+    return "done";
   };
 
   /** The formatter task ended: its diff, if any, is validated and delivered. Every exit records a state, which closes the `formatting` row. */
@@ -564,7 +652,9 @@ async function runCifixWith(db: Db, params: CifixParams, log: (line: string) => 
     const g = await guardClaim(db, { repo, number: c.number }, { kind: "cifix", bucket: "work" }, params.by ?? CLI_BY);
     if (!("refused" in g)) await claimForWork({ db, login: ACTOR }, g, d.querier, repo, c.number, "pr", () => pipelineMe(log, d.exec), { run: runId }, log);
   };
-  const fixCode = async (c: CifixCandidate, pr: PrNode, failure: CiFailure, previous?: LintPrevious, ses: SessionAsk = {}): Promise<void> => {
+  /** `wait`: a fix session that cannot work now; the PR does not count as handled. */
+  const fixCode = async (c: CifixCandidate, pr: PrNode, failure: CiFailure, previous?: LintPrevious, ses: SessionAsk = {}): Promise<"wait" | void> => {
+    if (sessions) return (await fixInSession(c, pr, failure)) === "wait" ? "wait" : undefined;
     const ref = refOf(c);
     await claim(c);
     const fail = async (state: "failed" | "refused", raw: string) => {
@@ -577,7 +667,8 @@ async function runCifixWith(db: Db, params: CifixParams, log: (line: string) => 
     if (head !== c.head) { await noteLive(db, repo, c.number, { ...pr, headRefOid: head }, at()); await fail("failed", `fetched head ${short(head)} is not the checked ${short(c.head)}`); return; }
     const diff = await cachedDiff(db, repo, c.number, head, d.fetchDiff);
     if (!diff.ok) { await fail("failed", `no diff: ${oneLine(diff.error)}`); return; }
-    if (diff.text.length > DIFF_CAP) { await fail("failed", `the PR diff is over the ${DIFF_CAP} character limit`); return; }
+    // With a checkout the model reads a trimmed diff (patchFromFailure); without one, a diff over the cap gets no patch.
+    if (!d.checkout && diff.text.length > DIFF_CAP) { await fail("failed", `the PR diff is over the ${DIFF_CAP} character limit`); return; }
     const made = await patchFromFailure(db, d, { git, ref, title: titleOf(c),
       repo, number: c.number, head, base: pr.baseRefOid ?? null, round: c.attempt, failure, diffText: diff.text, ...(previous ? { previous } : {}), session: ses, runId, actor: ACTOR, at, checkout: async () => d.checkout?.(repo, c.number, head) });
     ledger.hold(ses.kept);
@@ -588,13 +679,109 @@ async function runCifixWith(db: Db, params: CifixParams, log: (line: string) => 
   };
 
   /**
+   * The CI fix in the PR's fix session: the session edits the tree in its workspace at the head (the step's task, or with `lint`
+   * the lint findings on its stored change), and the diff that passes the step's gates goes the patch's way from the Opus check on:
+   * stored and linted, then pushed or posted. `stored`: a lint task is pending; `wait`: the session cannot work now (its workspace,
+   * its environment, another job on it, or its tree at another commit than the head), nothing is recorded and the PR does not count
+   * as handled; `done`: nothing is pending. Unless it waited, the caller ends the step's hold on the pod (endStep).
+   */
+  const fixInSession = async (c: CifixCandidate, pr: PrNode, failure: CiFailure, lint?: { patch: string; findings: string[]; sessionTurn: number | null }): Promise<"stored" | "wait" | "done"> => {
+    const ref = refOf(c);
+    const fail = async (state: "failed" | "refused", raw: string): Promise<"done"> => {
+      const reason = scrubReason(raw, d.root);
+      await rec.set(c, "code", state, reason);
+      summary.failed.push({ ref, reason });
+      log(`  ${ref}: ${state}: ${reason}`);
+      return "done";
+    };
+    const wait = (raw: string): "wait" => {
+      const reason = scrubReason(oneLine(raw), d.root);
+      summary.waiting.push({ ref, reason });
+      log(`  ${ref}: waiting: ${reason}`);
+      return "wait";
+    };
+    let env: StepEnv;
+    try {
+      env = envOf();
+    } catch (e) {
+      return wait(String((e as Error).message ?? e));
+    }
+    await claim(c);
+    const head = await git.fetchPr(ownerOf(repo), repo, c.number);
+    if (head !== c.head) { await noteLive(db, repo, c.number, { ...pr, headRefOid: head }, at()); return await fail("failed", `fetched head ${short(head)} is not the checked ${short(c.head)}`); }
+    const diff = await cachedDiff(db, repo, c.number, head, d.fetchDiff);
+    if (!diff.ok) return await fail("failed", `no diff: ${oneLine(diff.error)}`);
+    const scripts = await buildScriptsAt(git, head);
+    const allowed = cifixFiles(failure, diff.text, scripts);
+    if (!allowed.length) return await fail("failed", "the failure names no file a CI fix may edit");
+    const quiet = await isQuiet(c.number);
+    // A head that is our own push: the message says so, and the branch's move to it is not someone else's.
+    const ours = (await loadPatchFacts(db, [{ repo, number: c.number }])).get(ref)?.pushes.find((p) => p.to === head);
+    const ourPush: TurnStep | undefined = ours ? (ours.kind === "fixup" && ours.source === "operator" ? "maintainer" : ours.kind) : undefined;
+    const turn: CifixTurn = { ref, title: titleOf(c), head, ...(quiet && { quiet }), step: "cifix", failure: logText(failure), allowed, diff: diff.text, ...(ourPush && { ourPush }) };
+    const gate: CifixGate = {
+      step: "cifix", allowed, scripts, quiet,
+      guard: async (patch) => await guardApplied(git, d.root, head, patch, []),
+    };
+    const opened = await openSession(db, "pr", repo, c.number, { head });
+    // Nothing recorded: the item is planned again once a person goes on with its workflow.
+    if ("refused" in opened) return wait("a person stopped the item's workflow");
+    const base = prStep(db, turn, () => gate, lint ? { lint: { findings: lint.findings, patch: lint.patch, parentId: await lintParent(db, opened.session, lint.sessionTurn) } } : {});
+    const spec = { ...base, message: (o: { moved: { from: string; diffStat: string } | null }) => base.message({ moved: o.moved && ours?.from === o.moved.from ? null : o.moved }) };
+    let out: StepOutcome;
+    try {
+      out = await runStep(env, opened.session, spec);
+    } catch (e) {
+      // The workspace did not get ready (or the session ended meanwhile): no try of the model's work, so nothing is recorded.
+      if (e instanceof WorkspaceUnavailable) return wait(e.message);
+      throw e;
+    }
+    log(`  ${ref}: fix session ${out.session.id}: ${out.turns.length} turns, ${out.kind}`);
+    switch (out.kind) {
+      case "wait": return wait(out.reason);
+      case "ended": return await fail("failed", out.reason);
+      case "failed":
+        if (!out.startFailed && !out.transient) return await fail("failed", out.reason);
+        await retryFix(c, `fix session: ${out.reason}`, out.infra ?? null);
+        return "done";
+      case "report": return await fail("failed", out.report.status === "blocked" ? `blocked: ${out.report.blocked_reason ?? out.report.summary}` : "no cause it can fix");
+      case "empty": return await fail("failed", "the session reported a fix and changed nothing");
+      case "refused": return await fail("refused", out.problems.join("; "));
+      case "ok": {
+        // The change was made on another commit than the one it would be pushed onto: nothing is recorded, and the step runs again
+        // once the workspace moves (fixWorkspaceReading lists a session workspace off its session's head).
+        if (out.baseSha !== head) return wait(`the fix session's tree is at ${short(out.baseSha) || "no commit"}, not the head ${short(head)}`);
+        const v: Fix = { patch: out.gate.patch, files: out.gate.files, changed: out.gate.changed };
+        // The change is checked in the session's workspace, whole; inline, with the cap, when the workspace cannot be had.
+        const check = async (patch: string): Promise<string | null> => await inCheckWorkspace(env, { kind: "pr", repo, number: c.number }, { head, diff: out.diff }, async (place) => {
+          const request = { ref, title: titleOf(c), repo, number: c.number, head, round: c.attempt, failure, runId, actor: ACTOR, at };
+          // Without a checkout or the workspace the check reads the diff alone: cut to its limit, with the files left out listed.
+          const shownDiff = (tree: boolean) => checkoutDiff(diff.text, new Set([...errorFiles(failureText(failure)), ...v.files]), tree ? Math.min(DIFF_CAP, CHECK_DIFF_CAP) : CHECK_DIFF_CAP);
+          if (!("why" in place)) return await opusCheck(db, d, request, shownDiff(true), undefined, patch, place);
+          if (patch.length > CHECK_PATCH_CAP) return `refused: the change is over the ${CHECK_PATCH_CAP} character limit for the check, which runs inline because ${place.why}`;
+          log(`  ${ref}: inline patch check: ${place.why}`);
+          const checkout = (await d.checkout?.(repo, c.number, head)) ?? undefined;
+          return await opusCheck(db, d, request, shownDiff(checkout !== undefined), checkout, patch);
+        });
+        return await deliver(c, "code", pr, v, failure.checks[0]?.name ?? "CI", check, [], null, {}, out.turnId);
+      }
+    }
+  };
+
+  /**
    * A stored patch whose lint task ended: clean, the patch with the format changes folded in is pushed (or posted); with
    * findings, the model is asked again with them, up to LINT_MAX_ROUNDS lint rounds; a lost task is queued once more.
    */
-  const collectLint = async (c: CifixCandidate): Promise<void> => {
+  /**
+   * running: the lint task still runs; gone: the PR is no longer open at the head; wait: the fix session cannot work now; pending: a
+   * lint task or a stored change is pending again; done: nothing is pending.
+   */
+  const collectLint = async (c: CifixCandidate): Promise<"running" | "gone" | "wait" | "pending" | "done"> => {
     const ref = refOf(c);
     const w = c.lint!;
     const scripts = await buildScriptsAt(git, c.head);
+    // A change a fix session made is git's own diff with no line cap; the patch path's keeps the default rules.
+    const rules = w.sessionTurn !== null ? CIFIX_SESSION_RULES : undefined;
     const fail = async (state: "failed" | "refused" | "rejected", raw: string) => {
       const reason = scrubReason(raw, d.root);
       await rec.set(c, "code", state, reason, { files: w.files });
@@ -604,24 +791,24 @@ async function runCifixWith(db: Db, params: CifixParams, log: (line: string) => 
     if (w.task === null) {
       // Kept when its comment did not reach GitHub (no Rust file, so no lint task): posted again as it is.
       const pr = await readPr(c);
-      if (!pr) return;
-      params.onHandled?.(++handled);
-      const v = validatePatch(w.patch, w.files, (x) => editable(x, scripts));
-      if (!v.ok) { await fail("refused", v.reason); return; }
+      if (!pr) return "gone";
+      if (!sessions) params.onHandled?.(++handled);
+      const v = validatePatch(w.patch, w.files, (x) => editable(x, scripts), rules);
+      if (!v.ok) { await fail("refused", v.reason); return "done"; }
       await deliver(c, "code", pr, v, "CI", undefined, [], w.patch);
-      return;
+      return "done";
     }
     const res = await readLint(db, w.task);
-    if (res.kind === "pending") { log(`  ${ref}: the lint task is still running`); return; }
+    if (res.kind === "pending") { log(`  ${ref}: the lint task is still running`); return "running"; }
     const pr = await readPr(c);
-    if (!pr) return;
-    params.onHandled?.(++handled);
+    if (!pr) return "gone";
+    if (!sessions) params.onHandled?.(++handled);
     if (res.kind === "infra-failed") {
       const again = w.state === "requeued" ? null : await queueLintFor(db, { step: "cifix", repo, number: c.number, head: c.head, base: pr.baseRefOid ?? null, patch: w.patch });
-      if (again === null) { await fail("failed", `lint: ${res.reason}`); return; }
-      await rec.linting(c, w.patch, w.files, again, "requeued", w.round, w.session);
+      if (again === null) { await fail("failed", `lint: ${res.reason}`); return "done"; }
+      await rec.linting(c, w.patch, w.files, again, "requeued", w.round, w.session, w.sessionTurn);
       log(`  ${ref}: lint task failed (${res.reason}); queued again as task ${again}`);
-      return;
+      return "pending";
     }
     const verdict = lintVerdict(res.findings, w.round);
     if (verdict.action === "clean" || verdict.action === "push") {
@@ -629,61 +816,72 @@ async function runCifixWith(db: Db, params: CifixParams, log: (line: string) => 
       const testsNote = testsNoteOf(verdict, res.testsNote);
       if (testsNote) await jobItem(db, repo, c.number, testsNote, log);
       const fold = await foldFormat(git, c.head, w.patch, res.formatDiff ?? "", d.root);
-      if (!fold.ok) { await fail("refused", fold.reason); return; }
-      const v = validatePatch(w.patch, w.files, (x) => editable(x, scripts));
-      if (!v.ok) { await fail("refused", v.reason); return; }
+      if (!fold.ok) { await fail("refused", fold.reason); return "done"; }
+      const v = validatePatch(w.patch, w.files, (x) => editable(x, scripts), rules);
+      if (!v.ok) { await fail("refused", v.reason); return "done"; }
       await deliver(c, "code", pr, v, "CI", undefined, [], fold.patch);
-      return;
+      return "done";
     }
-    if (verdict.action === "fail") { await fail("rejected", `${findingsWord(res.findings)} remain after ${w.round} rounds: ${oneLine(verdict.first.message)}`); return; }
-    const reading = await readFailure(d.gh, repo, c.head, await optionalChecks(db, repo));
-    if (reading.kind !== "failure") { await fail("failed", reading.why); return; }
+    if (verdict.action === "fail") { await fail("rejected", `${findingsWord(res.findings)} remain after ${w.round} rounds: ${oneLine(verdict.first.message)}`); return "done"; }
+    const reading = await ownFailure(db, d.gh, repo, c.number, c.head);
+    if (reading.kind !== "failure") { await fail("failed", reading.why); return "done"; }
     const findings = verdict.texts;
+    if (sessions) {
+      // A change the patch path stored goes on in the fix session; its kept model session is not used again.
+      dropSessions(w.session);
+      const r = await fixInSession(c, pr, reading.failure, { patch: w.patch, findings, sessionTurn: w.sessionTurn });
+      return r === "stored" ? "pending" : r;
+    }
     await fixCode(c, pr, reading.failure, { patch: w.patch, findings }, sessionAsk(w.session, "", findings, new Date(at())));
+    return "done";
   };
 
   const workOne = async (c: CifixCandidate): Promise<void> => {
     const ref = refOf(c);
+    // A PR that only waits for rerun results, or for its fix session, is not counted as handled (it does not use the step's limit).
+    let counted = false, stepEnded = false;
+    const handle = () => { if (!counted) { counted = true; params.onHandled?.(++handled); } };
     try {
       const pr = await readPr(c);
       if (!pr) return;
-      // A PR that only waits for rerun results is not counted as handled (it does not use the step's limit).
-      const handle = () => params.onHandled?.(++handled);
-      const reading = await readFailure(d.gh, repo, c.head, await optionalChecks(db, repo));
+      const reading = await ownFailure(db, d.gh, repo, c.number, c.head);
       const skip = async (why: string) => { await rec.set(c, "code", "skipped", why); summary.skipped.push(ref); log(`  ${ref}: skipped: ${why}`); };
       if (reading.kind === "skip") { handle(); await skip(reading.why); return; }
-      if (reading.kind === "unread") {
-        // A log GitHub does not serve yet is no try: it is read again after a backoff, and counts as a failed try once that is used up.
-        handle();
-        const why = scrubReason(oneLine(reading.why), d.root);
-        if ((c.unreads ?? 0) < CIFIX_UNREAD_DELAYS_MS.length) { await rec.set(c, "code", "unread", why); log(`  ${ref}: unread: ${why}`); return; }
-        const reason = `the failure log could not be read: ${why}`;
-        await rec.set(c, "code", "failed", reason);
+      /**
+       * A log or a rerun result GitHub does not serve yet is no try: it is read again after a backoff (CIFIX_UNREAD_DELAYS_MS), then
+       * hourly while the head stays. A log no later read can find, or a day of such reads, is a failed try with the reason.
+       */
+      const notRead = async (kind: "code" | "infra", raw: string, permanent: boolean): Promise<void> => {
+        const why = scrubReason(oneLine(raw), d.root);
+        const reason = permanent ? `the failure log cannot be read: ${why}`
+          : c.unreadSince && Date.parse(at()) - Date.parse(c.unreadSince) >= UNREAD_END_MS ? `the failure log could not be read for a day: ${why}` : null;
+        if (reason === null) { await rec.set(c, kind, "unread", why); log(`  ${ref}: unread: ${why}`); return; }
+        await rec.set(c, kind, "failed", reason);
         summary.failed.push({ ref, reason });
-        return;
-      }
+      };
+      if (reading.kind === "unread") { handle(); await notRead("code", reading.why, reading.permanent); return; }
       const failure = reading.failure;
       const runsOf = (): number[] => [...new Set(failure.checks.flatMap((x) => (x.runId === null ? [] : [x.runId])))];
-      // After the one rerun, only results from after it say how the code fares; older ones are what the rerun was meant to replace.
-      if (c.rerun && !failure.checks.every((x) => !!x.completedAt && !!c.rerunAt && Date.parse(x.completedAt) > Date.parse(c.rerunAt))) {
-        const waited = !c.rerunAt || Date.parse(at()) > Date.parse(c.rerunAt) + RERUN_WAIT_MS;
-        if (!waited) { log(`  ${ref}: waiting: the checks were not rerun yet`); return; }
-        handle();
-        const reason = "the rerun produced no new check results";
-        await rec.set(c, "infra", "failed", reason);
-        summary.failed.push({ ref, reason });
+      // After a rerun, only results from after it say how the code fares; older ones are what the rerun was meant to replace.
+      // Only the checks of the runs it covered wait for such results; until they exist the head is unread, as above.
+      const reran = c.rerunRuns?.length ? failure.checks.filter((x) => x.runId !== null && c.rerunRuns!.includes(x.runId)) : failure.checks;
+      if (c.rerun && !reran.every((x) => !!x.completedAt && !!c.rerunAt && Date.parse(x.completedAt) > Date.parse(c.rerunAt))) {
+        await notRead("infra", "the rerun produced no new check results yet", false);
         return;
       }
-      const t = triage(failure);
+      const reruns = c.reruns ?? (c.rerun ? 1 : 0);
+      const read = triage(failure);
+      // A run that still times out or is cancelled after its reruns may be the code hanging: the code fix looks at it.
+      const t: Triage = read.kind === "infra" && read.hang && reruns >= CIFIX_INFRA_RERUNS ? { kind: "code", why: `${read.why}, also after ${reruns} reruns of the failed jobs: the code may hang` } : read;
       log(`  ${ref}: ${t.kind}: ${t.why}`);
-      handle();
+      // A code fix in a fix session counts once it did not wait.
+      if (!(sessions && t.kind === "code")) handle();
       if (t.kind === "skip") { await skip(t.why); return; }
       if (t.kind === "unreadable") { await rec.set(c, "code", "failed", t.why); summary.failed.push({ ref, reason: t.why }); return; }
       if (t.kind === "infra") {
-        if (c.rerun) {
-          const reason = "the failure looks like an infrastructure error again after the rerun";
-          await rec.set(c, "infra", "failed", reason);
-          summary.failed.push({ ref, reason });
+        if (reruns >= CIFIX_INFRA_RERUNS) {
+          await rec.set(c, "infra", "failed", CIFIX_INFRA_AGAIN_REASON);
+          summary.failed.push({ ref, reason: CIFIX_INFRA_AGAIN_REASON });
           return;
         }
         await rec.set(c, "infra", "infra", t.why, { runs: runsOf() });
@@ -700,6 +898,7 @@ async function runCifixWith(db: Db, params: CifixParams, log: (line: string) => 
           await rec.set(c, "infra", "infra", reason, { runs: runsOf() });
           summary.infra.push(ref);
           log(`  ${ref}: ${reason}`);
+          handle();
           return;
         }
       }
@@ -729,15 +928,21 @@ async function runCifixWith(db: Db, params: CifixParams, log: (line: string) => 
         log(`  ${ref}: formatter task ${id} queued for ${names.join(", ")}`);
         return;
       }
-      if (await pushesAreUnsettled(db, repo, log)) return;
-      await fixCode(c, pr, failure);
+      if (await pushesAreUnsettled(db, repo, log)) { handle(); return; }
+      if (await fixCode(c, pr, failure) !== "wait") { handle(); stepEnded = sessions; }
     } catch (e) {
       if (isHalt(e)) throw e;
-      const reason = scrubReason(oneLine(String((e as Error).message ?? e)), d.root);
-      await rec.set(c, "code", "failed", reason);
-      summary.failed.push({ ref, reason });
-      log(`  ${ref}: failed: ${reason}`);
+      if (sessions) { handle(); stepEnded = true; }
+      const msg = oneLine(String((e as Error).message ?? e));
+      if (transientError(e)) await retryFix(c, msg, infraOf(e));
+      else {
+        const reason = scrubReason(msg, d.root);
+        await rec.set(c, "code", "failed", reason);
+        summary.failed.push({ ref, reason });
+        log(`  ${ref}: failed: ${reason}`);
+      }
     }
+    if (stepEnded) await endStep(c);
   };
 
   if (collect.length || work.length) mkdirSync(d.root, { recursive: true });
@@ -768,7 +973,7 @@ async function runCifixWith(db: Db, params: CifixParams, log: (line: string) => 
     const release = await leaseItem(db, `pr:${repo}#${c.number}`, log);
     if (!release) continue;
     try {
-      const reading = await readFailure(d.gh, repo, c.head, await optionalChecks(db, repo));
+      const reading = await ownFailure(db, d.gh, repo, c.number, c.head);
       if (reading.kind === "skip") { await rec.set(c, "code", "skipped", reading.why); summary.skipped.push(ref); log(`  ${ref}: skipped: ${reading.why}`); continue; }
       // A maintainer's changes request is the person's to resolve first; an unreadable answer counts as blocked.
       const blocked = await readGate(db, d.querier, ownerOf(repo), repo, c.number, log);
@@ -810,22 +1015,31 @@ async function runCifixWith(db: Db, params: CifixParams, log: (line: string) => 
     }
   });
   await each(sel.lint, (c) => c.number, async (c) => {
-    try { await collectLint(c); }
+    let left: Awaited<ReturnType<typeof collectLint>> = "done";
+    try { left = await collectLint(c); }
     catch (e) {
-      if (isHalt(e)) throw e;
-      const reason = scrubReason(oneLine(String((e as Error).message ?? e)), d.root);
-      await rec.set(c, "code", "failed", reason);
-      summary.failed.push({ ref: refOf(c), reason });
+      if (isHalt(e)) { left = "wait"; throw e; }
+      const msg = oneLine(String((e as Error).message ?? e));
+      if (transientError(e)) await retryFix(c, msg, infraOf(e));
+      else {
+        const reason = scrubReason(msg, d.root);
+        await rec.set(c, "code", "failed", reason);
+        summary.failed.push({ ref: refOf(c), reason });
+      }
+    } finally {
+      // With fix sessions a PR counts as handled once its lint result was acted on; a wait leaves it for a later job.
+      if (sessions && (left === "pending" || left === "done")) params.onHandled?.(++handled);
+      if (sessions && left !== "wait" && left !== "running") await endStep(c);
     }
   });
   await each(work, (c) => c.number, workOne);
-  log(`cifix ${repo}: ${summary.pushed.length} pushed, ${summary.asked.length} commented, ${summary.queued.length} formatter runs queued, ${summary.infra.length} infra, ${summary.skipped.length} skipped, ${summary.failed.length + summary.unasked.length} failed, ${summary.held.length} held; run ${runId}`);
+  log(`cifix ${repo}: ${summary.pushed.length} pushed, ${summary.asked.length} commented, ${summary.queued.length} formatter runs queued, ${summary.infra.length} infra, ${summary.skipped.length} skipped, ${summary.failed.length + summary.unasked.length} failed, ${summary.held.length} held${summary.waiting.length ? `, ${summary.waiting.length} waiting on a fix session` : ""}; run ${runId}`);
   return summary;
 }
 
 export type RerunSummary = { repo: string; reran: string[]; skipped: string[] };
 
-/** Reruns the failed jobs of every PR whose failure was triaged as infrastructure: once per head. */
+/** Reruns the failed jobs of every PR whose failure was triaged as infrastructure: once per such reading, up to CIFIX_INFRA_RERUNS per head. */
 export async function runRerun(db: Db, params: CifixParams, log: (line: string) => void = console.log, deps?: Pick<CifixDeps, "querier" | "exec" | "now">): Promise<RerunSummary> {
   const { repo } = params;
   const dryRun = params.dryRun ?? true;
@@ -853,7 +1067,7 @@ export async function runRerun(db: Db, params: CifixParams, log: (line: string) 
       const g = await guard(db, { repo, number: c.number }, { kind: "cifix", bucket: "rerun", head: c.head }, params.by ?? CLI_BY);
       if ("refused" in g) { log(`  ${ref}: skipped: ${g.refused}`); out.skipped.push(ref); continue; }
       params.onHandled?.(++n);
-      // Recorded before the calls: one rerun per head, even if this process dies in the middle of them.
+      // Recorded before the calls: one rerun per reading, even if this process dies in the middle of them.
       const rerun = { repo, number: c.number, head: c.head, runs, at: d.now().toISOString() };
       await startInfraRerun(db, [rerun]);
       const errors: string[] = [];
@@ -861,7 +1075,7 @@ export async function runRerun(db: Db, params: CifixParams, log: (line: string) 
         const res = await ghRerunFailed(w, d.exec, g, run, { head: c.head });
         if (res.code !== 0) errors.push(oneLine(res.stderr || res.stdout));
       }
-      // One rerun per head, whether or not GitHub took every run.
+      // One rerun per reading, whether or not GitHub took every run.
       await finishInfraRerun(db, [{ ...rerun, state: "rerun", reason: errors.length ? errors[0]!.slice(0, 200) : null }]);
       out.reran.push(ref);
       log(`  ${ref}: reran ${runs.length} runs${errors.length ? ` (${errors.length} refused)` : ""}`);
@@ -895,7 +1109,7 @@ export const commands = {
     },
   },
   "cifix-rerun": {
-    summary: "cifix-rerun --repo R [--limit N] [--apply]: rerun the failed jobs once per head where the failure looks like an infrastructure error; dry run unless --apply",
+    summary: "cifix-rerun --repo R [--limit N] [--apply]: rerun the failed jobs where the failure looks like an infrastructure error, up to twice per head; dry run unless --apply",
     async run(args: string[]): Promise<void> {
       const f = parseArgs(args);
       await runRerun(await openDb(), { repo: f.repo, limit: f.limit, dryRun: !f.apply });

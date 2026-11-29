@@ -6,6 +6,7 @@ import type { Req } from "../src/dash/types.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { parseStatus, storeStatus } from "../src/remote/helpers.ts";
 import { setSettings } from "../src/dash/api/user-settings.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 const req = { query: new URLSearchParams(), user: { role: "operator", login: "o", canRead: async () => true } } as unknown as Req;
 const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString();
@@ -41,7 +42,7 @@ test("build steps are sorted into kinds by name", () => {
 
 test("viewers see no progress line that names a repo hidden from them on the Live board", async () => {
   const db = await connectDb(":memory:");
-  await db.run(db.k.insertInto("repos").values([{ name: "app", visibility: "public" }, { name: "secret", visibility: "private" }]));
+  await putRepos(db, [{ name: "app", visibility: "public" }, { name: "secret", visibility: "private" }]);
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "app" }, { name: "secret" }]).onConflict((oc) => oc.doNothing()));
   const job = (await db.get(db.k.insertInto("jobs").values({ step: "review", params: "{}", requested_by: "pipeline", requested_at: ago(5), state: "running", started_at: ago(5), progress: "Reviewing app#7" }).returning("id")))!.id;
   await db.run(db.k.insertInto("job_items").values({ job_id: job, repo: "app", number: 7, at: ago(5) }));
@@ -60,7 +61,7 @@ test("viewers see no progress line that names a repo hidden from them on the Liv
 
 test("the worker view: staff see shared runners with owner, slots and models, private runners as one neutral row; never a hostname", async () => {
   const db = await connectDb(":memory:");
-  await db.run(db.k.insertInto("repos").values([{ name: "app", visibility: "public" }, { name: "secret", visibility: "private" }]));
+  await putRepos(db, [{ name: "app", visibility: "public" }, { name: "secret", visibility: "private" }]);
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "app" }, { name: "secret" }]).onConflict((oc) => oc.doNothing()));
   const token = async (login: string, label: string, hostname: string) => (await db.get(db.k.insertInto("mcp_tokens").values({
     login, token_hash: `h-${label}`, label, kind: "runner", can_run: 1, created_at: ago(600), expires_at: new Date(Date.now() + 86400_000).toISOString(),

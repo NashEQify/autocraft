@@ -8,13 +8,13 @@ import { loadPrFact } from "../src/core/facts.ts";
 import { implementStep } from "../src/core/decide-item.ts";
 import { loadItemFact } from "../src/core/issue-facts.ts";
 import { mergeVerdicts } from "../src/merge/approval.ts";
+import { setRepoSwitches } from "../src/data/control/index.ts";
 import { statusDue } from "../src/prstatus/index.ts";
 import { runCommand, type Actor } from "../src/workflow/apply.ts";
 import { parse } from "../src/workflow/parse.ts";
 import { eventsOf, insertWorkflow, liveWorkflow, updateWorkflow, workflowHistory } from "../src/workflow/store.ts";
 import { loadPrWorkflows } from "../src/data/workflow/index.ts";
 import { implementMay, implementRefusal, moveTurns } from "../src/implement/gate.ts";
-import { setMergeApproval } from "../src/merge/approval.ts";
 import { LANES, planCtx } from "../src/runner/autopilot.ts";
 import { T0, T1 } from "./world-db.ts";
 import { actor, before, fails, implementing, implementJobs, legs8, MAINT, reviewed, run, send, settle, steps, unstarted } from "./workflow-start-world.ts";
@@ -150,7 +150,7 @@ test("a revision runs for whoever last answered, approved or started the issue's
     assert.equal(o.outcome, "run", o.line);
   };
   await say("implement", 9);
-  assert.deepEqual(await implementJobs(w), [[7, "revise"]]);
+  assert.deepEqual(await implementJobs(w), [[7, "revise"], [9, "plan"]], "each issue of the repo has a job of its own");
 
   await w.db.run(w.db.k.updateTable("main.repo_permissions").set({ permission: "read", checked_at: new Date().toISOString() }).where("login", "=", MAINT));
   assert.deepEqual(await steps(w, 8), []);
@@ -172,7 +172,7 @@ test("a revision runs for whoever last answered, approved or started the issue's
   await say("yes", 7);
   assert.equal((await liveWorkflow(w.db, "app", 7))!.approvedBy, "ann");
   assert.deepEqual(await steps(w, 8), ["implement:revise"]);
-  assert.deepEqual(await implementJobs(w), [[7, "revise"]]);
+  assert.deepEqual(await implementJobs(w), [[7, "revise"], [9, "plan"]]);
   assert.equal(await implementRefusal(w.db, "app", 7), null);
   assert.deepEqual(await implementMay(w.db, "app", 7), { ok: true, as: "person", by: "ann" });
   await moveTurns(w.db, "app", 7);
@@ -181,7 +181,8 @@ test("a revision runs for whoever last answered, approved or started the issue's
 
 test("implementing again leaves the PR of stopped work stopped, reopened or not", async () => {
   const w = await implementing("implement");
-  await setMergeApproval(w.db, MAINT, "app", true);
+  // The repo's automatic work is on, so its own rule could merge the PR were it not stopped.
+  await setRepoSwitches(w.db, [{ repo: "app", on: true }], MAINT);
   await run(w, "stop", 7);
   // The work ran, was stopped and its PR closed before the next start.
   await w.db.run(w.db.k.updateTable("main.item_workflows").set({ started_at: T0 }).where("number", "=", 7));

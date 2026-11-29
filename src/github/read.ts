@@ -6,7 +6,7 @@
 // every process without a restart.
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { DEFAULT_OWNER, OWNER } from "../owners.ts";
+import { homeOwner, NoHomeOwnerError, OWNER } from "../owners.ts";
 import { AppNotInstalledError, TOKEN_ENV, appChildEnv, installationToken } from "./install-token.ts";
 import type { Db, Subscription } from "../db/index.ts";
 import { dbFor, dbTarget, isPgUrl, openDb } from "../db/open.ts";
@@ -84,17 +84,22 @@ export async function readsUseApp(db?: Db): Promise<boolean> {
   return await accessReadsUseApp();
 }
 
-/** The owner of the tracked repos: the default owner when it has any, else the first tracked one. */
+/**
+ * The owner of the tracked repos: the home owner when it has any, else the first tracked one, else the home owner. Throws
+ * NoHomeOwnerError when there is neither.
+ */
 export async function trackedOwner(db?: Db): Promise<string> {
   const d = db ?? await sharedDb();
+  const home = homeOwner();
   try {
     const q = async () => d ? await Promise.all([loadTrackedRepos(d), loadRepos(d, { all: true })]) : undefined;
     const loaded = db || !d ? await q() : await d.read(q);
     const owners = loaded ? [...loaded[0].values()].sort((a, b) => (a.addedAt ?? "").localeCompare(b.addedAt ?? "")).flatMap((t) => { const o = loaded[1].get(t.name)?.owner; return o ? [o] : []; }).filter((o) => OWNER.test(o)) : [];
-    if (owners.some((o) => o.toLowerCase() === DEFAULT_OWNER)) return DEFAULT_OWNER;
+    if (home && owners.some((o) => o.toLowerCase() === home.toLowerCase())) return home;
     if (owners[0]) return owners[0];
-  } catch { /* fall through to the default owner */ }
-  return DEFAULT_OWNER;
+  } catch { /* fall through to the home owner */ }
+  if (home) return home;
+  throw new NoHomeOwnerError("and no tracked repo has an owner");
 }
 
 /** The owner whose installation serves a read: `owner` when valid, else the tracked owner's. */

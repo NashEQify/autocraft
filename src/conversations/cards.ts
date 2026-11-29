@@ -1,7 +1,7 @@
 // Action cards: what Opus may propose, checked by our code, and the plain lines a person reads. A card is a registered command
 // (src/workflow/vocab.ts) that a press runs as the presser, a comment, a label, or a GitHub action that has no command. Opus writes
 // resolutions of steps; each step becomes the card that carries it out. Descriptions are built here from the parameters; the model never writes them.
-import { ownerOf, splitSlug } from "../owners.ts";
+import { knownOwner, ownedBy, splitSlug } from "../owners.ts";
 import { REFERENCE_LEAK } from "../review/opus-parse.ts";
 import { ALL_LABELS, isTypeLabel, sameLabel } from "../labels/set.ts";
 import { LOGIN } from "../access.ts";
@@ -299,7 +299,7 @@ function issueText(raw: unknown, max: number, what: string, drop: ReadonlySet<st
 const bareRepo = (v: unknown): unknown => {
   if (typeof v !== "string" || !v.includes("/")) return v;
   const { owner, name } = splitSlug(v);
-  return owner.toLowerCase() === ownerOf(name).toLowerCase() ? name : v;
+  return owner !== null && ownedBy(name, owner) ? name : v;
 };
 
 const isPr = (f: CardFacts): boolean => f.item?.kind === "pr";
@@ -405,7 +405,8 @@ function checkStep(f: CardFacts, st: Record<string, unknown>, removing: readonly
       const to = bareRepo(st.to);
       if (isPr(f)) return { note: "dropped a resolution: only an issue can be moved to another repository" };
       if (typeof to !== "string" || !f.tracked.has(to) || to === f.repo) return { note: `dropped a resolution: "${String(to).slice(0, 40)}" is not another tracked repository` };
-      if (ownerOf(to).toLowerCase() !== ownerOf(f.repo).toLowerCase()) return { note: "dropped a resolution: an issue moves only between repositories of one owner" };
+      const here = knownOwner(f.repo);
+      if (!here || !ownedBy(to, here)) return { note: "dropped a resolution: an issue moves only between repositories of one owner" };
       if (!open) return { note: `dropped a resolution: ${ref} is not open` };
       return { value: { word: "transfer", to } };
     }

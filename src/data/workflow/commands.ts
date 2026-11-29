@@ -114,3 +114,32 @@ export async function recordNudges(db: Db, rows: { login: string; at: string }[]
     for (const part of kx.batches(unique)) await q.run(q.k.insertInto("main.github_link_nudges").values(part).onConflict((oc) => oc.column("login").doUpdateSet(kx.excluded(["at"]))));
   });
 }
+
+/**
+ * Settles a command that waits for the answer to its question (state `asked`) with the answer to post: `done` with the answer, `refused`
+ * with why there is none. `reply` false: nothing is posted (a question withdrawn in the item's chat). `model`: the model that wrote the
+ * answer, which the post's note line names; absent for template text. False when the command does not wait (it was settled already, or pruned).
+ */
+export async function settleAsked(db: Db, commentId: number, o: { state: "done" | "refused"; result: string; at: string; reply?: boolean; model?: string }): Promise<boolean> {
+  const q = queryDb(db);
+  return await db.write(async () => {
+    const row = await q.get(q.k.selectFrom(T).select("state").where("comment_id", "=", commentId));
+    if (row?.state !== "asked") return false;
+    await settleCommands(db, [{ commentId, state: o.state, result: o.result, reply: o.reply ?? true, allowed: true, at: o.at }]);
+    if (o.model) await q.run(q.k.updateTable(T).set({ model: o.model }).where("comment_id", "=", commentId));
+    return true;
+  });
+}
+
+/** The commands that wait for the answer to their question, with the state and end time of the Opus turn their comment's message was put as (null: no such turn). */
+export async function loadAskedCommands(db: Db): Promise<{ commentId: number; repo: string; number: number; requestedAt: string; turnStatus: string | null; turnError: string | null; turnEndedAt: string | null }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom(`${T} as g`)
+    .leftJoin("main.chat_messages as m", (j) => j.onRef("m.github_comment_id", "=", "g.comment_id").on("m.turn_id", "is not", null))
+    .leftJoin("main.conversation_turns as t", "t.id", "m.turn_id")
+    .select(["g.comment_id as comment_id", "g.repo as repo", "g.number as number", "g.requested_at as requested_at", "t.status as status", "t.error as error", "t.ended_at as ended_at"])
+    .where("g.state", "=", "asked").orderBy("g.comment_id"));
+  return rows.map((r) => ({
+    commentId: Number(r.comment_id), repo: r.repo, number: Number(r.number), requestedAt: r.requested_at, turnStatus: r.status ?? null, turnError: r.error ?? null, turnEndedAt: r.ended_at ?? null,
+  }));
+}

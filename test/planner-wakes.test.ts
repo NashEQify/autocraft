@@ -24,6 +24,7 @@ import { PLAN_INPUTS } from "../src/trigger-sources.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { SCRATCH } from "./scratch.ts";
 import { OPERATOR, world } from "./world-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 test("a step paused until an operator acts sets no wake time", async () => {
   const w = await (await (await world()).repo()).issue(1);
@@ -182,7 +183,7 @@ describe("an idle system's bookkeeping does not make the planner due", async () 
   after(() => db.close());
   await db.run(db.k.deleteFrom("tracked_repos"));
   await db.run(db.k.insertInto("tracked_repos").values({ name: "app", pipeline: 1 }));
-  await db.run(db.k.insertInto("repos").values({ name: "app", synced_at: ago(3600_000), high_water: ago(3600_000), reconciled_at: ago(0) }));
+  await putRepos(db, { name: "app", synced_at: ago(3600_000), high_water: ago(3600_000), reconciled_at: ago(0) });
   await db.run(db.k.insertInto("items").values({ repo: "app", number: 1, kind: "pr", state: "OPEN", title: "t", body: "b", is_draft: 0, author: "ann", created_at: T, updated_at: T, head_oid: "h" }));
   await setEnabled(db, true, OPERATOR);
 

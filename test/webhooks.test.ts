@@ -15,12 +15,14 @@ import type { AppSecrets } from "../src/dash/server/config.ts";
 import { validating } from "./gql.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 const SECRET = "hook-secret";
 async function scratch() {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "hook-")), "m.db"));
   await db.run(db.k.deleteFrom("tracked_repos"));
   await db.run(db.k.insertInto("tracked_repos").values({ name: "a", added_by: "t", added_at: "x", pipeline: 1 }));
+  await putRepos(db, { name: "a" });
   return db;
 }
 const deliver = async (db: Awaited<ReturnType<typeof scratch>>, event: string, payload: unknown, sign = true) => {

@@ -127,6 +127,18 @@ export const steps: StepDef[] = [
     run: async (ctx) => { await sleep(Number(ctx.params.ms)); return "lane done"; },
   },
   {
+    name: "test-paced",
+    title: "Paced write",
+    description: "Test step with per-item lanes whose GitHub write the write budget holds back.",
+    stage: 6,
+    requires: "operator",
+    params: [
+      { name: "repo", label: "Repo", kind: "repo", required: true },
+      { name: "lane", label: "Lane", kind: "enum", options: ["approved", "item"] }, { name: "number", label: "Pull request", kind: "int", min: 1, max: 1_000_000_000 },
+    ],
+    run: async () => { const { WritePacedError } = await import("../src/github/write.ts"); throw new WritePacedError("app on a", 30_000); },
+  },
+  {
     name: "test-model",
     title: "Model repo work",
     description: "Test step that declares a Claude model (it calls none): user-local jobs of it wait for a Task Runner of the repo.",

@@ -126,7 +126,7 @@ const stageRows = (rows: (StageRow | undefined)[]): StageEventRow[] => rows.filt
 
 /**
  * Upserts verification rows (a new verification of a head clears the earlier note) and records each row's stage event, in one
- * `db.write`.
+ * `db.write`. A row written over an errored one counts that retry in `errors`.
  */
 export async function saveVerifications(db: Db, rows: SavedVerification[]): Promise<void> {
   if (rows.length === 0) return;
@@ -140,7 +140,11 @@ export async function saveVerifications(db: Db, rows: SavedVerification[]): Prom
       head_task_id: r.headTaskId, base_task_id: r.baseTaskId, state: r.state, summary: r.summary, note: r.note, inconclusive: 0, created_at: r.at, finished_at: r.finishedAt,
     }))))
       await q.run(q.k.insertInto("verifications").values(values).onConflict((oc) => oc.columns(["repo", "number", "head_sha"])
-        .doUpdateSet(kx.excluded(["base_sha", "kind", "reason", "plan", "model", "head_task_id", "base_task_id", "state", "summary", "note", "inconclusive", "created_at", "finished_at"]))));
+        .doUpdateSet((eb) => ({
+          ...kx.excluded(["base_sha", "kind", "reason", "plan", "model", "head_task_id", "base_task_id", "state", "summary", "note", "inconclusive", "created_at", "finished_at"])(eb),
+          // A run made over an errored verification is a retry of that error (src/core/rules.ts verifyRetryAt).
+          errors: eb.case().when("verifications.state", "=", "error").then(eb("verifications.errors", "+", 1)).else(eb.ref("verifications.errors")).end(),
+        }))));
     const stages = stageRows(list.map((r) => r.stage));
     if (stages.length) await addStageEvents(db, stages);
   });
@@ -180,14 +184,33 @@ export async function restartVerifications(db: Db, rows: { key: HeadRef; headTas
   });
 }
 
-/** Marks verifications stale. Returns the rows changed. */
-export async function markVerificationsStale(db: Db, keys: HeadRef[], _by?: string): Promise<number> {
+/**
+ * Stamps each errored verification among `keys` as run again at `at` (`errors` + 1, `finished_at`): a retry of the error that wrote no row
+ * of its own (no plan, no diff), so its backoff (src/core/rules.ts verifyRetryAt) starts again. Rows in another state are left alone.
+ */
+export async function restampVerifyErrors(db: Db, keys: HeadRef[], at: string): Promise<void> {
+  if (keys.length === 0) return;
+  const q = queryDb(db);
+  await db.write(async () => {
+    for (const chunk of kx.chunks(keys)) {
+      const rows = chunk.map(splitHead);
+      await q.run(q.k.updateTable("verifications").set((eb) => ({ finished_at: at, errors: eb("errors", "+", 1) })).where("state", "=", "error")
+        .where((eb) => kx.tupleIn(db, [eb.ref("repo"), eb.ref("number"), eb.ref("head_sha")], rows.map((r) => [r.repo, r.number, r.head]), ["text", "bigint", "text"])));
+    }
+  });
+}
+
+/**
+ * Marks verifications stale. Returns the rows changed. Marked by AutoCraft itself (no `by`: the diff's base changed), a head's count of
+ * runs again over errors starts over; a person's Verify again (`by`) keeps it, so it gives one more run.
+ */
+export async function markVerificationsStale(db: Db, keys: HeadRef[], by?: string): Promise<number> {
   if (keys.length === 0) return 0;
   const q = queryDb(db);
   let n = 0;
   for (const chunk of kx.chunks(keys)) {
     const rows = chunk.map(splitHead);
-    n += Number((await q.run(q.k.updateTable("verifications").set({ state: "stale" })
+    n += Number((await q.run(q.k.updateTable("verifications").set(by === undefined ? { state: "stale", errors: 0 } : { state: "stale" })
       .where((eb) => kx.tupleIn(db, [eb.ref("repo"), eb.ref("number"), eb.ref("head_sha")], rows.map((r) => [r.repo, r.number, r.head]), ["text", "bigint", "text"])))).changes);
   }
   return n;

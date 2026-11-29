@@ -4,6 +4,9 @@ import { newestConflictNote, type ConflictRun } from "../src/fixup/conflict.ts";
 import type { ConflictCandidate } from "../src/fixup/conflict-state.ts";
 import { withNote } from "../src/github/note.ts";
 import { conflictCommentCount, conflictCommentText } from "../src/fixup/template.ts";
+import { ownersOnly } from "./helpers/repos.ts";
+
+ownersOnly({ app: "storytold" });
 
 const c = { repo: "app", number: 7, base: "main" } as ConflictCandidate;
 const run = (pr: object | Error): ConflictRun => ({

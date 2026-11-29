@@ -20,6 +20,7 @@ import { FakeProvider } from "../src/dash/server/provider.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { like } from "../src/db/kx.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "visibility-test-"));
@@ -44,7 +45,7 @@ before(async () => {
   const now = new Date().toISOString();
   await db.run(db.k.deleteFrom("tracked_repos"));
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "open-app", pipeline: 1 }, { name: "vault", pipeline: 1 }]));
-  await db.run(db.k.insertInto("repos").values([{ name: "open-app", visibility: "public" }, { name: "vault", visibility: "internal" }]));
+  await putRepos(db, [{ name: "open-app", visibility: "public" }, { name: "vault", visibility: "internal" }]);
   const item = (repo: string, number: number, kind: string, state: string, title: string, body: string, head_oid: string | null, author: string, created_at: string, updated_at: string) =>
     db.run(db.k.insertInto("items").values({ repo, number, kind, state, title, body, head_oid, author, created_at, updated_at }));
   const review = (repo: string, number: number, head_oid: string, at: string) =>
@@ -194,7 +195,7 @@ describe("repo visibility", () => {
     await db.prepare("INSERT INTO audit (at, login, action, target) VALUES (?, 'boss', 'account-change', 'account:a')").run(new Date().toISOString());
     const all = await maint.get<{ total: number }>("/api/audit");
     const rows = await (await signedIn("boss")).get<{ total: number }>("/api/audit");
-    const hiddenRows = (await db.prepare("SELECT COUNT(*) AS n FROM audit WHERE action LIKE 'access-%' OR action LIKE 'account-%' OR action IN ('session-revoke', 'sign-in', 'sign-in-refused')").get() as { n: number }).n;
+    const hiddenRows = (await db.prepare("SELECT COUNT(*) AS n FROM audit WHERE action LIKE 'access-%' OR action LIKE 'account-%' OR action IN ('session-revoke', 'sign-in', 'sign-in-refused', 'home-owner', 'owners-explicit')").get() as { n: number }).n;
     assert.equal(rows.total - all.total, hiddenRows);
     assert.equal(await maint.status("/api/audit?action=account-change"), 400);
     assert.ok(!JSON.stringify(await maint.get("/api/audit?login=boss")).includes("account-change"));

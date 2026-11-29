@@ -76,7 +76,7 @@ export async function loadItemStamp(db: Db, scope: TraceScope, ref: { repo: stri
     loadItemDetail(db, key, ["item", "files", "checks", "read"]), loadPrBuildViews(db, [{ ref: key }]),
   ]));
   return [
-    ...trace, tracked.get(ref.repo)?.pipeline ?? null, (legs.get(key) ?? []).map((l) => [l.id, l.state, l.updated_at]), impl.get(key) ?? null,
+    ...trace, tracked.get(ref.repo)?.on ?? null, (legs.get(key) ?? []).map((l) => [l.id, l.state, l.updated_at]), impl.get(key) ?? null,
     [...screenshots.values()].map((s) => [s.headSha, s.state, s.verdict ?? "", s.held]), [jobs.count, jobs.newestId, jobs.states, [...jobs.positions.values()]],
     detail.item && [detail.item.title, detail.item.labels, detail.item.additions, detail.item.deletions, detail.item.url, detail.item.ci_state, detail.item.mergeable, detail.item.closing_issues],
     detail.checks && [detail.checks.head_oid, detail.checks.fetched_at, detail.checks.checks], detail.files.map((f) => [f.path, f.additions, f.deletions]), detail.read, detail.item?.kind === "pr" ? builds.get(key) ?? null : null,

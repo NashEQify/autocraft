@@ -91,7 +91,7 @@ export function decideWarm(i: WarmInputs): { use: WarmUse; why: null } | { use: 
 const gb = (b: number) => (b / 1e9).toFixed(1);
 
 /** The node's warm claim, read-only. */
-export const warmNodeVolume = (use: WarmUse) => ({ name: "warm-node", persistentVolumeClaim: { claimName: `craft-warm-${use.node}`, readOnly: true } });
+export const warmNodeVolume = (use: Pick<WarmUse, "node">) => ({ name: "warm-node", persistentVolumeClaim: { claimName: `craft-warm-${use.node}`, readOnly: true } });
 /** Optional: without the ConfigMap the pod still starts, and warm-copy starts cold. */
 export const warmVerifyVolume = () => ({ name: "warm-copy-verify", configMap: { name: WARM_VERIFY_CONFIGMAP, items: [{ key: "public.pem", path: "public.pem" }], optional: true } });
 

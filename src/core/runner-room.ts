@@ -7,6 +7,8 @@
 import type { ItemRef } from "../../web/src/api/types.ts";
 import { loadNotices, recordNotices, type NewChatMessage } from "../data/chat/index.ts";
 import { loadEvents, loadPrWorkflows } from "../data/workflow/index.ts";
+import { loadItemStatusRows } from "../data/planner/index.ts";
+import { TAKERS } from "./status/derive.ts";
 import type { Db } from "../db/index.ts";
 import { envVar } from "../env.ts";
 import { STATUS_FRESH_MS } from "../remote/helpers.ts";
@@ -97,15 +99,29 @@ export const connectUrl = (): string => `${envVar("BASE_URL")?.replace(/\/+$/, "
 /** What a notice is posted for, once per workflow: why no runner can take its work, with the tier for `tier`. */
 const reasonOf = (room: Extract<RunnerRoom, { can: false }>): string => (room.why === "tier" ? `tier:${room.tier ?? ""}` : room.why);
 
-/** A stalled call as stallNotices reads it (the sweep's queued call). */
-export type StalledCall = { prompt_id: string; repos: readonly string[]; refs: readonly ItemRef[]; step: string; tier: Tier; /** The user a bound call (an implementation) runs for. */ forLogin: string | null };
+/** A stalled call as stallNotices reads it (the sweep's queued call, or the queued work of an item no Task Runner may take). */
+export type StalledCall = { prompt_id: string; repos: readonly string[]; refs: readonly ItemRef[]; step: string; tier?: Tier; /** The user a bound call (an implementation) runs for. */ forLogin: string | null };
+
+/** How often a notice of the same reason is posted again on a workflow while its work still cannot run. */
+export const NOTICE_EVERY_MS = 24 * 60 * 60_000;
+
+/**
+ * The queued work of items no Task Runner may take, as stallNotices reads it: each item whose state row (src/core/status/derive.ts) is
+ * queued for the takers, with the step whose calls it would place. Such work is a job that does not start (src/runner/runner.ts startJobs)
+ * or one the planner does not propose, so no call of it reaches the sweep.
+ */
+export async function queuedStalls(db: Db): Promise<StalledCall[]> {
+  const rows = await loadItemStatusRows(db, { states: ["queued"] });
+  return rows.flatMap((r) => (r.holder?.startsWith(TAKERS)
+    ? [{ prompt_id: "", repos: [r.repo], refs: [{ repo: r.repo, number: r.number }], step: r.holder.slice(TAKERS.length), forLogin: null }] : []));
+}
 
 /**
  * For calls no Task Runner can take (src/remote/takers.ts sweepTakers), the Task Runner line (runnerLine) in the chat of each live workflow
  * the calls work for, named by their role in the work (others read it too): the person a bound call runs for; else the first of the people
  * whose runners alone may take it, none of which can claim (src/remote/takers.ts waitingOnIn); else the person who approved the work, else
- * the one who started it. Once per workflow and reason, and not when the latest command on the item was answered with the same line. Work
- * only the automatic merge rule started tells nobody. Returns the number of notices written.
+ * the one who started it. At most once a day per workflow and reason (NOTICE_EVERY_MS), and not when the latest command on the item was
+ * answered with the same line. Work only the automatic merge rule started tells nobody. Returns the number of notices written.
  */
 export async function stallNotices(db: Db, v: RemoteView, calls: readonly StalledCall[]): Promise<number> {
   const refs = [...new Map(calls.flatMap((c) => c.refs).map((r) => [`${r.repo}#${r.number}`, r])).values()];
@@ -126,17 +142,16 @@ export async function stallNotices(db: Db, v: RemoteView, calls: readonly Stalle
     const starter = wf.startedBy !== RULE_STARTER ? wf.startedBy : null;
     if (!approver && !starter) continue;
     const person = call.forLogin ?? waitingOnIn(v, call)[0]?.login ?? approver ?? starter!;
-    const same = (l: string | null): boolean => l !== null && l.toLowerCase() === person.toLowerCase();
-    const whose = same(starter) ? "starter" : same(approver) ? "approver" : "taker";
+    const whose = startedOf(v).roleOf(person, { refs: call.refs, repos: call.repos, step: call.step }) ?? "taker";
     const repo = call.repos[0] ?? wf.repo;
-    const room = runnerRoomIn(v, { repo, login: person, tier: call.tier, step: call.step, promptId: call.prompt_id, refs: call.refs, started: true, ...(call.forLogin && { bound: true as const }) });
+    const room = runnerRoomIn(v, { repo, login: person, ...(call.tier && { tier: call.tier }), step: call.step, promptId: call.prompt_id, refs: call.refs, started: true, ...(call.forLogin && { bound: true as const }) });
     if (room.can) continue;
     const reason = reasonOf(room);
-    if (sent.get(id)?.some((n) => n.reason === reason)) continue;
+    if (sent.get(id)?.some((n) => n.reason === reason && Date.parse(n.at) > v.now - NOTICE_EVERY_MS)) continue;
     const line = runnerLine(room, repo, connect, undefined, whose);
     const told = runnerLine(room, repo, connect);
     if (!line || (told && events.get(`${wf.repo}#${wf.number}`)?.at(-1)?.line?.includes(told))) continue;
-    out.push({ repo: wf.repo, number: wf.number, author: CHAT_AUTHOR, via: "autocraft", kind: "notice", body: line, payload: { workflowId: id, reason }, workflowId: id });
+    out.push({ repo: wf.repo, number: wf.number, author: CHAT_AUTHOR, via: "autocraft", kind: "notice", body: line, payload: { workflowId: id, reason, day: new Date(v.now).toISOString().slice(0, 10) }, workflowId: id });
   }
   return await recordNotices(db, out);
 }

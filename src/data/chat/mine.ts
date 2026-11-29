@@ -53,3 +53,12 @@ export async function loadLastEntries(db: Db, refs: readonly Ref[]): Promise<Map
   for (const r of rows) out.set(`${r.repo}#${Number(r.number)}`, { by: r.author, kind: r.kind, body: r.body, at: r.at });
   return out;
 }
+
+/** The items whose conversation `login` wrote in (a `said` message), as `repo#number`. One statement, on chat_messages_author_nocase. */
+export async function loadSaidRefs(db: Db, login: string): Promise<Set<Ref>> {
+  const q = queryDb(db);
+  const k = q.k as any;
+  const rows = await q.all(k.selectFrom("main.chat_messages as m").innerJoin("main.chat_conversations as c", "c.id", "m.conversation_id").select(["c.repo", "c.number"]).distinct()
+    .where("m.kind", "=", "said").where("c.repo", "is not", null).where((eb: any) => kx.nocaseEq(db, "m.author", eb.val(login))), { label: "chat.loadSaidRefs" }) as { repo: string; number: number | string }[];
+  return new Set(rows.map((r) => `${r.repo}#${Number(r.number)}` as Ref));
+}

@@ -38,6 +38,28 @@ export const WORKSPACE_STATES = ["requested", "starting", "seeding", "ready", "p
 export type WorkspaceStateName = (typeof WORKSPACE_STATES)[number];
 export const LIVE_STATES: WorkspaceStateName[] = ["requested", "starting", "seeding", "ready", "parked"];
 export const POD_STATES: WorkspaceStateName[] = ["starting", "seeding", "ready"];
+/**
+ * The owner prefix of the workspaces of security fix sessions (`<prefix> <session id>`). Such a workspace holds a private fix: the
+ * dashboard lists it under its repo's security pseudo repo, so only those who may read the repo's security findings see it.
+ */
+export const SECURITY_WORKSPACE_OWNER = "security fix session";
+export const isSecurityWorkspace = (w: { owner: string | null }): boolean => w.owner?.startsWith(`${SECURITY_WORKSPACE_OWNER} `) === true;
+/** The owner prefix of the workspaces of PR fix sessions (`<prefix> <session id>`). */
+export const FIX_SESSION_WORKSPACE_OWNER = "fix session";
+/** A PR fix session's workspace: the work its steps keep is stored with them, so its volume is only a warm cache. */
+export const isPrFixSessionWorkspace = (w: { owner: string | null }): boolean => w.owner?.startsWith(`${FIX_SESSION_WORKSPACE_OWNER} `) === true;
+/** The owner prefix of a review's own workspace (`<prefix> <job id, or - and a nonce> <repo>#<n>`, src/fixsession/review.ts). */
+export const REVIEW_WORKSPACE_OWNER = "review";
+/**
+ * A review workspace's owner: the job that made it, or outside a job `-` and `nonce` (one per review, so two reviews of one PR
+ * from the command line each keep their own), and the PR it reviews.
+ */
+export const reviewWorkspaceOwner = (jobId: number | null, ref: string, nonce: string): string => `${REVIEW_WORKSPACE_OWNER} ${jobId ?? `-${nonce}`} ${ref}`;
+/** The job of a review's workspace: its id, null when made outside a job, undefined when the workspace is not a review's. */
+export function reviewWorkspaceJob(w: { owner: string | null }): number | null | undefined {
+  const m = /^review (\d+|-[0-9a-f]*) \S+$/.exec(w.owner ?? "");
+  return m ? (m[1]!.startsWith("-") ? null : Number(m[1])) : undefined;
+}
 
 export type TaskState = "queued" | "claimed" | "running" | "done" | "failed" | "cancelled" | "lost";
 export type Warm = { key: string; role: "use" | "build" };
@@ -132,6 +154,8 @@ export type RepoSizing = {
   /** The history size, also when another source wins; null below the minimum of measured builds. */
   history: (StepMemory & { builds: number }) | null;
   warmTarget: WarmTarget; warmSource: WarmSource; autoWarmTarget: WarmTarget; warmBytes: number | null; updatedAt: string | null; reason: string | null;
+  /** Whether the build nodes reflink a warm copy into a pod's volume (loadWarmReflink). */
+  reflink: boolean;
 };
 /** One kind of change per row: `memory` (`memorySource` "oom" is a floor and is not audited), `warmTarget` (null: automatic), `reset` (memory back to automatic) or `clear` (the row removed). */
 export type SizePatch = { repo: string; memory?: StepMemory; memorySource?: "operator" | "oom"; warmTarget?: WarmTarget | null; reset?: boolean; clear?: boolean; reason?: string };
@@ -173,7 +197,7 @@ export type CallPage = { rows: CallListRow[]; more: boolean };
 export type SessionSource = { ids: number[] } | { workspaceIds: number[] } | { remoteCallId: number } | { jobId: number };
 export type SweptSession = { id: number; workspaceId: number | null; keep: boolean; jobId: number | null; jobState: string | null; error: string | null };
 export type WorkspaceQuery = { state: "live" | "all"; cursor?: string; limit: number };
-export type WorkspaceListRow = { id: number; repo: string; base_sha: string; app: string | null; state: string; state_at: string; node: string | null; warm: string | null; created_at: string; ended_at: string | null };
+export type WorkspaceListRow = { id: number; repo: string; base_sha: string; app: string | null; state: string; state_at: string; node: string | null; warm: string | null; owner: string | null; created_at: string; ended_at: string | null };
 export type WorkspaceListPage = { rows: WorkspaceListRow[]; next: string | null };
 export type CacheTaskRow = { id: number; repo: string; state: string; summary: string | null; head_sha: string; ended_at: string | null; sandbox_env: string | null; warm_image: string | null };
 /** The database half of the Caches page (the caller adds coverage and builds the node view). `bytes` is keyed by warm key, the rest by repo. */

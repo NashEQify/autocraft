@@ -3,7 +3,7 @@ import { Fragment, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { ArrowLeftIcon, CaretRightIcon } from "@phosphor-icons/react";
 import { t } from "../../../../src/i18n/index.ts";
-import { COMMANDS, CONTROLS, ENTRY_LABEL, WEIGHT_HELP, type CommandDef } from "../../../../src/workflow/vocab.ts";
+import { COMMANDS, CONTROLS, ENTRY_LABEL, HELP_COMMANDS, WEIGHT_HELP, type HelpCommand } from "../../../../src/workflow/vocab.ts";
 import { blockerLabel, stepLabel, stepsFor, type StepName } from "../../../../src/workflow/status.ts";
 import type { Blocker } from "../../../../src/workflow/types.ts";
 import type { ViewProps } from "../../registry/types";
@@ -18,10 +18,12 @@ function useMention(): string {
   return data?.mention ?? "app";
 }
 
-const MAIN = COMMANDS.filter((c) => !c.more);
-const MORE = COMMANDS.filter((c) => c.more);
-const BLOCKERS: Blocker[] = ["major-finding", "author-commits", "failed-twice", "beyond-agreed", "outside-purpose"];
+const MAIN = HELP_COMMANDS.filter((c) => !c.more);
+const MORE = HELP_COMMANDS.filter((c) => c.more);
+const BLOCKERS: Blocker[] = ["failed-twice", "author-commits"];
 const ITEM = "photocraft#803";
+/** Commands whose example ends in the person's own words: an item written after them would be part of the words, so it goes after a colon. */
+const FREE_WORDS: ReadonlySet<string> = new Set(["fix", "ask-author"]);
 
 /** Phrasings the parser reads, with the command each one runs. */
 const WORKS: [string, () => string][] = [
@@ -30,7 +32,9 @@ const WORKS: [string, () => string][] = [
   ["drop the second one", () => "drop 2"],
   ["merge once CI is green", () => t("merge; it only merges on green CI anyway")],
   ["close, it's a dupe of #12", () => "close as duplicate of #12"],
-  ["fix the UV seam normals, then merge", () => t("a fix-up that does what the words say, then the merge")],
+  ["fix the UV seam normals and add a test for empty meshes", () => t("does what the words say, then merges on green CI")],
+  ["fix the UV seam normals but don't merge", () => t("does what the words say, then comes back to you")],
+  ["implement: store the setting per document", () => t("implements the issue with your words as instructions, then merges")],
 ];
 /** Phrasings that run nothing, with why. */
 const NOT_RUN: [string, () => string][] = [
@@ -40,7 +44,8 @@ const NOT_RUN: [string, () => string][] = [
 ];
 
 const PAGES = [
-  { id: "start", title: () => t("Getting started") },
+  { id: "tutorial", title: () => t("Get started") },
+  { id: "start", title: () => t("Overview") },
   { id: "commands", title: () => t("Commands") },
   { id: "after", title: () => t("After a command") },
   { id: "workflows", title: () => t("Workflows") },
@@ -120,16 +125,18 @@ function Start() {
             {t("Reply to a message with")} <Code>@AutoCraft status</Code> {t("for the status of the items it names, or name items after it; anyone may ask.")}
           </li>
           <li>{t("Your agent: the AutoCraft tools take the same words.")}</li>
-          <li>{t("This app: the chat on an item's page, or Command on Items.")}</li>
+          <li>{t("This app: the chat on an item's page, or the command bar on Items after ticking items.")}</li>
         </ul>
       </Part>
     </Page>
   );
 }
 
-function Surfaces({ c }: { c: CommandDef }) {
+function Surfaces({ c }: { c: HelpCommand }) {
   const mention = useMention();
   const dt = "text-ink/70";
+  // ask is answered on GitHub, on Discord and in the item's chat; on Discord the item comes first, as the question runs to the end.
+  const ask = c.word === "ask";
   return (
     <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm">
       <dt className={dt}>GitHub</dt>
@@ -138,10 +145,14 @@ function Surfaces({ c }: { c: CommandDef }) {
       </dd>
       <dt className={dt}>Discord</dt>
       <dd className="min-w-0 break-words">
-        <Code>{`@AutoCraft ${c.example} ${ITEM}`}</Code>
+        <Code>{ask ? `@AutoCraft ask ${ITEM} ${c.example.replace(/^ask\s+/, "")}` : FREE_WORDS.has(c.word) ? `@AutoCraft ${c.example}: ${ITEM}` : `@AutoCraft ${c.example} ${ITEM}`}</Code>
       </dd>
-      <dt className={dt}>{t("Agent")}</dt>
-      <dd className="min-w-0 break-words">“{`${c.example}: ${ITEM}`}”</dd>
+      {!ask && (
+        <>
+          <dt className={dt}>{t("Agent")}</dt>
+          <dd className="min-w-0 break-words">“{`${c.example}: ${ITEM}`}”</dd>
+        </>
+      )}
       <dt className={dt}>{t("App")}</dt>
       <dd className="min-w-0 break-words">{t("{word} in the item's chat", { word: c.example })}</dd>
     </dl>
@@ -202,7 +213,7 @@ function Commands() {
       </Part>
       <Part title={t("Combining")}>
         <p>
-          <Code>fix-up and merge</Code>, <Code>implement and merge</Code>, <Code>fix 1, drop 2, then merge</Code>, <Code>fix the export normals, then merge</Code>.
+          <Code>fix-up and merge</Code>, <Code>implement and merge</Code>, <Code>fix 1, drop 2, then merge</Code>, <Code>fix the export normals, then merge</Code>, <Code>review and fix the export normals</Code>.
         </p>
       </Part>
       <Part title={t("Writing normally")}>
@@ -217,7 +228,7 @@ function Commands() {
           ))}
         </ul>
         <p>
-          <Code>land it</Code>, <Code>park it</Code>, <Code>carry on</Code> {t("mean merge, backlog and resume.")}
+          <Code>land it</Code>, <Code>park it</Code>, <Code>carry on</Code>, <Code>ask the author</Code> {t("mean merge, backlog, resume and ask author.")}
         </p>
         <p>{t("These don't run:")}</p>
         <ul className="flex flex-col gap-2">
@@ -233,7 +244,10 @@ function Commands() {
       </Part>
       <Part title={t("Several items")}>
         <p>
-          {t("On Discord, in an agent and in this app, write them inline:")} <Code>merge photocraft#803 photocraft#19</Code>, {t("or as a list after a colon:")} <Code>merge, urgent: photocraft#803 #19</Code>. {t("A bare number takes the repo before it. Each item gets its own answer line. A GitHub comment acts only on the item it is written on.")}
+          {t("On Discord and in an agent, write them inline:")} <Code>merge photocraft#803 photocraft#19</Code>, {t("or as a list after a colon:")} <Code>merge, urgent: photocraft#803 #19</Code>. {t("A bare number takes the repo before it. Each item gets its own answer line. A GitHub comment acts only on the item it is written on.")}
+        </p>
+        <p>
+          {t("In this app, tick the items on Items, or paste text with refs or links into its search box to list exactly those items and tick them with Select all, then write only the command's words in the command bar:")} <Code>review and merge</Code>.
         </p>
       </Part>
       <Part title={t("More commands")}>
@@ -275,10 +289,13 @@ function After() {
       </Part>
       <Part title={t("When AutoCraft asks you")}>
         <p>{t("AutoCraft asks one question with one recommendation, in the item's chat, with the findings numbered. It asks whoever started the item and whoever approved its merge; anyone with write access may answer.")}</p>
-        <MessageSample tone="asks">{t("Recommendation: Fix 1 and 2, then merge. Reply yes to fix 1 and 2, then merge (after the pre-merge check and green CI).")}</MessageSample>
+        <MessageSample tone="asks">{t("Recommendation: Fix 1 and 2, then merge. Reply to go ahead: fix 1 and 2, then merge (after the pre-merge check and green CI).")}</MessageSample>
         <ul className="flex list-disc flex-col gap-1 pl-5">
           <li>
-            <Code>yes</Code>, <Code>lgtm</Code>, <Code>go</Code>: {t("runs the recommendation. If it ends in a merge, the yes also approves the merge.")}
+            <Code>yes</Code>, <Code>lgtm</Code>, <Code>proceed</Code>, <Code>go ahead</Code>: {t("runs the recommendation. If it ends in a merge, the answer also approves the merge.")}
+          </li>
+          <li>
+            <Code>merge</Code>: {t("runs the recommendation, whatever it fixes first, then merges.")}
           </li>
           <li>
             {t("Or say what you want instead:")} <Code>fix 1, drop 2, then merge</Code>, <Code>fix the export normals, then merge</Code>, <Code>review</Code>, <Code>close</Code>, <Code>hold</Code>.
@@ -296,11 +313,12 @@ function After() {
       <Part title={t("Merge approval")}>
         <ul className="flex list-disc flex-col gap-1 pl-5">
           <li>
-            <Code>merge</Code> {t("approves, alone or with a start command. So does a yes to a recommendation that ends in a merge.")}
+            <Code>merge</Code> {t("asks AutoCraft to get the item merged, alone or with a start command. So does a yes to a recommendation that ends in a merge.")}
           </li>
           <li>{t("An approved item merges when its steps are done, the pre-merge check is clean and CI is green, in the approver's name.")}</li>
+          <li>{t("AutoCraft makes every fix the merge needs: what the review finds, a hold or close of the review, the pre-merge check's defects, a failed verification, red CI and conflicts. Findings that don't block the merge go to a follow-up issue.")}</li>
           <li>{t("The approval stays through AutoCraft's own fixes and through a hold. It ends with backlog or close, and when the approver loses write access.")}</li>
-          <li>{t("An approved item still comes back at a blocker:")}</li>
+          <li>{t("An approved item comes back only where AutoCraft cannot get to the merge:")}</li>
         </ul>
         <ol className="list-decimal pl-6 text-sm">
           {BLOCKERS.map((b) => (
@@ -345,7 +363,11 @@ function flows(): { title: string; note?: string; rows: FlowRow[] }[] {
     { when: t("Not approved"), text: t("one recommendation"), kind: "asks" },
   ];
   return [
-    { title: t(ENTRY_LABEL.review), rows: [{ text: "review", kind: "you" }, { text: t("Model review of the pull request") }, ends(t("Fix the findings, review again, merge"))] },
+    {
+      title: t(ENTRY_LABEL.review),
+      note: t("A review that finds the pull request incomplete or wrong asks its author at once, with the findings, and waits for their push; one that asks whether the change is wanted at all comes to you first."),
+      rows: [{ text: "review", kind: "you" }, { text: t("Model review of the pull request") }, ends(t("Fix the findings, review again, merge"))],
+    },
     {
       title: t("Review (issues)"),
       note: t("The review reads the issue and the code, posts one comment, and recommends one next step."),

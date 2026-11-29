@@ -4,13 +4,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { writePlanCache } from "../src/core/plan-cache.ts";
-import { setStatusApproval } from "../src/prstatus/approval.ts";
-import { MARKER, onlyWaitFlip, runPrStatus } from "../src/prstatus/index.ts";
+import { MARKER, isNext, onlyWaitFlip, runPrStatus, withoutPosition } from "../src/prstatus/index.ts";
 import type { Exec } from "../src/fixup/git.ts";
 import type { Querier } from "../src/mirror.ts";
 import { runCommand } from "../src/workflow/apply.ts";
 import { parse } from "../src/workflow/parse.ts";
 import { OPERATOR, world } from "./world-db.ts";
+import { setRepoSwitches } from "../src/data/control/index.ts";
 
 test("one status comment per PR: posted in the queue, edited in a batch and after the merge, also when its record was lost", async () => {
   const w = await (await (await (await (await world()).repo()).pr(1)).review(1)).verified(1);
@@ -39,9 +39,10 @@ test("one status comment per PR: posted in the queue, edited in a batch and afte
     } };
     const run = async () => await runPrStatus(db, { repo: "app", by: "pipeline", runId: "t", limit: 10, exec, querier, base: "https://dash.example" });
 
-    assert.deepEqual((await run()).posted, [], "the switch is off by default");
+    await setRepoSwitches(db, [{ repo: "app", on: false }], OPERATOR);
+    assert.deepEqual((await run()).posted, [], "nothing is posted while the repo is off");
     assert.equal(calls.length, 0);
-    await setStatusApproval(db, OPERATOR, "app", true);
+    await setRepoSwitches(db, [{ repo: "app", on: true }], OPERATOR);
 
     // PR 2 is not past triage: it gets no comment. PR 1 is ready to merge.
     const queued = await run();
@@ -63,10 +64,13 @@ test("one status comment per PR: posted in the queue, edited in a batch and afte
     assert.ok(calls.at(-1)!.args.includes("PATCH") && calls.at(-1)!.args.some((a) => a.endsWith("/issues/comments/1001")), "the same comment is edited");
     assert.match(onGitHub(), /Status:\*\* In the merge queue: checked in merge batch #50/);
 
-    // The repo's Pipeline is switched off before the merge: the posted comment still gets its last edit.
-    await db.prepare("UPDATE tracked_repos SET pipeline = 0 WHERE name = 'app'").run();
+    // The repo is switched off before the merge: the posted comment gets its last edit once it is on again, not before.
+    await setRepoSwitches(db, [{ repo: "app", on: false }], OPERATOR);
     await db.prepare("UPDATE items SET state = 'MERGED' WHERE repo = 'app' AND number = 1").run();
     await db.prepare("UPDATE merge_batches SET state = 'merged' WHERE id = 7").run();
+    await replan();
+    assert.deepEqual((await run()).edited, [], "no edit while the repo is off");
+    await setRepoSwitches(db, [{ repo: "app", on: true }], OPERATOR);
     await replan();
     const merged = await run();
     assert.deepEqual([merged.posted, merged.edited], [[], ["app#1"]]);
@@ -85,7 +89,7 @@ test("an item nobody started: its hold's comment shows no steps, and says once t
     await w.issue(7);
     await w.db.prepare("UPDATE items SET url = 'https://github.com/o/app/issues/' || number WHERE repo = 'app'").run();
     await w.db.prepare("INSERT INTO settings (key, value) VALUES ('pipeline_login', 'pipeline-bot') ON CONFLICT (key) DO UPDATE SET value = excluded.value").run();
-    await setStatusApproval(w.db, OPERATOR, "app", true);
+    await setRepoSwitches(w.db, [{ repo: "app", on: true }], OPERATOR);
     const bodies: string[] = [];
     const exec: Exec = async (_cmd, _args, opts) => { bodies.push(opts?.input ?? ""); return { code: 0, stdout: "https://github.com/o/app/issues/7#issuecomment-1001\n", stderr: "" }; };
     const querier: Querier = { spent: 0, remaining: 5000, query: async () => ({ repository: { issue: { comments: { pageInfo: { hasPreviousPage: false, startCursor: null }, nodes: [] } } } }) as never };
@@ -121,4 +125,15 @@ test("a head line flipping between Running and waiting for a Task Runner is not 
   assert.equal(onlyWaitFlip(named, run), false);
   assert.equal(onlyWaitFlip(run, run.replace("(running)", "(done)")), false);
   assert.equal(onlyWaitFlip(wait, "**Held by ann, 10:00 UTC**\n\n1. review (done)\n2. merge (running)"), false);
+  assert.equal(onlyWaitFlip(run, "**Queued: the merge**\n\n1. review (done)\n2. merge (running)"), true, "a job of the step that waits to start");
+});
+
+test("a status comment is not edited when only its place in line changed", () => {
+  const at = (n: number, head = "Waiting to merge") => `**${head}**\n\n#${n} in line\n\nParts:\n- **1** a`;
+  assert.equal(withoutPosition(at(7)), withoutPosition(at(6)));
+  assert.equal(withoutPosition("In the merge queue, next in line"), withoutPosition("In the merge queue, #3 in line"));
+  assert.notEqual(withoutPosition(at(7)), withoutPosition(at(7, "Fix-up in progress")));
+  assert.equal(isNext("In the merge queue, next in line"), true);
+  assert.equal(isNext(at(1)), true);
+  assert.equal(isNext(at(2)), false);
 });

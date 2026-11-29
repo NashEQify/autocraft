@@ -51,10 +51,12 @@ function fakeClient(nodes: unknown[], issueCount = nodes.length, failAfter = Inf
 async function scratch() {
   const dir = mkdtempSync(join(SCRATCH, "fastsync-"));
   const db = await connectDb(join(dir, "m.db"));
+  // Only a and b are tracked and known: none of the new database's seeded repos.
   await db.run(db.k.deleteFrom("tracked_repos"));
+  await db.run(db.k.deleteFrom("repos"));
   await db.run(db.k.insertInto("tracked_repos").values(["a", "b"].map((name) => ({ name, added_by: "t", added_at: "x", pipeline: 1 }))));
   const seen = "2026-11-02T09:00:00Z";
-  await db.run(db.k.insertInto("repos").values(["a", "b"].map((name) => ({ name, synced_at: seen, high_water: seen, reconciled_at: seen }))));
+  await putRepos(db, ["a", "b"].map((name) => ({ name, synced_at: seen, high_water: seen, reconciled_at: seen })));
   await saveSyncState(db, { org_high_water: "2026-11-02T09:30:00Z", repos_refreshed_at: "2999-01-01T00:00:00Z", search_catchup_at: "2999-01-01T00:00:00Z" });
   return { dir, db };
 }
@@ -214,6 +216,7 @@ test("search results GitHub refuses for lack of access are dropped; other errors
 import { tmpdir } from "node:os";
 import { saveChecks, type PrChecks } from "../src/review/checks.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 test("saveChecks keeps a known mergeable at the same head and replaces it at a new head", async () => {
   const db = await connectDb(join(mkdtempSync(join(tmpdir(), "mergeable-")), "t.db"));
@@ -231,6 +234,7 @@ test("saveChecks keeps a known mergeable at the same head and replaces it at a n
 test("saveChecks of many PRs records waiting runs, settles pushes and follows unknown merge states, and the reread marks a PR stuck", async () => {
   const { rereadUnknown, unknownOf, READS_BEFORE_REQUEST } = await import("../src/merge/mergeable.ts");
   const db = await connectDb(join(mkdtempSync(join(tmpdir(), "checks-many-")), "t.db"));
+  await putRepos(db, { name: "app" });
   const at = "2026-11-01T00:00:00Z";
   const prs = Array.from({ length: 30 }, (_, i) => i + 1);
   for (const n of prs) await db.run(db.k.insertInto("items").values({ repo: "app", number: n, kind: "pr", state: n === 30 ? "CLOSED" : "OPEN", title: "t", author: "a", head_oid: `h${n}`, created_at: at, updated_at: at }));
@@ -277,6 +281,7 @@ test("the open-PR references follow an edit of the PR's text, from sync and from
   const { writeItemNode } = await import("../src/mirror.ts");
   const { issuesWithOpenPr } = await import("../src/core/open-prs.ts");
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "refs-")), "m.db"));
+  await putRepos(db, { name: "a" });
   const pr = (body: string) => ({
     __typename: "PullRequest", repository: { name: "a", owner: { login: "storytold" } }, number: 7, title: "Change", body, url: "https://github.com/storytold/a/pull/7",
     author: { __typename: "User", login: "x", databaseId: 1 }, authorAssociation: "NONE", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-11-02T10:00:00Z", closedAt: null, state: "OPEN",

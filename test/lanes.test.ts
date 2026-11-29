@@ -12,7 +12,7 @@ import { selectFixups } from "../src/fixup/select.ts";
 import { runBatches } from "../src/merge/batch.ts";
 import { runUnassign } from "../src/unassign/index.ts";
 import { resumeTrips } from "../src/data/control/index.ts";
-import { setApproval } from "../src/labels/approval.ts";
+import { setRepoSwitches } from "../src/data/control/index.ts";
 import { detectAutopilot, LANE_KINDS, LANES, planDue, type PlanCtx } from "../src/runner/autopilot.ts";
 import { factsOf, prng, randomPrRows, rnd } from "./random-pr.ts";
 import { reportingTaskRunner } from "./fake-runner.ts";
@@ -107,18 +107,18 @@ describe("a tripped stage pushes and merges nothing and still does what writes n
   });
 });
 
-test("a label in a repo not approved for labels is neither proposed nor selected", async () => {
-  const w = await (await (await world()).repo()).issue(1, { label: "bugfix" });
+test("a label of an item nobody started, in a repo whose automatic work is off, is neither proposed nor selected", async () => {
+  const w = await (await (await world()).repo(false)).issue(1, { label: "bugfix" });
   try {
     const due = async () => [(await plannedItems(w.db, "label", { repo: "app" })).length, (await proposed(w, "labels")).length];
     assert.deepEqual(await due(), [0, 0]);
-    assert.equal((await plannedItems(w.db, "label", { repo: "app", refused: true })).length, 1, "it is planned");
-    await setApproval(w.db, "op", "app", true);
+    assert.equal((await plannedItems(w.db, "label", { repo: "app", refused: true })).length, 0, "nothing is planned for it while the repo is off");
+    await setRepoSwitches(w.db, [{ repo: "app", on: true }], "op");
     assert.deepEqual(await due(), [1, 1]);
   } finally { w.close(); }
 });
 
-test("once a Pipeline-off repo's last workflow ends, our assignment is released and its batch is closed; nothing else runs there", async () => {
+test("once the last workflow of a repo whose automatic work is off ends, our assignment is released and its batch is closed; nothing else runs there", async () => {
   const w = await (await world()).repo();
   try {
     for (const n of [1, 2]) await (await (await (await w.pr(n)).review(n)).verified(n)).premerge(n, "clean");
@@ -139,7 +139,7 @@ test("once a Pipeline-off repo's last workflow ends, our assignment is released 
     assert.deepEqual([r.superseded.length, r.started, r.published, r.merged], [1, [], [], []]);
     assert.deepEqual(await batch(), [["superseded", 900]]);
     const said = String((await w.rows("SELECT details FROM audit WHERE action = 'batch-pr-close'"))[0]!.details);
-    assert.ok(/pipeline is off, so #1, #2 wait until someone starts them/.test(said) && !/rebuilt/.test(said), said);
+    assert.ok(/Automatic work is off for the repo, so #1, #2 wait until someone starts them/.test(said) && !/rebuilt/.test(said), said);
     assert.deepEqual((await runUnassign(w.db, { repo: "app", by: "pipeline", runId: "t", querier: w.gh.querier, exec: async () => ({ code: 0, stdout: JSON.stringify({ login: "bot", id: 9, node_id: "NB" }), stderr: "" }) })).unassigned, ["app#1"]);
     assert.deepEqual((await w.rows("SELECT action, target FROM audit WHERE action IN ('batch-pr-close', 'unassign', 'merge', 'batch-merge') ORDER BY action")).map((x) => `${x.action} ${x.target}`), ["batch-pr-close app#900", "unassign app#1"]);
     assert.ok(!(await steps()).includes("merge"));

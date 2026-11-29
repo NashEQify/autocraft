@@ -7,7 +7,7 @@ import { isBotCommand, isBotLogin } from "./bots.ts";
 import { BLOCKED_EXPIRES_MS, activeFrom, loadBlockerReads, type BlockerReads } from "./blockers.ts";
 import type { Querier } from "../mirror.ts";
 import { FORMAL_REVIEWS, recordGate, recordGateFailure, type ReviewFact } from "../merge/changes-requested.ts";
-import { ENTRY_LIMIT, TOTAL_LIMIT, type DiscussionEntry } from "./parse.ts";
+import { ENTRY_LIMIT, MAINT_ENTRY_LIMIT, MUST_LIMIT, TOTAL_LIMIT, type DiscussionEntry } from "./parse.ts";
 import { ownerOf } from "../owners.ts";
 import type { Exec } from "../fixup/git.ts";
 import { pipelineMe, setPipelineLogin } from "../github/pipeline-account.ts";
@@ -43,6 +43,16 @@ export function cleanBody(s: string | null | undefined): string {
 }
 
 const clip = (s: string, n: number): string => (s.length > n ? `${s.slice(0, n)} [cut]` : s);
+/** The mark between the start and the end of a maintainer's entry that was too long to show whole. */
+const MIDDLE_CUT = "[middle left out for length]";
+/** A maintainer's text kept whole up to `n` characters; a longer one keeps its start and its end, where the request and the conclusion usually are. */
+const clipEnds = (s: string, n: number): string => {
+  if (s.length <= n) return s;
+  const half = Math.max(0, Math.floor((n - MIDDLE_CUT.length - 2) / 2));
+  return `${s.slice(0, half)} ${MIDDLE_CUT} ${s.slice(s.length - half)}`;
+};
+/** A maintainer's entry: whole up to MAINT_ENTRY_LIMIT, else its start and end. */
+const maintClip = (s: string): string => clipEnds(s, MAINT_ENTRY_LIMIT);
 const sec = (t: string): string => t.slice(0, 19);
 
 export async function pipelineLogin(db: Db): Promise<string> {
@@ -103,7 +113,7 @@ async function mirrorDiscussion(db: Db, repo: string, number: number): Promise<{
     const body = cleanBody(r.body);
     if (!body) continue;
     if (r.maint) maint.add(entries.length);
-    entries.push({ kind: r.kind === "review" ? "review" : "comment", author: r.author, at: r.created_at, ...(r.kind === "review" ? { state: r.review_state } : {}), body: clip(body, ENTRY_LIMIT) });
+    entries.push({ kind: r.kind === "review" ? "review" : "comment", author: r.author, at: r.created_at, ...(r.kind === "review" ? { state: r.review_state } : {}), body: r.maint ? maintClip(body) : clip(body, ENTRY_LIMIT) });
   }
   return { entries, hash: discussionHash(rows.filter((r) => r.counted)), maint };
 }
@@ -158,8 +168,9 @@ export async function liveDiscussion(q: Querier, db: Db, repo: string, number: n
   const take = (kind: "comment" | "review", n: Node) => {
     if (mine(n.author, n.id)) return;
     const body = cleanBody(n.body);
-    if (body && otherMaint(n.author?.login, n.authorAssociation)) { maint.add(entries.length); wrote.add(entries.length); }
-    if (body) entries.push({ kind, author: n.author?.login ?? null, at: n.createdAt ?? null, ...(kind === "review" ? { state: n.state ?? null } : {}), body: clip(body, ENTRY_LIMIT) });
+    const byMaint = !!body && otherMaint(n.author?.login, n.authorAssociation);
+    if (byMaint) { maint.add(entries.length); wrote.add(entries.length); }
+    if (body) entries.push({ kind, author: n.author?.login ?? null, at: n.createdAt ?? null, ...(kind === "review" ? { state: n.state ?? null } : {}), body: byMaint ? maintClip(body) : clip(body, ENTRY_LIMIT) });
     if (isCounted({ author: n.author?.login ?? null, association: n.authorAssociation, bot: n.author?.__typename === "Bot", prAuthor, state: n.state, body: n.body ?? null, inline: n.comments?.totalCount })) {
       counted.push({ id: n.id ?? "", body: n.body ?? null });
       if (n.createdAt && (!newest || n.createdAt > newest)) newest = n.createdAt;
@@ -184,7 +195,7 @@ export async function liveDiscussion(q: Querier, db: Db, repo: string, number: n
     // A maintainer's reply in someone else's thread ranks the thread as the maintainer's own entry would.
     if (otherMaint(c.author?.login, c.authorAssociation)) wrote.add(entries.length);
     if (otherMaint(c.author?.login, c.authorAssociation) || tail.some((r) => r.maint)) maint.add(entries.length);
-    entries.push({ kind: "thread", author: c.author?.login ?? null, at: c.createdAt ?? null, path: t.path, line: t.line ?? t.originalLine ?? null, ...(t.isOutdated ? { outdated: true } : {}), body: clip(body, ENTRY_LIMIT), ...(replies.length ? { replies } : {}) });
+    entries.push({ kind: "thread", author: c.author?.login ?? null, at: c.createdAt ?? null, path: t.path, line: t.line ?? t.originalLine ?? null, ...(t.isOutdated ? { outdated: true } : {}), body: otherMaint(c.author?.login, c.authorAssociation) ? maintClip(body) : clip(body, ENTRY_LIMIT), ...(replies.length ? { replies } : {}) });
   }
   const formal = ((pr.formal?.nodes ?? []) as Node[])
     .map((n) => ({ id: n.id ?? null, author: n.author?.login ?? null, association: n.authorAssociation ?? null, state: n.state ?? null, at: n.submittedAt ?? n.createdAt ?? null }));
@@ -201,42 +212,63 @@ export async function withRetry<T>(f: () => Promise<T>, tries = 3): Promise<T> {
 /**
  * Entries kept within the total budget: a maintainer's or dashboard user's entries and threads they replied to (`first`, by index) before anyone else's,
  * then threads, reviews and comments (newest first within each), so neither a noisy bot nor the PR author can push out
- * the findings or a maintainer's word. The `must` entries (by index) have a budget of the same size of their own, taken first.
- * The kept entries are returned oldest first.
+ * the findings or a maintainer's word. The `must` entries (by index) have a budget of their own (`mustTotal`), taken first; one that no
+ * longer fits keeps its start and end in the room left. The kept entries are returned oldest first.
  */
-export function fitBudget(entries: DiscussionEntry[], total = TOTAL_LIMIT, first: ReadonlySet<number> = new Set(), must: ReadonlySet<number> = new Set()): DiscussionEntry[] {
+export function fitBudget(entries: DiscussionEntry[], total = TOTAL_LIMIT, first: ReadonlySet<number> = new Set(), must: ReadonlySet<number> = new Set(), mustTotal = MUST_LIMIT): DiscussionEntry[] {
+  return fitted(entries, total, first, must, mustTotal).out;
+}
+
+/** fitBudget with what it shows of each entry: the entry, its shortened copy, or nothing (by index). */
+function fitted(entries: DiscussionEntry[], total: number, first: ReadonlySet<number>, must: ReadonlySet<number>, mustTotal: number): { out: DiscussionEntry[]; shown: (i: number) => DiscussionEntry | undefined } {
   const rank = { thread: 0, review: 1, comment: 2, note: 3 } as const;
   const order = entries.map((e, i) => ({ e, i })).sort((a, b) => Number(first.has(b.i)) - Number(first.has(a.i)) || rank[a.e.kind] - rank[b.e.kind] || b.i - a.i);
-  const kept = new Set<number>();
-  const fill = (part: { e: DiscussionEntry; i: number }[]) => {
+  const kept = new Set<number>(), shortened = new Map<number, DiscussionEntry>();
+  const size = (e: DiscussionEntry) => e.body.length + (e.path?.length ?? 0) + (e.replies?.reduce((t, r) => t + r.body.length, 0) ?? 0) + 40;
+  const fill = (part: { e: DiscussionEntry; i: number }[], budget: number, shorten: boolean) => {
     let used = 0;
     for (const { e, i } of part) {
-      const n = e.body.length + (e.path?.length ?? 0) + (e.replies?.reduce((t, r) => t + r.body.length, 0) ?? 0) + 40;
-      if (used + n > total) continue;
+      const n = size(e);
+      if (used + n > budget) {
+        // A must entry keeps its start and end in what is left, when that is enough to read.
+        const room = budget - used - (n - e.body.length);
+        if (!shorten || room < MIN_SHORTENED) continue;
+        const s = { ...e, body: clipEnds(e.body, room) };
+        shortened.set(i, s);
+        used += size(s);
+        kept.add(i);
+        continue;
+      }
       used += n;
       kept.add(i);
     }
   };
-  fill(order.filter((x) => must.has(x.i)));
-  fill(order.filter((x) => !must.has(x.i)));
-  const out = entries.filter((_, i) => kept.has(i));
+  fill(order.filter((x) => must.has(x.i)), mustTotal, true);
+  fill(order.filter((x) => !must.has(x.i)), total, false);
+  const out = entries.flatMap((e, i) => (kept.has(i) ? [shortened.get(i) ?? e] : []));
   const dropped = entries.length - out.length;
   if (dropped) out.push({ kind: "note", body: `${dropped} more entries left out for length` });
-  return out;
+  return { out, shown: (i) => (kept.has(i) ? shortened.get(i) ?? entries[i] : undefined) };
 }
+
+/** The fewest characters a shortened must entry keeps: less tells the model nothing. */
+const MIN_SHORTENED = 600;
+
+/** The entry was not shown whole: its middle was left out, or it was left out for length. */
+const notWhole = (e: DiscussionEntry | undefined): boolean => !e || e.body.includes(MIDDLE_CUT);
 
 /**
  * The discussion of a PR for a review prompt and the snapshot it came from: `live` when read from GitHub, else the mirror's.
  * A maintainer's entry the model must see is a comment or review newer than `since` (the PR's previous review read the rest)
  * or an unresolved thread they started that is not outdated; these have a budget of their own.
- * `maintDropped`: such an entry still did not fit, so the snapshot covers words the model was not shown.
+ * A maintainer's entry is kept whole up to MAINT_ENTRY_LIMIT characters. `maintCut`: such an entry was still too long, or did not fit, so the
+ * model saw only its start and end, or nothing of it.
  */
-export async function discussionOf(db: Db, repo: string, number: number, live?: LiveDiscussion, since = ""): Promise<{ entries: DiscussionEntry[]; snap: Snapshot; maintDropped: boolean }> {
+export async function discussionOf(db: Db, repo: string, number: number, live?: LiveDiscussion, since = ""): Promise<{ entries: DiscussionEntry[]; snap: Snapshot; maintCut: boolean }> {
   const fit = (all: DiscussionEntry[], maint: Set<number>, wrote: Set<number>, snap: Snapshot) => {
     const must = new Set([...wrote].filter((i) => (all[i]!.kind === "thread" ? !all[i]!.outdated : (all[i]!.at ?? "") > since)));
-    const entries = fitBudget(all, TOTAL_LIMIT, maint, must);
-    const kept = new Set(entries);
-    return { entries, snap, maintDropped: [...must].some((i) => !kept.has(all[i]!)) };
+    const { out: entries, shown } = fitted(all, TOTAL_LIMIT, maint, must, MUST_LIMIT);
+    return { entries, snap, maintCut: [...must].some((i) => notWhole(shown(i))) };
   };
   if (live) return fit(live.entries, live.maint ?? new Set(), live.wrote ?? new Set(), live.snap);
   const seen = new Date().toISOString();

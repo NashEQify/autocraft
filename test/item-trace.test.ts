@@ -177,7 +177,7 @@ test("item history discloses only the reader's own-item calls and preserves unkn
   const db = await connectDb(":memory:");
   try {
     await db.prepare("INSERT INTO items (repo, number, kind, state, title, created_at, head_oid) VALUES ('photocraft', 7, 'pr', 'OPEN', 'Own item', '2026-01-01T00:00:00Z', ?)").run("a".repeat(40));
-    await db.prepare("INSERT INTO repos (name, visibility) VALUES ('photocraft', 'public'), ('pdfcraft', 'private') ON CONFLICT (name) DO UPDATE SET visibility = excluded.visibility").run();
+    await db.prepare("INSERT INTO repos (name, owner, visibility) VALUES ('photocraft', 'storytold', 'public'), ('pdfcraft', 'storytold', 'private') ON CONFLICT (name) DO UPDATE SET visibility = excluded.visibility").run();
     const make = async (promptId: string, items: { repo: string; number: number }[], at: string, costUsd: number | null) => {
       const id = await insertRun(db, { jobId: null, step: "opus-review", stage: 5, promptId, promptVersion: "1", provider: "claude", model: "opus", items, prompt: "private prompt" });
       await finishRun(db, id, { state: "done", output: "private output", costUsd });

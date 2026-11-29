@@ -1,9 +1,9 @@
-// The writers of M05 that record an audit row (tracked repos, pipeline flags, settings): the change and its audit row commit
+// The writers of M05 that record an audit row (tracked repos, repo switches, settings): the change and its audit row commit
 // together, and roll back together. Runs on SQLite, and on Postgres when AUTOCRAFT_TEST_PG_URL is set.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Db } from "../../src/db/index.ts";
-import { addTrackedRepo, listAudit, loadTrackedRepos, saveSettings, setPipelineFlags, listSettings } from "../../src/data/control/index.ts";
+import { addTrackedRepo, listAudit, loadTrackedRepos, saveSettings, setRepoSwitches, listSettings } from "../../src/data/control/index.ts";
 import { TEST_PG_URL, testDatabase } from "../test-db.ts";
 
 async function each(fn: (db: Db) => Promise<void>): Promise<void> {
@@ -28,18 +28,18 @@ test("a write and its audit row land together, and a failed outer transaction ke
   assert.ok((await loadTrackedRepos(db)).has("app"));
   assert.deepEqual(await actions(db), ["repo-track"]);
 
-  await failing(() => setPipelineFlags(db, [{ repo: "app", on: true }], "op"));
-  assert.equal((await loadTrackedRepos(db)).get("app")?.pipeline, false);
+  await failing(() => setRepoSwitches(db, [{ repo: "app", on: true }], "op"));
+  assert.equal((await loadTrackedRepos(db)).get("app")?.on, false);
   assert.deepEqual(await actions(db), ["repo-track"]);
-  await setPipelineFlags(db, [{ repo: "app", on: true }], "op");
-  assert.equal((await loadTrackedRepos(db)).get("app")?.pipeline, true);
+  await setRepoSwitches(db, [{ repo: "app", on: true }], "op");
+  assert.equal((await loadTrackedRepos(db)).get("app")?.on, true);
   assert.deepEqual(await actions(db), ["repo-track", "repo-pipeline"]);
 
-  const save = () => saveSettings(db, [{ key: "single_merge_max", value: "7" }], "op");
+  const save = () => saveSettings(db, [{ key: "review_min_interval_minutes", value: "7" }], "op");
   await failing(save);
-  assert.ok(!(await listSettings(db)).some((r) => r.key === "single_merge_max"));
+  assert.ok(!(await listSettings(db)).some((r) => r.key === "review_min_interval_minutes"));
   assert.deepEqual(await actions(db), ["repo-track", "repo-pipeline"]);
   await save();
-  assert.ok((await listSettings(db)).some((r) => r.key === "single_merge_max"));
+  assert.ok((await listSettings(db)).some((r) => r.key === "review_min_interval_minutes"));
   assert.deepEqual(await actions(db), ["repo-track", "repo-pipeline", "settings-save"]);
 }));

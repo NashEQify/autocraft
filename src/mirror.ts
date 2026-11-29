@@ -14,7 +14,7 @@ import { appSlug } from "./github/identity.ts";
 import { envVar } from "./env.ts";
 import { markUnsent } from "./github/unsent.ts";
 import { AppReadError, ownerOfVariables, readEnv, resolveOwner } from "./github/read.ts";
-import { DEFAULT_OWNER, ownerOf, slugOf } from "./owners.ts";
+import { homeOwner, knownOwner, ownerOf, UnknownOwnerError } from "./owners.ts";
 import { classifyFailure, clearRepoFailure, recordRepoFailure } from "./sync-errors.ts";
 import { exclusive } from "./async-seq.ts";
 import { isFenced } from "./db/fence.ts";
@@ -532,11 +532,12 @@ export type Querier = { query(query: string, variables: object): Promise<Node>; 
 /** Skips a repo that cannot be read: logs and records why, with the new name when GitHub redirects. The run goes on with the other repos. */
 async function failRepo(db: Db, client: Querier, name: string, e: unknown): Promise<void> {
   let moved: string | null = null;
-  if ((e as { type?: string })?.type === "NOT_FOUND") {
-    try { moved = (await client.repoMovedTo?.(ownerOf(name), name)) ?? null; } catch { /* the plain NOT_FOUND is recorded */ }
+  const owner = knownOwner(name);
+  if ((e as { type?: string })?.type === "NOT_FOUND" && owner) {
+    try { moved = (await client.repoMovedTo?.(owner, name)) ?? null; } catch { /* the plain NOT_FOUND is recorded */ }
   }
   await recordRepoFailure(db, name, e, moved);
-  console.warn(`${slugOf(name)}: not synced: ${(e as Error).message}${moved ? ` (moved to ${moved})` : ""}`);
+  console.warn(`${owner ?? "(owner unknown)"}/${name}: not synced: ${(e as Error).message}${moved ? ` (moved to ${moved})` : ""}`);
 }
 
 /**
@@ -595,8 +596,9 @@ export async function syncBySearch(db: Db, client: Querier, tracked: string[], s
   const trackedSet = new Set(tracked);
   // Before the first request: the read start every page of this run is stored with (see writePage).
   const startedAt = iso(new Date());
-  // Search covers the default org only; repos of other owners are read one by one after it.
-  const scope = `org:${DEFAULT_OWNER}`;
+  // Search covers the home org only; repos of other owners (all of them without a home org) are read one by one after it.
+  const home = homeOwner();
+  const scope = `org:${home}`;
   // Applied once every window has been read, so a failed run leaves the repos' high water alone.
   const repoNewest = new Map<string, string>();
   let size = SEARCH_PAGE;
@@ -682,8 +684,8 @@ export async function syncBySearch(db: Db, client: Querier, tracked: string[], s
   }
 
   const from = new Date(since);
-  await window(from, new Date(Math.max(from.getTime(), new Date(until).getTime())));
-  const others = tracked.filter((n) => ownerOf(n) !== DEFAULT_OWNER);
+  if (home) await window(from, new Date(Math.max(from.getTime(), new Date(until).getTime())));
+  const others = tracked.filter((n) => !home || ownerOf(n).toLowerCase() !== home.toLowerCase());
   const rows = await loadRepos(db, { names: others });
   for (const name of others) {
     try {
@@ -798,16 +800,18 @@ query($owner: String!, $name: String!) {
   }
 }`;
 
-// Lists the default org's repos. Repos of other owners are tracked one by one by name, never listed;
+// Lists the home org's repos. Repos of other owners are tracked one by one by name, never listed;
 // a failure reading one is logged and leaves the rest of the sync alone.
 async function refreshRepoList(db: Db, client: Querier, tracked: string[], failing: Set<string>): Promise<string[]> {
   const fail = async (name: string, e: unknown): Promise<void> => {
     failing.add(name);
     await failRepo(db, client, name, e);
   };
+  const home = homeOwner();
+  const isHome = (n: string): boolean => !!home && ownerOf(n).toLowerCase() === home.toLowerCase();
   const repos: (Node & { owner: string })[] = [];
-  for (const r of await listRepos(client, DEFAULT_OWNER)) repos.push({ ...r, owner: DEFAULT_OWNER });
-  for (const name of tracked.filter((n) => ownerOf(n) !== DEFAULT_OWNER)) {
+  if (home) for (const r of await listRepos(client, home)) repos.push({ ...r, owner: home });
+  for (const name of tracked.filter((n) => !isHome(n))) {
     const owner = ownerOf(name);
     try {
       const r = (await client.query(REPO_QUERY, { owner, name })).repository;
@@ -817,15 +821,15 @@ async function refreshRepoList(db: Db, client: Querier, tracked: string[], faili
       await fail(name, e);
     }
   }
-  // A tracked repo of the default org missing from the listing is archived, or moved or deleted: only the last two are errors.
+  // A tracked repo of the home org missing from the listing is archived, or moved or deleted: only the last two are errors.
   const listedNames = new Set(repos.map((r) => r.name as string));
-  for (const name of tracked.filter((n) => ownerOf(n) === DEFAULT_OWNER && !listedNames.has(n))) {
+  for (const name of tracked.filter((n) => isHome(n) && !listedNames.has(n))) {
     try {
-      const r = (await client.query(REPO_QUERY, { owner: DEFAULT_OWNER, name })).repository;
-      if (!r || r.owner?.login?.toLowerCase() !== DEFAULT_OWNER.toLowerCase()) throw new GithubError("graphql error: repository not found under this owner", 0, "NOT_FOUND");
+      const r = (await client.query(REPO_QUERY, { owner: home, name })).repository;
+      if (!r || r.owner?.login?.toLowerCase() !== home!.toLowerCase()) throw new GithubError("graphql error: repository not found under this owner", 0, "NOT_FOUND");
     } catch (e) {
       if (e instanceof GithubError && e.type === "NOT_FOUND") await fail(name, e);
-      else console.warn(`  ${slugOf(name)}: ${(e as Error).message}`);
+      else console.warn(`  ${home!}/${name}: ${(e as Error).message}`);
     }
   }
   // Names are unique across owners: a repo already known under another owner is left alone. The writer also clears the not-found record of every repo it wrote.
@@ -967,6 +971,16 @@ export async function reconcileDue(db: Db, tracked: string[], now: Date): Promis
   return !last || now.getTime() - new Date(last).getTime() >= RECONCILE_EVERY_MS ? oldest : null;
 }
 
+/** `tracked` less the repos without a known owner, each recorded as failing: nothing is read from GitHub under a guessed owner. */
+async function withoutUnknownOwners(db: Db, client: Querier, tracked: string[]): Promise<string[]> {
+  const out: string[] = [];
+  for (const name of tracked) {
+    if (knownOwner(name) !== null) out.push(name);
+    else await failRepo(db, client, name, new UnknownOwnerError(name));
+  }
+  return out;
+}
+
 /** Reconciles the repo that is due, if any, and returns its name. A failure is recorded and still moves `reconciled_at`, so a failing repo does not keep first place. */
 export async function reconcileNext(db: Db, client: Querier, now: Date = new Date(), log: (line: string) => void = console.log): Promise<string | null> {
   const due = await reconcileDue(db, await trackedNames(db), now);
@@ -986,7 +1000,9 @@ export async function reconcileNext(db: Db, client: Querier, now: Date = new Dat
 // minutes before it; a search run moves it page by page as it stores them (syncBySearch). It does not move for --repo
 // runs, and a full re-sync leaves an existing one alone.
 export async function runSync(db: Db, client: Querier, opts: SyncOpts, now: Date = new Date()): Promise<{ mode: string; items: number }> {
-  const [tracked, plan, settings] = await db.together(() => Promise.all([trackedNames(db), loadSyncPlan(db), readSettingsSnapshot(db)]));
+  await reloadRepoOwners(db);
+  const [all, plan, settings] = await db.together(() => Promise.all([trackedNames(db), loadSyncPlan(db), readSettingsSnapshot(db)]));
+  const tracked = await withoutUnknownOwners(db, client, all);
   // The run reads its settings (the names comments address the app by, for every page) once.
   return await withSettingsSnapshot(db, () => syncWith(db, client, opts, now, tracked, plan), Promise.resolve(settings));
 }
@@ -1034,8 +1050,9 @@ async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, trac
         state.search_catchup_at = started;
       }
       // One org-wide search covers every tracked repo, so each counts as synced now.
-      // The search read every default-org repo, so errors of earlier runs other than not-found are stale; a failure of this run (at >= started) stays.
-      if (plan.failing.size) closing.push(() => clearRepoFailures(db, tracked.filter((x) => ownerOf(x) === DEFAULT_OWNER), { kinds: ["transient", "error"], before: started }));
+      // The search read every home-org repo, so errors of earlier runs other than not-found are stale; a failure of this run (at >= started) stays.
+      const home = homeOwner();
+      if (plan.failing.size && home) closing.push(() => clearRepoFailures(db, tracked.filter((x) => ownerOf(x).toLowerCase() === home.toLowerCase()), { kinds: ["transient", "error"], before: started }));
       // Not the repos that were never read in full (no high water) or that cannot be read.
       closing.push(() => markReposSyncedByError(db, tracked, started));
       console.log(`search: ${r.slices} slice${r.slices === 1 ? "" : "s"}${r.fallbacks ? `, ${r.fallbacks} listed per repo` : ""}`);
@@ -1177,6 +1194,13 @@ async function sync(args: string[]): Promise<void> {
       if (pollsMainCi) await chore("main-ci", () => mainCi.run(), stuck);
       // Release download and star counts for the Downloads report; one failing repo is logged and skipped.
       if (chores) await chore("releases", async () => void await (await import("./downloads/poll.ts")).pollReleasesIfDue(db, undefined, Date.now(), (l) => console.log(l)), stuck);
+      // Implement breakers that failures of AutoCraft's own tripped lift themselves after their backoff.
+      if (chores) {
+        await chore("implement: breaker lift", async () => {
+          const lifted = await (await import("./implement/stuck.ts")).liftOwnTrips(db);
+          if (lifted.length) console.log(`implement: lifted ${lifted.join(", ")}`);
+        }, stuck);
+      }
       // GitHub App installations on accounts that are not allowed owners.
       if (chores) await chore("github app: sweep", async () => void await (await import("./github/allowed-owners.ts")).sweepInstallationsIfDue(db), stuck);
       // Findings whose fix is landing: a merged pull request, or a fix that reached the default branch through an advisory.

@@ -53,6 +53,32 @@ async function seed(): Promise<Db> {
   await finishRun(db, run, { state: "done", output: "o", costUsd: 0.4 });
   await db.run(db.k.insertInto("opus_review_history").values({ repo: "photocraft", number: 7, head_oid: "a".repeat(40), at: at(2), model: "opus", mode: "full", verdict: "take", sure: 1, reason: "one fix" }));
   await db.run(db.k.insertInto("audit").values({ at: at(2, 10), login: "bot", action: "review-post", target: "photocraft#7", details: JSON.stringify({ head: "a".repeat(40), state: "done", text: "review text" }) }));
+  // Bookkeeping and repeats of other entries: the status comment's edit, a pipeline state row, a triage pass's rating of many items.
+  await db.run(db.k.insertInto("audit").values([
+    { at: at(2, 11), login: "pr-status", action: "pr-status-comment-edit", target: "photocraft#7", details: JSON.stringify({ text: "**Running: review**", state: "done" }) },
+    { at: at(2, 12), login: "pipeline", action: "preapproval", target: "photocraft#7", details: JSON.stringify({ id: 1, state: "ci" }) },
+  ]));
+  const triage = await insertRun(db, { jobId: null, step: "prioritize", stage: 2, promptId: "priority.jev", promptVersion: "1", provider: "jev", model: "jev", items: [{ repo: "photocraft", number: 7 }, { repo: "photocraft", number: 8 }], prompt: "p" });
+  await db.run(db.k.updateTable("agent_runs").set({ started_at: at(2, 13) }).where("id", "=", triage));
+  await finishRun(db, triage, { state: "done", output: "o" });
+  // A conflict merge: its model call, then the step's row.
+  const resolve = await insertRun(db, { jobId: null, step: "fixup", stage: 6, promptId: "fixup.conflict", promptVersion: "1", provider: "claude", model: "sonnet", items: [{ repo: "photocraft", number: 7 }], prompt: "p" });
+  await db.run(db.k.updateTable("agent_runs").set({ started_at: at(2, 14) }).where("id", "=", resolve));
+  await finishRun(db, resolve, { state: "done", output: "o", costUsd: 0.1 });
+  await db.run(db.k.updateTable("agent_runs").set({ ended_at: at(2, 15) }).where("id", "=", resolve));
+  await db.run((db.k as any).insertInto("conflict_merges").values({ repo: "photocraft", number: 7, from_head: "a".repeat(40), to_head: "b".repeat(40), state: "merged", files: "[]", attempt: 1, created_at: at(2, 16) }));
+  // A CI fix session whose only row near its end is an infrastructure rerun, which no model call makes: the call keeps its own entry.
+  const session = await insertRun(db, { jobId: null, step: "cifix", stage: 6, promptId: "fix.session", promptVersion: "1", provider: "claude", model: "sonnet", items: [{ repo: "photocraft", number: 7 }], prompt: "p" });
+  await db.run(db.k.updateTable("agent_runs").set({ started_at: at(2, 14, 30) }).where("id", "=", session));
+  await finishRun(db, session, { state: "failed", output: "" });
+  await db.run(db.k.updateTable("agent_runs").set({ ended_at: at(2, 15) }).where("id", "=", session));
+  await db.run((db.k as any).insertInto("ci_fixes").values({ repo: "photocraft", number: 7, head: "b".repeat(40), kind: "infra", state: "rerunning", files: "[]", attempt: 0, runs: "[]", created_at: at(2, 15, 30) }));
+  // A person's actions: one their command message carries, one taken from the dashboard; and a write that failed.
+  await db.run(db.k.insertInto("audit").values([
+    { at: at(1, 0, 20), login: "maint", action: "review-again", target: "photocraft#7", details: JSON.stringify({ stale: true }) },
+    { at: at(2, 17), login: "op", action: "job-cancel", target: "photocraft#7", details: JSON.stringify({ id: 9 }) },
+    { at: at(2, 18), login: "bot", action: "review-post", target: "photocraft#7", details: JSON.stringify({ head: "b".repeat(40), error: "HTTP 502" }) },
+  ]));
 
   await db.run(k.insertInto("chat_conversations").values({ repo: "photocraft", number: 7, is_main: 1, title: "Review", created_at: at(1), created_by: "maint" }));
   await db.run(k.insertInto("chat_messages").values([
@@ -80,7 +106,7 @@ test("the chat tells an item as bubbles, replies, work and folded GitHub and Dis
   const [conv] = chat.conversations;
   assert.equal(chat.conversations.length, 1);
   const es = conv!.entries;
-  assert.deepEqual(kinds(es), ["github", "said", "reply", "work", "work", "reply", "github", "discord", "said", "reply"]);
+  assert.deepEqual(kinds(es), ["github", "said", "reply", "work", "work", "work", "work", "work", "work", "reply", "github", "discord", "said", "reply"]);
 
   const said = es.filter((e) => e.t === "said");
   assert.deepEqual(said.map((e) => [e.login, e.via, e.body]), [["maint", "github", "@autocraft review"], ["op", "dashboard", "weight high"]]);
@@ -94,7 +120,14 @@ test("the chat tells an item as bubbles, replies, work and folded GitHub and Dis
 
   const work = es.filter((e) => e.t === "work");
   assert.equal(work.filter((e) => e.eventId?.startsWith("review:")).length, 1, "the review is shown once");
-  assert.ok(!work.some((e) => e.eventId?.startsWith("run:")), "its model call is inside the review, not a row of its own");
+  assert.equal(work.filter((e) => e.eventId?.startsWith("run:")).length, 1, "the review's and the conflict merge's model calls are inside their entries; only the CI fix session's has a row");
+  const writes = work.filter((e) => e.eventId?.startsWith("audit:"));
+  assert.equal(writes.length, 2, "the review's post, the status comment's edit, state rows and the action the command message carries stay in Events");
+  assert.ok(writes.some((e) => e.title === "Job cancel" && e.outcome === "by op"), "a person's own action shows, with whose it was");
+  assert.ok(writes.some((e) => e.title === "Posted review" && e.state === "failed"), "a write that failed shows, as failed");
+  assert.ok(work.some((e) => e.eventId?.startsWith("run:") && e.model === "sonnet"), "a fix session call no row of its step follows keeps its own entry");
+  const conflict = work.find((e) => e.eventId?.startsWith("conflict:"));
+  assert.ok(conflict && conflict.model === "sonnet" && conflict.costUsd !== null, "the conflict merge's model call is inside its entry, with its model and cost");
 
   const github = es.filter((e) => e.t === "github");
   const folded = github[1]!;
@@ -161,16 +194,35 @@ test("a command list is stored only on items its sender may write to: never for 
     .select(["c.repo", "c.number", "m.payload"]).where("m.body", "=", body)) as { repo: string; number: number; payload: string | null }[];
 
   await listCommand(db, send("viewer", "hold: photocraft#7"));
-  assert.deepEqual(await said("hold: photocraft#7"), [], "a viewer's words are stored nowhere");
+  assert.equal((await db.all(k.selectFrom("chat_messages").select("id").where("author", "=", "guest"))).length, 0, "a viewer's words are stored nowhere");
 
-  const text = "hold: otherorg/photocraft#7, photocraft#7, photocraft#99";
-  const res = await listCommand(db, send("maintainer", text));
-  const rows = await said(text);
+  const res = await listCommand(db, send("maintainer", "hold: otherorg/photocraft#7, photocraft#7, photocraft#99"));
+  const rows = await said("hold");
   assert.deepEqual(rows.map((r) => `${r.repo}#${r.number}`), ["photocraft#7"], "only the tracked item the maintainer may write to");
   assert.equal((await db.all(k.selectFrom("chat_conversations").select("id").where("number", "=", 99))).length, 0, "no conversation for an item AutoCraft never read");
   const mine = res.items.find((o) => o.repo === "photocraft" && o.number === 7);
   assert.ok(mine && mine.outcome !== "run");
   assert.equal((JSON.parse(rows[0]!.payload ?? "{}") as { refusal?: string }).refusal, mine.line, "a refused command keeps its reply on the message");
+});
+
+test("a command for a list of items is one message on each item, holding the command words and none of the items", async () => {
+  const db = await seed();
+  const k = db.k as any;
+  await db.run(k.insertInto("tracked_repos").values({ name: "photocraft", workflow: "new" }).onConflict((oc: any) => oc.column("name").doUpdateSet({ workflow: "new" })));
+  await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: 8, kind: "issue", state: "OPEN", author: "dev", created_at: at(0), head_oid: null }));
+  await listCommand(db, { ...req("operator"), method: "POST", params: {}, json: { text: "hold:\nphotocraft#7\nphotocraft#8" } });
+  const rows = await db.all(k.selectFrom("chat_messages as m").innerJoin("chat_conversations as c", "c.id", "m.conversation_id")
+    .select(["c.repo", "c.number", "m.body"]).where("m.via", "=", "dashboard").where("m.author", "=", "op").where("m.body", "!=", "weight high")) as { repo: string; number: number; body: string }[];
+  assert.deepEqual(rows.map((r) => `${r.repo}#${r.number}`).sort(), ["photocraft#7", "photocraft#8"]);
+  for (const r of rows) assert.ok(!/#\d/.test(r.body) && r.body.includes("hold"), `photocraft#${r.number} keeps only the command words: ${r.body}`);
+
+  // Ticked items with text that names items as well: nothing runs and nothing is stored.
+  const res = await listCommand(db, { ...req("operator"), method: "POST", params: {}, json: { text: "merge: photocraft#8", items: ["photocraft#7"] } });
+  assert.ok(res.items.length === 0 && res.lines.length === 1);
+  assert.equal((await db.all(k.selectFrom("chat_messages").select("id").where("body", "like", "merge%"))).length, 0);
+  // A ref inside the command's own words (a duplicate's original) is no list: it runs on the ticked items.
+  const dup = await listCommand(db, { ...req("operator"), method: "POST", params: {}, json: { text: "close as duplicate of photocraft#12", items: ["photocraft#7", "photocraft#8"] } });
+  assert.deepEqual(dup.items.map((o) => o.number).sort(), [7, 8]);
 });
 
 test("a maintainer's message waiting for Opus can be withdrawn from the chat, and then says who withdrew it", async () => {

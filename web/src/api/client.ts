@@ -12,6 +12,7 @@ import type {
   MySettings,
   MySettingsChange,
   ModelQueue,
+  ModelQueueFilter,
   LoginScopes,
   PendingRunnerLogin,
   RunnersReply,
@@ -32,6 +33,7 @@ import type {
   MaintainReply,
   ItemPageData,
   ItemPeek,
+  AuthorStats,
   LiveBoard,
   SecurityList,
   FindingPageData,
@@ -74,9 +76,16 @@ import type {
   Item,
   OverrideInput,
   MainCi,
-  StuckItems,
   Progress,
   PromptsReport,
+  PromptInfo,
+  PromptHistory,
+  PromptCheckReply,
+  PromptDiffReply,
+  PromptGuidanceList,
+  PromptSaveBody,
+  PromptSaveReply,
+  RepoGuidance,
   BatchDetail,
   QueuePage,
   QueuePageFilter,
@@ -86,6 +95,7 @@ import type {
   SearchHit,
   SimilarHit,
   TrackedRepo,
+  RepoSwitch,
   FindingAction,
   FindingView,
   ScanDetail,
@@ -173,16 +183,18 @@ export interface Api {
     items(query: MaintainItemsQuery): Promise<MaintainItems>;
     /** The Items browser: one page of the items matching a search with qualifiers; the page's project narrows it. */
     browse(query: BrowseQuery): Promise<BrowseResult>;
-    /** Sends a command written in the dashboard's box; the list form (`merge:` then items) names the items. */
-    /** `asked`: the `asked` of the rows shown, by repo#number. */
-    command(text: string, asked?: Record<string, string>): Promise<MaintainCommandResult>;
-    /** Repos: every tracked repo the reader may see with its counts, Automatic state and paused steps. */
+    /**
+     * Sends a command written in the dashboard's box for `items` (repo#number), or for the items its list form (`merge:` then items)
+     * names. `asked`: the `asked` of the rows shown, by repo#number.
+     */
+    command(text: string, opts?: { items?: string[]; asked?: Record<string, string> }): Promise<MaintainCommandResult>;
+    /** Repos: every tracked repo the reader may see with its counts, switch and paused steps. */
     repos(): Promise<MaintainRepo[]>;
     /** Per visible repo, the started items that wait for an answer; repos with none are left out. */
     /** Open questions addressed to the reader. */
     asked(): Promise<{ count: number }>;
     /** A registered workflow control (resume a breaker, switch Automatic); answers with the line every surface shows. */
-    control(input: { control: "resume-breaker"; key: string } | { control: "set-automatic"; repo: RepoName; on: boolean }): Promise<{ ok: boolean; line: string }>;
+    control(input: { control: "resume-breaker"; key: string }): Promise<{ ok: boolean; line: string }>;
   };
   /** The item page: the item's workflow read, its command box and its controls. */
   maintainItem: {
@@ -205,13 +217,14 @@ export interface Api {
   };
   /** The item in brief, for the hover card on its number. */
   itemPeek(repo: RepoName, number: number): Promise<ItemPeek>;
+  /** An author's item counts in the repos the reader may see, for their page and the hover card on their name. */
+  authorStats(login: string): Promise<AuthorStats>;
   /** Staff: all findings grouped by what they need. */
   securityList(): Promise<SecurityList>;
   /** Staff: a finding with its status, fix rounds and history. */
   findingPage(repo: RepoName, number: number): Promise<FindingPageData>;
   /** CI on the default branch of every synced repo the viewer may see. */
   mainCi(): Promise<MainCi>;
-  stuckItems(): Promise<StuckItems>;
   /** Anyone signed in reads; writes and the preview are for operators. Override notes come only to operators. */
   contributors: {
     list(filter: ContributorFilter): Promise<ContributorList>;
@@ -232,29 +245,19 @@ export interface Api {
     finding(repo: RepoName, number: number): Promise<FindingView>;
     act(repo: RepoName, number: number, action: FindingAction, reason?: string): Promise<FindingView>;
   };
+  /** A tracked repo's one switch; everyone reads it, operators and maintainers with write access flip it. */
+  repoSwitch: {
+    get(repo: RepoName): Promise<RepoSwitch>;
+    set(repo: RepoName, on: boolean): Promise<RepoSwitch>;
+  };
   /** Operator only: every org repo and whether it is tracked. */
   repoAdmin: {
     list(): Promise<TrackedRepo[]>;
     track(name: RepoName): Promise<TrackedRepo[]>;
     untrack(name: RepoName): Promise<TrackedRepo[]>;
-    /** Lets the Label stage write labels to this repo on GitHub, or stops it. */
-    approveLabels(name: RepoName, approved: boolean): Promise<TrackedRepo>;
-    /** Lets the pipeline merge pull requests in this repo, or stops it. */
-    approveMerging(name: RepoName, approved: boolean): Promise<TrackedRepo>;
-    /** Lets the Fix-up step push commits to contributor branches here, or stops it. */
-    approvePushing(name: RepoName, approved: boolean): Promise<TrackedRepo>;
-    /** Lets the Act step comment on and close items here, or stops it. */
-    approveCommenting(name: RepoName, approved: boolean): Promise<TrackedRepo>;
-    /** Lets the Implement step push implementations, open pull requests and comment on issues here, or stops it. */
-    approveFixing(name: RepoName, approved: boolean): Promise<TrackedRepo>;
-    approveStatusComments(name: RepoName, approved: boolean): Promise<TrackedRepo>;
-    /** Lets the Fix red main step rerun failed jobs on a red default branch here and open an issue on an operator's answer, or stops it. */
-    approveMainFixing(name: RepoName, approved: boolean): Promise<TrackedRepo>;
-    /** Lets the CI-approve step approve the CI runs GitHub holds for reviewed outside pull requests here, or stops it. */
-    approveCiRuns(name: RepoName, approved: boolean): Promise<TrackedRepo>;
     setOptionalCheck(name: RepoName, check: string, on: boolean): Promise<TrackedRepo>;
-    /** Switches the pipeline stages on or off for this repo (off: sync only). */
-    setPipeline(name: RepoName, on: boolean): Promise<TrackedRepo>;
+    /** Approves Fix red main for the repo, or revokes it (TrackedRepo.mainFixing). */
+    approveMainFixing(name: RepoName, approved: boolean): Promise<TrackedRepo>;
     /** Switches one build feature for this repo. */
     setBuildFeature(name: RepoName, feature: BuildFeatureName, on: boolean): Promise<TrackedRepo>;
   };
@@ -287,10 +290,12 @@ export interface Api {
     revoke(id: number): Promise<unknown>;
     /** Sets one of the user's runners' agent access and answering. */
     setScopes(id: number, scopes: LoginScopes): Promise<unknown>;
+    /** Renames one of the user's runners (operators: anyone's); 1 to 64 characters. */
+    rename(id: number, label: string): Promise<unknown>;
   };
   /** The queued model calls of the user-local inference mode; maintainers and operators pick calls for their own Task Runners. */
   modelQueue: {
-    get(): Promise<ModelQueue>;
+    get(filter?: ModelQueueFilter): Promise<ModelQueue>;
     pick(id: number): Promise<unknown>;
     /** The user's own pick; operators clear anyone's. */
     unpick(id: number): Promise<unknown>;
@@ -378,7 +383,6 @@ export interface Api {
     /** Operator only: clears the warning about jobs of a step the runner stopped for running past their limit. */
     ackDeadline(step: string): Promise<{ ok: true }>;
     /** Operator only: the two blocker thresholds (changed lines). */
-    setBlockers(input: Partial<PipelineState["blockers"]>): Promise<PipelineState>;
   };
 
   /** Agent runs (one model call each): keyset-paged, filtered on the server. */
@@ -445,6 +449,27 @@ export interface Api {
   rates(window: "24h" | "7d"): Promise<Rates>;
   /** Every registered model prompt, with the server's commit. */
   prompts(): Promise<PromptsReport>;
+  /** One base prompt's revisions. Reading is for everyone; writes are for operators and maintainers who write a tracked repo. A save on a revision other than `baseRev`'s fails with status 409; a refused text replies ok false with its problems and stores nothing. */
+  prompt: {
+    get(id: string): Promise<PromptInfo>;
+    /** Newest first. */
+    history(id: string): Promise<PromptHistory>;
+    /** The line diff between two revisions; "release" is the running release's default, "active" the text that runs. */
+    diff(id: string, from: number | "release" | "active", to: number | "release" | "active"): Promise<PromptDiffReply>;
+    check(id: string, body: PromptSaveBody): Promise<PromptCheckReply>;
+    save(id: string, body: PromptSaveBody): Promise<PromptSaveReply>;
+    rollback(id: string, body: { rev: number; note: string }): Promise<PromptSaveReply>;
+    useRelease(id: string, body: { note: string }): Promise<PromptSaveReply>;
+  };
+  /** Each repository's guidance. Writes are for whoever runs the repo (operator, or maintainer with write on it). */
+  guidance: {
+    /** The visible repos that have guidance, and the prompts that receive it. */
+    list(): Promise<PromptGuidanceList>;
+    get(repo: RepoName): Promise<RepoGuidance>;
+    check(repo: RepoName, body: PromptSaveBody): Promise<PromptCheckReply>;
+    save(repo: RepoName, body: PromptSaveBody): Promise<PromptSaveReply>;
+    rollback(repo: RepoName, body: { rev: number; note: string }): Promise<PromptSaveReply>;
+  };
   signOut(): Promise<void>;
   /** Called after any write so open views can refetch. Returns an unsubscribe function. */
   subscribe(fn: () => void): () => void;
@@ -482,7 +507,7 @@ export interface Query<T> {
  * previous data stays while a refetch is in flight so lists don't flash. `pollMs` is for views that
  * change without a database write (a log file being written); it runs only while the tab is visible.
  */
-export function useQuery<T>(key: string, fn: (api: Api) => Promise<T>, opts: { pollMs?: number | false | ((data: T | undefined) => number | false); enabled?: boolean; project?: string | null; gcTime?: number } = {}): Query<T> {
+export function useQuery<T>(key: string, fn: (api: Api) => Promise<T>, opts: { pollMs?: number | false | ((data: T | undefined) => number | false); enabled?: boolean; project?: string | null; gcTime?: number; staleTime?: number } = {}): Query<T> {
   const api = useApi();
   // The project (the page's unless `project` is given) is part of the key: the same view of another project is another entry.
   const page = usePageProject();
@@ -494,6 +519,8 @@ export function useQuery<T>(key: string, fn: (api: Api) => Promise<T>, opts: { p
     placeholderData: keepPreviousData,
     enabled: opts.enabled ?? true,
     ...(opts.gcTime !== undefined ? { gcTime: opts.gcTime } : {}),
+    // A topic change still refetches it (live.tsx invalidates), whatever its staleTime.
+    ...(opts.staleTime !== undefined ? { staleTime: opts.staleTime } : {}),
     refetchInterval: typeof opts.pollMs === "function" ? (query) => (opts.pollMs as (d: T | undefined) => number | false)(query.state.data) : opts.pollMs || false,
   });
   const { refetch } = q;

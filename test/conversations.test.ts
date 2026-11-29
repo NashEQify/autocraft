@@ -5,8 +5,6 @@ import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { SCRATCH } from "./scratch.ts";
-import { setCommentApproval } from "../src/act/approval.ts";
-import { setApproval as setLabelApproval } from "../src/labels/approval.ts";
 import { applicableSteps, cleanComment, headline, isRegistry, loadCardFacts, parseReply, type NewCard } from "../src/conversations/cards.ts";
 import { cardOf, doCard } from "../src/conversations/act.ts";
 import { addMessage, claimPending, ConversationError, ensureConversation, insertTurn, loadStale, refreshItem, turnsOf } from "../src/conversations/store.ts";
@@ -22,6 +20,8 @@ import { allocation } from "../src/agents/call.ts";
 import { setEnabled } from "../src/runner/autopilot.ts";
 import type { Req } from "../src/dash/types.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
+import { setRepoSwitches } from "../src/data/control/index.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const quiet = () => {};
@@ -30,13 +30,13 @@ const T0 = "2026-01-01T00:00:00Z";
 async function fresh(): Promise<Db> {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "conv-test-")), "t.db"));
   await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: T0, pipeline: 1 }).onConflict((oc) => oc.doNothing()));
-  await db.run(db.k.insertInto("repos").values({ name: "app", visibility: "public" }));
+  await putRepos(db, { name: "app", visibility: "public" });
   const item = async (number: number, kind: string, title: string, head_oid: string | null) =>
     await db.run(db.k.insertInto("items").values({ repo: "app", number, kind, state: "OPEN", title, body: "Body text", author: "someone", head_oid, created_at: T0, updated_at: T0, labels: "[]" }));
   await item(1, "issue", "Issue 1", null);
   await item(2, "pr", "PR 2", "sha2");
   await item(3, "issue", "Issue 3", null);
-  await setCommentApproval(db, "op", "app", true);
+  await setRepoSwitches(db, [{ repo: "app", on: true }], "op");
   return db;
 }
 
@@ -100,6 +100,7 @@ describe("cards", () => {
   test("an issue is held for the merge only by a command that merges", async () => {
     const db = await fresh();
     await db.run(db.k.insertInto("tracked_repos").values({ name: "lib", added_by: "op", added_at: T0, pipeline: 1 }));
+    await putRepos(db, { name: "lib" });
     const issue = { kind: "open_issue", repo: "lib", title: "Follow up", body: "Check the edge case." };
     const [held] = (await parseReply(db, "app", 2, block([R([issue, { kind: "command", text: "merge" }])])))!.cards;
     assert.equal(held!.params.kind === "command" && isRegistry(held!.params.command) && held!.params.command.followups?.[0]?.repo, "lib");
@@ -166,7 +167,7 @@ describe("Do it", () => {
 
   test("a comment and a label go through the GitHub writer, with the note on the thread; a failure is stored on the card", async () => {
     const db = await fresh();
-    await setLabelApproval(db, "op", "app", true);
+    await setRepoSwitches(db, [{ repo: "app", on: true }], "op");
     const g = github();
     const done = (await doCard(db, await propose(db, 1, [{ kind: "comment" }], "Thanks."), "op", { querier: g.querier as never, note: "Because of the pack" })).card;
     assert.equal(done.state, "done", done.error ?? "");
@@ -211,7 +212,8 @@ describe("Do it", () => {
   test("the GitHub actions without a command run through the writer as the presser", async () => {
     const db = await fresh();
     await db.run(db.k.insertInto("tracked_repos").values({ name: "lib", added_by: "op", added_at: T0, pipeline: 1 }));
-    await setCommentApproval(db, "op", "lib", true);
+    await putRepos(db, { name: "lib" });
+    await setRepoSwitches(db, [{ repo: "lib", on: true }], "op");
     await db.run(db.k.insertInto("items").values({ repo: "app", number: 4, kind: "issue", state: "CLOSED", title: "Issue 4", author: "someone", created_at: T0, updated_at: T0, labels: "[]" }));
     await db.run(db.k.insertInto("repo_permissions").values({ login: "rev", repo: "app", permission: "write", checked_at: T0 } as never));
     const sent: [string, Record<string, unknown>][] = [];
@@ -242,11 +244,12 @@ describe("Do it", () => {
     const audited = await db.all(db.k.selectFrom("audit").select(["login", "action"]).where("action", "in", ["assign", "act-request-reviewers", "act-reopen", "act-transfer", "act-open-issue"]));
     assert.equal(audited.length, 5);
     assert.ok(audited.every((a) => a.login === "op"));
-    // GitHub's answer now decides, not the cached permission; a repo not approved for comments refuses the press.
+    // GitHub's answer now decides, not the cached permission.
     permission = "READ";
     assert.match((await press(2, [{ kind: "request_reviewers", logins: ["rev"] }])).error ?? "", /does not have write access/);
-    await setCommentApproval(db, "op", "lib", false);
-    await assert.rejects(() => press(1, [{ kind: "open_issue", repo: "lib", title: "Another", body: "More." }]), /Comments in lib are not approved/);
+    // A press is the presser's own command: it runs in a repo whose automatic work is off too.
+    await setRepoSwitches(db, [{ repo: "lib", on: false }], "op");
+    assert.equal((await press(1, [{ kind: "open_issue", repo: "lib", title: "Another", body: "More." }])).state, "done");
   });
 
   test("a card of the retired decision system refuses and runs nothing", async () => {
@@ -258,7 +261,7 @@ describe("Do it", () => {
 
   test("a later reply replaces drafts, and a PR change refuses the cards that rest on the code", async () => {
     const db = await fresh();
-    await setLabelApproval(db, "op", "app", true);
+    await setRepoSwitches(db, [{ repo: "app", on: true }], "op");
     const g = github();
     const ask = await propose(db, 3, [{ kind: "comment" }], "Which version?");
     await propose(db, 3, [{ kind: "comment" }], "Which OS?");
@@ -322,8 +325,8 @@ describe("access", () => {
     assert.equal(writes.length, 2);
     // No route is operator-only: messages and withdrawals check who may write in the handler (refused for the viewer above).
     assert.deepEqual(writes.filter((r) => r.operator === true).map((r) => r.pattern), []);
-    assert.deepEqual((await say("operator", "Why?")).lines, []);
-    assert.equal((await say("operator", "Again?")).lines.length, 1, "the second question gets the refusal and asks nothing");
+    assert.deepEqual((await say("operator", "ask why")).lines, []);
+    assert.equal((await say("operator", "ask again")).lines.length, 1, "the second question gets the refusal and asks nothing");
   });
 });
 
@@ -331,7 +334,7 @@ describe("maintainers talk to Opus", () => {
   test("a maintainer asks Opus only with write access, with the pipeline on and a ready runner of theirs", async () => {
     const db = await fresh();
     const maint = (write: boolean, text: string): Req => ({ ...req("viewer", { repo: "app", n: "1" }, { conversation: "main", text }), user: { login: "maint", role: "maintainer", canWrite: async () => write, canRead: async () => true } });
-    const refusal = async (write: boolean) => (await postChat(db, maint(write, "Is this in scope?"))).lines.join(" ");
+    const refusal = async (write: boolean) => (await postChat(db, maint(write, "ask is this in scope"))).lines.join(" ");
     await assert.rejects(() => postChat(db, maint(false, "Hi?")), (e) => e instanceof HttpError && e.status === 403);
     assert.match(await refusal(true), /pipeline is off/);
     await setEnabled(db, true, "test");

@@ -5,6 +5,8 @@ import { activity } from "../src/dash/api/activity.ts";
 import type { Req } from "../src/dash/types.ts";
 import type { ActivityPage } from "../web/src/api/types.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
+import { rowid } from "../src/db/kx.ts";
 
 const as = (role: "viewer" | "operator", query: Record<string, string> = {}): Req => ({
   method: "GET", path: "", params: {}, query: new URLSearchParams(query), form: new URLSearchParams(), csrf: "", nonce: "",
@@ -14,7 +16,7 @@ const get = async (db: Db, role: "viewer" | "operator", q: Record<string, string
 
 test("the stream merges the sources of every item newest first, pages by cursor and hides what the viewer may not see", async () => {
   const db = await connectDb(":memory:");
-  await db.run(db.k.insertInto("repos").values([{ name: "photocraft", visibility: "public" }, { name: "secret", visibility: "private" }]));
+  await putRepos(db, [{ name: "photocraft", visibility: "public" }, { name: "secret", visibility: "private" }]);
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "photocraft" }, { name: "secret" }]).onConflict((oc) => oc.doNothing()));
   for (const [repo, n] of [["photocraft", 1], ["photocraft", 2], ["secret", 3]] as const)
     await db.run(db.k.insertInto("items").values({ repo, number: n, kind: "pr", state: "OPEN", title: `Item ${n}`, author: "dev", created_at: "2026-01-01T00:00:00Z" }));
@@ -27,11 +29,13 @@ test("the stream merges the sources of every item newest first, pages by cursor 
     { at: "2026-01-01T05:00:00Z", login: "maint", action: "set-priority", target: "photocraft#2", details: "{}" },
     { at: "2026-01-01T06:00:00Z", login: "bot", action: "review-post", target: "secret#3", details: "{}" },
   ]));
+  // The audit rows above, oldest first; a new database may hold rows of its own before them.
+  const [a1, a2, a3] = (await db.all(db.k.selectFrom("audit").select(rowid("audit").as("id")).where("target", "in", ["photocraft#1", "photocraft#2", "secret#3"]).orderBy("id"))).map((r) => `audit:${r.id}`);
   await db.run(db.k.insertInto("comments").values({ repo: "secret", number: 3, id: "c2", kind: "comment", author: "dev", created_at: "2026-01-01T07:00:00Z", body: "hidden" }));
 
   const op = await get(db, "operator");
   const ids = op.events.map((e) => e.id);
-  assert.deepEqual(ids.slice(0, 7), ["comment:c2", "audit:3", "audit:2", "audit:1", "review:opus:1", `run:${run}`, "comment:c1"]);
+  assert.deepEqual(ids.slice(0, 7), ["comment:c2", a3, a2, a1, "review:opus:1", `run:${run}`, "comment:c1"]);
   assert.deepEqual(op.events.find((e) => e.id === `run:${run}`)!.item, { repo: "photocraft", number: 1, kind: "pr", state: "open", title: "Item 1" }, "a run over two items shows once, at its first item");
   assert.equal(ids.filter((i) => i === `run:${run}`).length, 1);
 
@@ -47,7 +51,7 @@ test("the stream merges the sources of every item newest first, pages by cursor 
 
   const viewer = await get(db, "viewer");
   assert.deepEqual(viewer.events.filter((e) => e.item.repo === "secret").map((e) => e.id), [], "a hidden repo's events are left out");
-  assert.ok(!viewer.events.some((e) => e.id === "audit:2"), "a dashboard action is not a GitHub write");
-  assert.ok(viewer.events.some((e) => e.id === "audit:1"));
+  assert.ok(!viewer.events.some((e) => e.id === a2), "a dashboard action is not a GitHub write");
+  assert.ok(viewer.events.some((e) => e.id === a1));
   assert.ok(!(await get(db, "operator", { kinds: "plan" })).events.length, "plan events show only when asked for");
 });

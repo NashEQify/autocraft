@@ -56,7 +56,7 @@ export interface ItemPageHeader {
   backlog: { held: boolean; canSettle: boolean };
 }
 export interface ItemPageData {
-  repo: RepoName; number: number; kind: ItemKind; state: ItemState; title: string; author: string; stamp: string; header: ItemPageHeader;
+  repo: RepoName; number: number; kind: ItemKind; state: ItemState; draft: boolean; title: string; author: string; stamp: string; header: ItemPageHeader;
   status: ItemStatus; bar: ItemBar; costUsd: number; reviews: ReviewHistory; timeline: TimelineEntry[]; github: GithubSide;
   /** PRs: our own build of the newest head; null when the pr-builds switch is off or there is none. */
   prBuild: ItemPrBuild | null;
@@ -109,7 +109,7 @@ function itemOf(c: Ctx, f: ItemPageFacts, extra: { tier: Tier; discord: DiscordI
   return {
     kind: pr ? "pr" : "issue", state: itemState(it.state), title: it.title ?? "", body: it.body ?? "", author: it.author ?? "", additions: it.additions ?? 0, deletions: it.deletions ?? 0,
     labels: labelsOf(it.labels), createdAt: it.created_at ?? "", updatedAt: it.updated_at ?? "", closedAt: it.closed_at, mergedAt: it.merged_at, mergedBy: it.merged_by,
-    pipelineOn: f.tracked?.pipeline === true, ciChecks: pr ? ciChecksOf(f) : [], files: pr ? f.trace.detail.files.map((x) => ({ path: x.path, additions: x.additions, deletions: x.deletions })) : [],
+    pipelineOn: f.tracked?.on === true, ciChecks: pr ? ciChecksOf(f) : [], files: pr ? f.trace.detail.files.map((x) => ({ path: x.path, additions: x.additions, deletions: x.deletions })) : [],
     tier: extra.tier, discord: extra.discord, releases: extra.releases, queue: extra.slot,
     // The operator's instructions are shown to those who see the internals only.
     preapproval: pre && !staff ? { ...pre, instructions: "" } : pre,
@@ -297,7 +297,7 @@ export async function itemPage(db: Db, req: Req): Promise<ItemPageData | ItemPag
   const costUsd = facts.trace.runs.reduce((s, r) => s + (r.costUsd ?? 0), 0);
   const ours = c.own;
   return {
-    repo: c.repo, number: c.n, kind: it.kind, state: it.state, title: it.title, author: it.author, stamp,
+    repo: c.repo, number: c.n, kind: it.kind, state: it.state, draft: it.kind === "pr" && Number(row.is_draft) === 1, title: it.title, author: it.author, stamp,
     header: headerOf(c, facts, it, backlog), status, bar: barOf(c, { kind: it.kind, state: it.state, mergedAt: it.mergedAt, pipelineOn: it.pipelineOn }, status, facts), costUsd,
     reviews: it.kind === "pr" ? reviewsOf(c, facts, headNow, ev) : { latest: null, earlier: [] },
     timeline: timelineOf(c, ev, pre, impl, facts, prBuildsOn).slice(-200),

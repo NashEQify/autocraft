@@ -9,6 +9,7 @@ import { connectDb } from "./helpers/raw-db.ts";
 import { listWorkflows } from "../src/data/workflow/index.ts";
 import { insertWorkflow, updateWorkflow } from "../src/workflow/store.ts";
 import { SCRATCH } from "./scratch.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 const as = (role: "viewer" | "maintainer"): Req => ({
   method: "GET", path: "", params: { repo: "open-app", n: "2" }, query: new URLSearchParams(), form: new URLSearchParams(), csrf: "", nonce: "",
@@ -20,7 +21,7 @@ test("the item page read gives a viewer no security findings, and a maintainer g
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "maintain-item-")), "dash.db"));
   const now = new Date().toISOString();
   await db.run(db.k.insertInto("tracked_repos").values({ name: "open-app", pipeline: 1, workflow: "new" }));
-  await db.run(db.k.insertInto("repos").values({ name: "open-app", visibility: "public" }));
+  await putRepos(db, { name: "open-app", visibility: "public" });
   await db.run(db.k.insertInto("main.items").values({ repo: "open-app", number: 2, kind: "pr", state: "OPEN", title: "Fix", body: "", head_oid: "h2", author: "a", created_at: now, updated_at: now }));
   await db.run(db.k.insertInto("security_scans").values({ id: 7, repo: "open-app", state: "done", started_by: "boss", started_at: now }));
   await db.run(db.k.insertInto("security_findings").values({
@@ -40,7 +41,7 @@ test("the item page read gives a viewer no security findings, and a maintainer g
   // A blocker's recommendation shows like any other, and a viewer reads none of the landing fix.
   const id = (await listWorkflows(db, { refs: [{ repo: "open-app", number: 2 }] }))[0]!.id;
   await updateWorkflow(db, id, { state: "blocked", blocker: "failed-twice", rec: { text: "Try the fix-up again, then merge.", parts: { fix: [], drop: [] }, merges: true, again: "fixup" } });
-  assert.match((await item(db, as("maintainer"))).status!.rec ?? "", /^Try the fix-up again, then merge\. Reply yes/);
+  assert.match((await item(db, as("maintainer"))).status!.rec ?? "", /^Try the fix-up again, then merge\. Reply to go ahead/);
   assert.equal((await item(db, as("viewer"))).status!.rec, null);
 });
 

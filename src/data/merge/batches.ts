@@ -8,7 +8,7 @@ import { applyLocal } from "../mirror/index.ts";
 import { addStageEvents } from "../planner/index.ts";
 import { loadItemAreas } from "../triage/index.ts";
 import { batchViews, headOf, holdsMembers, publishDelayMs, refOf, short, toBatchView } from "./read.ts";
-import { ACTIVE_BATCH, MAX_BATCH, START_BATCH } from "./types.ts";
+import { ACTIVE_BATCH, MAX_BATCH, PUBLISH_FAILED, START_BATCH } from "./types.ts";
 import type { BatchByTask, BatchDue, BatchEnd, BatchLanded, BatchListRow, BatchPageView, BatchRun, BatchState, BatchUpdate, BatchView, HeadRef, HiddenRepos, NewBatch } from "./types.ts";
 
 const sizeOf = (n: number | undefined): number => (n !== undefined && Number.isInteger(n) && n >= 1 && n <= MAX_BATCH ? n : START_BATCH);
@@ -29,6 +29,11 @@ export async function loadBatches(db: Db, ids: number[]): Promise<Map<number, Ba
   if (ids.length === 0) return new Map();
   const rows = await queryDb(db).all(batchViews(db).where(kx.inList(db, "b.id", ids, "bigint")));
   return new Map(rows.map((r) => [r.id, toBatchView(r)]));
+}
+
+/** Every batch that is still being worked on (ACTIVE_BATCH), with members, oldest first. 1 statement. */
+export async function loadActiveBatches(db: Db): Promise<BatchView[]> {
+  return (await queryDb(db).all(batchViews(db).where("b.state", "in", ACTIVE_BATCH).orderBy("b.id"))).map(toBatchView);
 }
 
 /** One-key wrapper over `loadBatches`. */
@@ -61,6 +66,13 @@ export async function loadBatchPage(db: Db, id: number): Promise<BatchPageView |
     batch: toBatchView(batch), parent: (parent_state as BatchState | null) ?? null,
     children: kx.parseJsonRows<{ id: number; created_at: string }>(children).map((c) => ({ id: c.id, createdAt: c.created_at })),
   };
+}
+
+/** Batches of the repo that ended without landing since `since` and have a PR, with members. 1 statement. */
+export async function loadEndedWithPr(db: Db, repo: string, since: string): Promise<BatchView[]> {
+  const rows = await queryDb(db).all(batchViews(db).where("b.repo", "=", repo).where("b.state", "in", ["superseded", "split", "failed"])
+    .where("b.pr_number", "is not", null).where("b.updated_at", ">=", since).orderBy("b.id"));
+  return rows.map(toBatchView);
 }
 
 /** Active batches with members, optionally of some repos and not hidden. 1 statement. */
@@ -104,9 +116,32 @@ export async function loadBatchesByTask(db: Db, taskIds: number[]): Promise<Map<
 
 /** Active batches that are open, or checking and past their retry wait, with member refs. */
 export async function loadBatchDue(db: Db, now: Date): Promise<BatchDue[]> {
-  const rows = (await queryDb(db).all(batchViews(db).where("b.state", "in", ACTIVE_BATCH).orderBy("b.id"))).map(toBatchView);
-  return rows.filter((b) => b.state === "open" || now.getTime() - Date.parse(b.updated_at) >= publishDelayMs(b.retries))
+  return (await loadActiveBatches(db)).filter((b) => b.state === "open" || now.getTime() - Date.parse(b.updated_at) >= publishDelayMs(b.retries))
     .map((b) => ({ repo: b.repo, id: b.id, memberRefs: b.members.map((m) => refOf(b.repo, m.number)) }));
+}
+
+/**
+ * Per repo, the publish failures since its last batch PR opened, from the batches updated since `since` (newest first): how many
+ * batches in a row failed to push or open their PR, and when the newest of them ended. 1 statement.
+ */
+export async function loadPublishFailures(db: Db, since: string, repos?: string[]): Promise<Map<string, { count: number; at: string }>> {
+  if (repos && repos.length === 0) return new Map();
+  const q = queryDb(db);
+  // Only the batches that count are read: the failed ones and the ones whose PR opened (merge_batches_updated bounds the range).
+  const rows = await q.all(q.k.selectFrom("merge_batches as b").select(["b.repo", "b.state", "b.summary", "b.pr_number", "b.updated_at"])
+    .where("b.updated_at", ">=", since).where((eb) => eb.or([eb("b.state", "=", "failed"), eb("b.pr_number", "is not", null)]))
+    .$if(!!repos, (s) => s.where(kx.inList(db, "b.repo", repos!))).orderBy("b.id", "desc"));
+  const out = new Map<string, { count: number; at: string }>(), done = new Set<string>();
+  for (const r of rows) {
+    if (done.has(r.repo)) continue;
+    // A batch whose PR opened ends the run of failures; a batch that failed before it had a PR for another reason does not count.
+    if (r.pr_number !== null) { done.add(r.repo); continue; }
+    if (r.state !== "failed" || !r.summary?.startsWith(PUBLISH_FAILED)) continue;
+    const o = out.get(r.repo);
+    if (o) o.count++;
+    else out.set(r.repo, { count: 1, at: r.updated_at });
+  }
+  return out;
 }
 
 /** Opens a batch in one `db.write`: branch name, batch row, member rows and the `batch-start` audit row. */
@@ -119,7 +154,8 @@ export async function openBatch(db: Db, b: NewBatch): Promise<{ id: number; bran
     const branch = `${prefix}${Number(n) + 1}`;
     const row = (await q.get(q.k.insertInto("merge_batches").values({
       repo: b.repo, branch, state: "checking", base_sha: b.baseSha, commit_sha: b.commitSha, parent_id: b.parentId, task_id: b.taskId, created_at: b.at, updated_at: b.at,
-      build_state: b.build, build_tries: b.build === "pending" ? 1 : 0,
+      build_state: b.build, build_tries: b.build === "pending" ? 1 : 0, topped_up: b.toppedUp ? 1 : 0, opened_at: b.openedAt ?? null,
+      below_id: b.belowId ?? null, root_sha: b.rootSha ?? null, side: b.side ? 1 : 0,
     }).returning("id")))!;
     const id = Number(row.id);
     for (const values of kx.batches(b.members.map((m, i) => ({ batch_id: id, repo: b.repo, number: m.number, head_oid: m.head_oid, position: i }))))
@@ -131,7 +167,7 @@ export async function openBatch(db: Db, b: NewBatch): Promise<{ id: number; bran
 
 const COLUMN_TYPE = {
   state: "text", commit_sha: "text", base_sha: "text", task_id: "bigint", retries: "bigint", pr_number: "bigint", pr_url: "text", summary: "text",
-  fork: "text", merge_sha: "text", build_state: "text", build_tries: "bigint", ci_reruns: "bigint", ci_rerun_at: "text",
+  fork: "text", merge_sha: "text", build_state: "text", build_tries: "bigint", ci_reruns: "bigint", ci_rerun_at: "text", opened_at: "text",
 } as const satisfies Record<string, kx.ElemType>;
 
 type Changed = { id: number; repo: string; branch: string };
@@ -246,6 +282,46 @@ export async function setBatchSize(db: Db, repo: string, n: number, _by?: string
   await q.run(q.k.insertInto("merge_repo_state").values({ repo, batch_size: size, updated_at: new Date().toISOString() })
     .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["batch_size", "updated_at"]))));
   return size;
+}
+
+/** Most cars a repo's merge train may have in flight. */
+export const MAX_TRAIN_DEPTH = 4;
+export type TrainState = { repo: string; depth: number; note: string | null };
+
+/** Merge train depth (null: 1) and note of the repos with a row, or of `repos` (a repo with no row at depth 1). 1 statement. */
+export async function loadTrains(db: Db, repos?: string[]): Promise<TrainState[]> {
+  const q = queryDb(db);
+  const rows = repos && repos.length === 0 ? [] : await q.all(q.k.selectFrom("merge_repo_state").select(["repo", "train_depth", "train_note"]).$if(!!repos, (s) => s.where(kx.inList(db, "repo", repos!))).orderBy("repo"));
+  const depthOf = (n: number | null) => (n !== null && Number.isInteger(n) && n >= 1 && n <= MAX_TRAIN_DEPTH ? n : 1);
+  const out = rows.map((r) => ({ repo: r.repo, depth: depthOf(r.train_depth), note: r.train_note }));
+  for (const repo of repos ?? []) if (!out.some((t) => t.repo === repo)) out.push({ repo, depth: 1, note: null });
+  return out;
+}
+
+/** Sets the repo's merge train depth (1 to MAX_TRAIN_DEPTH) and audits the change as `merge-train-depth`. Returns the previous depth. */
+export async function saveTrainDepth(db: Db, repo: string, depth: number, by: string): Promise<number> {
+  const q = queryDb(db);
+  return await db.write(async () => {
+    const was = (await loadTrains(db, [repo]))[0]!.depth;
+    if (was === depth) return was;
+    const at = new Date().toISOString();
+    await q.run(q.k.insertInto("merge_repo_state").values({ repo, batch_size: START_BATCH, updated_at: at, train_depth: depth })
+      .onConflict((oc) => oc.column("repo").doUpdateSet({ train_depth: depth, updated_at: at })));
+    await addAudit(db, [{ login: by, action: "merge-train-depth", target: repo, at, details: { depth, was } }]);
+    return was;
+  });
+}
+
+/** Sets or clears the note that holds the repo's merge train to one car, audited as `merge-train-note` when it changes. */
+export async function saveTrainNote(db: Db, repo: string, note: string | null, by: string): Promise<void> {
+  const q = queryDb(db);
+  await db.write(async () => {
+    if ((await loadTrains(db, [repo]))[0]!.note === note) return;
+    const at = new Date().toISOString();
+    await q.run(q.k.insertInto("merge_repo_state").values({ repo, batch_size: START_BATCH, updated_at: at, train_note: note })
+      .onConflict((oc) => oc.column("repo").doUpdateSet({ train_note: note, updated_at: at })));
+    await addAudit(db, [{ login: by, action: "merge-train-note", target: repo, at, details: { note } }]);
+  });
 }
 
 /** Batch sizes per repo; a requested repo with no row gets the starting size. */

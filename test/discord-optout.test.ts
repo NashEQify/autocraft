@@ -16,6 +16,7 @@ import type { Search } from "../src/discord/search.ts";
 import { countOf } from "../src/discord/store.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "discord-optout-"));
@@ -58,7 +59,7 @@ const started = async (): Promise<string[]> =>
 
 before(async () => {
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "photocraft" }]).onConflict((oc) => oc.doNothing()));
-  await db.run(db.k.insertInto("repos").values([{ name: "photocraft", owner: "storytold", visibility: "public" }]).onConflict((oc) => oc.doNothing()));
+  await putRepos(db, [{ name: "photocraft", owner: "storytold", visibility: "public" }]);
   await db.run(db.k.insertInto("discord_channels").values([{ channel_id: "c1", guild_id: "g1", guild_name: "G", name: "dev", watched: 1 }]));
   for (const n of [4, 7]) {
     await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: n, kind: "pr", state: "OPEN", title: `Fix ${n}`, body: "", url: `https://github.com/storytold/photocraft/pull/${n}` }));

@@ -60,7 +60,7 @@ test("a merge refused for a reason other than CI or mergeable blocks the merge; 
   assert.deepEqual([state.state, state.waitCode, state.waitKind], ["refused", "refusal-retry", "system"]);
 });
 
-test("a batch the PR failed alone in waits on a person until the PR is handed over anew", async () => {
+test("an approved PR that failed alone in a batch gets its branch updated, and a second lone failure is a person's", async () => {
   const { world } = await import("./world-db.ts");
   const w = await (await (await (await (await (await world()).repo()).acting()).pr(1)).review(1)).verified(1);
   try {
@@ -68,15 +68,20 @@ test("a batch the PR failed alone in waits on a person until the PR is handed ov
     await w.premerge(1, "clean");
     await w.handedOver(1);
     const at = (await w.rows("SELECT head, updated_at FROM preapprovals WHERE number = 1"))[0] as { head: string; updated_at: string };
-    const failed = async (minutes: number) => {
-      const t = new Date(Date.parse(at.updated_at) + minutes * 60_000).toISOString();
-      const b = (await w.db.get(w.db.k.insertInto("main.merge_batches").values({ repo: "app", branch: "b", state: "failed", base_sha: "m", commit_sha: "c", summary: "CI failed", created_at: t, updated_at: t }).returning("id")))!;
+    await w.db.run(w.db.k.updateTable("items").set({ base_ref: "main" }).where("number", "=", 1));
+    const failed = async (t: string, branch: string) => {
+      const b = (await w.db.get(w.db.k.insertInto("main.merge_batches").values({ repo: "app", branch, state: "failed", base_sha: "m", commit_sha: "c", summary: "upstream CI failed on the batch PR: tests", created_at: t, updated_at: t }).returning("id")))!;
       await w.db.run(w.db.k.insertInto("main.merge_batch_prs").values({ batch_id: b.id, number: 1, head_oid: at.head, position: 0 }));
       const p = await w.prPlan(1);
-      return [p.state === "batch-failed", p.actions.some((a) => a.kind === "merge"), p.waitCode];
+      return [p.state === "batch-failed", p.actions.filter((a) => a.kind === "merge" || a.kind === "conflict").map((a) => `${a.kind}${a.params?.update ? ":update" : ""}`), p.waitKind, p.waitCode];
     };
-    assert.deepEqual(await failed(-5), [false, true, null]);
-    assert.deepEqual(await failed(5), [true, false, "batch-failed"]);
+    const later = (minutes: number) => new Date(Date.parse(at.updated_at) + minutes * 60_000).toISOString();
+    // A batch that failed before the workflow and its hand-over says nothing about this merge.
+    assert.deepEqual(await failed("2025-12-30T00:00:00Z", "b0"), [false, ["merge"], null, null]);
+    // Failing alone is the PR's own failure on the default branch: its branch is updated so its CI and the CI fix meet it, and nobody is asked.
+    assert.deepEqual(await failed(later(5), "b1"), [true, ["conflict:update"], "system", "base-update"]);
+    // Failing alone again is a person's.
+    assert.deepEqual(await failed(later(10), "b2"), [true, [], "person", "batch-failed"]);
   } finally { w.close(); }
 });
 

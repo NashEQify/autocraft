@@ -20,11 +20,12 @@ import { MAX_DIFF_CHARS, cachedDiff, cachedDiffBase, codeDiff, ghDelta, ghDiff, 
 import { roundOwnDiffs, type OwnDiffReader } from "./round-diff.ts";
 import { CARRIED } from "./carry.ts";
 import { selectOpusCandidates, type OpusCandidate } from "./opus-candidates.ts";
-import { carriedOutcome, rawReason, type EarlierOpus, type OpusPr, type OpusReview, type UnappliedFix } from "./opus-parse.ts";
+import { carriedOutcome, doubtRisk, rawReason, type Doubt, type EarlierOpus, type OpusPr, type OpusReview, type UnappliedFix } from "./opus-parse.ts";
 import { ourCommitsSince } from "./ours.ts";
 import { relatedStatements } from "../memory/retrieve.ts";
 import { REPO_PATH } from "../sandbox/command.ts";
 import { checkoutForPr } from "../sandbox/index.ts";
+import { defaultReviewWorkspace, inReviewWorkspace, type ReviewWorkspaceDeps } from "../fixsession/review.ts";
 import { referenceDir } from "../reference.ts";
 import { defaultSemanticDeps, type SemanticDeps } from "../reference-lint.ts";
 import { jobItem } from "../runner/job-items.ts";
@@ -78,6 +79,8 @@ export type OpusDeps = {
   semantic?: SemanticDeps;
   /** The PR's own diffs at two heads, for the review round; absent: unavailable, so the round reviews the whole diff where it fits. */
   ownDiffs?: OwnDiffReader;
+  /** Where a review can run in a workspace of its own (src/fixsession/review.ts); absent: always read-only. */
+  workspace?: ReviewWorkspaceDeps | null;
 };
 export type OpusSummary = {
   runId: string; repo: string; candidates: number; reviewed: number; dropped: number;
@@ -90,11 +93,12 @@ const now = () => new Date().toISOString();
 const refOf = (c: { repo: string; number: number }) => `${c.repo}#${c.number}`;
 
 export function defaultOpusDeps(): OpusDeps {
-  return { querier: new Client(500), fetchDiff: ghDiff, fetchDelta: ghDelta, model: PROMPT.models[0]!, maxChars: MAX_DIFF_CHARS, checkout: (r, n, h) => checkoutForPr(r, n, h, console.log), ownDiffs: roundOwnDiffs };
+  return { querier: new Client(500), fetchDiff: ghDiff, fetchDelta: ghDelta, model: PROMPT.models[0]!, maxChars: MAX_DIFF_CHARS, checkout: (r, n, h) => checkoutForPr(r, n, h, console.log), ownDiffs: roundOwnDiffs, workspace: defaultReviewWorkspace() };
 }
 
 type Saved = { snap?: Snapshot; mode: "full" | "delta" | "carried"; base: string | null; model: string | null; review: OpusReview;
-  /** The base branch the reviewed diff was read against (a delta or carried review: the earlier review's); absent: the cached diff's, else the mirrored base. */ baseRef?: string | null };
+  /** The base branch the reviewed diff was read against (a delta or carried review: the earlier review's); absent: the cached diff's, else the mirrored base. */ baseRef?: string | null;
+  /** A too-large hold: the diff size cap it was made under. */ sizeCap?: number };
 
 /**
  * Stores the Opus row of a head commit, then a `reviewed` stages row and a take/hold/close
@@ -113,8 +117,8 @@ export async function saveOpus(db: Db, runId: string | null, c: { repo: string; 
   ]);
   await saveReviews(db, [{
     runId, repo: c.repo, number: c.number, head: c.head_oid, mode: s.mode, base: s.base, baseRef: baseRef ?? null, defaultBranch: repos.get(c.repo)?.default_branch ?? null,
-    model: s.model, review: { verdict: r.verdict, sure: r.sure, reason: r.reason, fixes: r.fixes as never, risks: r.risks, workflow: (r.workflow ?? null) as never, summary: r.summary, why: r.why, public: r.public, conflicts: r.conflicts, claims: r.claims },
-    ...(s.snap ? { snap: { seen: s.snap.seen, hash: s.snap.hash } } : {}), blockedBy: blockers, jobId: currentJobId(),
+    model: s.model, review: { verdict: r.verdict, sure: r.sure, reason: r.reason, fixes: r.fixes as never, risks: r.risks, workflow: (r.workflow ?? null) as never, decision: r.decision ?? null, doubts: r.doubts ?? [], summary: r.summary, why: r.why, public: r.public, conflicts: r.conflicts, claims: r.claims },
+    ...(s.snap ? { snap: { seen: s.snap.seen, hash: s.snap.hash } } : {}), blockedBy: blockers, jobId: currentJobId(), ...(s.sizeCap !== undefined ? { sizeCap: s.sizeCap } : {}),
   }]);
 }
 
@@ -202,7 +206,7 @@ export type PreparedOpus =
   | { kind: "off"; why: string }
   | { kind: "large"; mode: "full" | "delta"; base: string | null; baseRef: string | null; /** Why, when it is not the whole PR's size (the review round's). */ reason?: string }
   | { kind: "no-threads"; error: string }
-  | { kind: "ready"; input: OpusPr; snap: Snapshot; mode: "full" | "delta"; base: string | null; baseRef: string | null; /** A maintainer's entry was left out of the discussion for length. */ maintDropped?: boolean };
+  | { kind: "ready"; input: OpusPr; snap: Snapshot; mode: "full" | "delta"; base: string | null; baseRef: string | null; /** A maintainer's entry was left out of the discussion for length. */ maintCut?: boolean };
 
 /** The person's decision that the change belongs in the app (core settledBy), as the prompt input carries it. */
 export function scopeSettled(w: ItemWorkflow | undefined): { scope_settled?: NonNullable<OpusPr["scope_settled"]> } {
@@ -293,12 +297,12 @@ export async function prepareOpusInput(db: Db, repo: string, c: OpusCandidate, d
     if (dd.text && !dd.testsOmitted.length) { mode = "delta"; diff = dd.text; base = earlier.head; }
   }
   if (diff.length > deps.maxChars) return { kind: "large", mode, base, baseRef };
-  let discussion: DiscussionEntry[], snap: Snapshot, maintDropped: boolean;
+  let discussion: DiscussionEntry[], snap: Snapshot, maintCut: boolean;
   try {
     // What the PR's previous review read is not lost to the budget silently: only maintainers' words since then must fit.
     const latest = rows.get(ref)?.[0];
     const since = latest ? latest.seen_at ?? latest.at : "";
-    ({ entries: discussion, snap, maintDropped } = await discussionOf(db, repo, c.number, deps.querier ? await withRetry(() => liveDiscussion(deps.querier!, db, repo, c.number)) : undefined, since));
+    ({ entries: discussion, snap, maintCut } = await discussionOf(db, repo, c.number, deps.querier ? await withRetry(() => liveDiscussion(deps.querier!, db, repo, c.number)) : undefined, since));
   } catch (e) {
     return { kind: "no-threads", error: String((e as Error).message ?? e) };
   }
@@ -316,7 +320,7 @@ export async function prepareOpusInput(db: Db, repo: string, c: OpusCandidate, d
     related_open: await relatedOpen(db, repo, c.number, cd.files),
     statements: await relatedStatements(db, repo, c.number), ...scope,
   };
-  return { kind: "ready", input, snap, mode, base, baseRef, ...(maintDropped ? { maintDropped } : {}) };
+  return { kind: "ready", input, snap, mode, base, baseRef, ...(maintCut ? { maintCut } : {}) };
 }
 
 export async function runOpusReview(db: Db, params: OpusParams, log: (line: string) => void = console.log, deps: OpusDeps = defaultOpusDeps()): Promise<OpusSummary> {
@@ -403,7 +407,7 @@ export async function runOpusReview(db: Db, params: OpusParams, log: (line: stri
     }
     if (p.kind === "large") {
       const r: OpusReview = { ref: refOf(c), verdict: "hold", sure: true, reason: p.reason ?? TOO_LARGE, fixes: [], risks: [], summary: null, why: null, public: null, conflicts: [], claims: [], blocked_by: [] };
-      await saveOpus(db, runId, c, { mode: p.mode, base: p.base, baseRef: p.baseRef, model: null, review: r });
+      await saveOpus(db, runId, c, { mode: p.mode, base: p.base, baseRef: p.baseRef, model: null, review: r, sizeCap: deps.maxChars });
       await tally(c, r);
       params.onHandled?.(++handled);
       return;
@@ -414,36 +418,41 @@ export async function runOpusReview(db: Db, params: OpusParams, log: (line: stri
       return;
     }
     const { input, snap, mode, base, baseRef } = p;
-    const checkout = (await deps.checkout?.(repo, c.number, c.head_oid)) ?? undefined;
-    if (checkout) input.repo_dir = REPO_PATH;
     input.workflow = true;
     const dir = referenceDir(repo);
     const semantic = dir ? deps.semantic ?? defaultSemanticDeps(db, input.ref) : undefined;
-    const r = await runModelStep(db, REVIEW_OPUS, input, {
-      model: deps.model, checkout, reference: checkout ? dir : undefined, ctx: { dir, semantic },
-      usage: { run: runId, agent: `opus-${refOf(c).replace("#", "-")}`, stage: "review", items: (ok) => (ok ? 1 : 0) },
-      onReply: (reply) => {
-        if (reply.fixTurn) log(`  ${refOf(c)}: reply lint: ${reply.problems?.length ? `${reply.problems.length} problems left after the fix turn` : "fixed by one fix turn"}`);
-        else if (reply.problems?.length) log(`  ${refOf(c)}: reply lint: ${reply.problems.length} problems, no fix turn possible`);
-      },
+    const r = await inReviewWorkspace(db, deps.workspace, c, c.head_oid, log, async (workspace) => {
+      const checkout = workspace ? undefined : (await deps.checkout?.(repo, c.number, c.head_oid)) ?? undefined;
+      if (checkout) input.repo_dir = REPO_PATH;
+      return await runModelStep(db, REVIEW_OPUS, input, {
+        model: deps.model, checkout, reference: checkout || workspace ? dir : undefined, ...(workspace && { workspace }), ctx: { dir, semantic },
+        usage: { run: runId, agent: `opus-${refOf(c).replace("#", "-")}`, stage: "review", items: (ok) => (ok ? 1 : 0) },
+        onReply: (reply) => {
+          if (reply.fixTurn) log(`  ${refOf(c)}: reply lint: ${reply.problems?.length ? `${reply.problems.length} problems left after the fix turn` : "fixed by one fix turn"}`);
+          else if (reply.problems?.length) log(`  ${refOf(c)}: reply lint: ${reply.problems.length} problems, no fix turn possible`);
+        },
+      });
     });
     let got: OpusReview | null = r.ok ? r.value.review : null;
     const gotText = r.ok ? r.value.text : "";
     if (got) {
       // The outcome is read from the uncut reason, as the lint does.
       const outcomes = (input.unapplied_fixes ?? []).map((u) => ({ ...u, outcome: carriedOutcome({ ...got!, reason: rawReason(gotText) ?? got!.reason }, u) }));
-      // A take that neither made nor explained an earlier fix goes to a person before it can merge.
+      // A take that neither made nor explained an earlier fix after the fix turn asked it to is an incomplete answer: a doubt, filed as a follow-up when the PR merges.
       if (got.verdict === "take") {
-        const risks = outcomes.filter((u) => u.outcome === "unaddressed").map((u) => `an earlier fix was neither made nor explained: ${u.file}: ${u.change.length > 100 ? `${u.change.slice(0, 100)}...` : u.change}`);
-        if (risks.length) got = { ...got, sure: false, risks: [...got.risks, ...risks] };
+        const left = outcomes.filter((u) => u.outcome === "unaddressed").map((u): Doubt => ({ doubt: `an earlier fix was neither made nor explained: ${u.file}: ${u.change.length > 100 ? `${u.change.slice(0, 100)}...` : u.change}`, tried: "" }));
+        if (left.length) got = { ...got, doubts: [...got.doubts ?? [], ...left], risks: [...got.risks, ...left.map(doubtRisk)] };
       }
-      // A maintainer's word the model was not shown leaves the take to a person.
-      if (p.maintDropped && got.sure && (got.verdict === "take" || got.verdict === "take-fix")) got = { ...got, sure: false, risks: [...got.risks, "a maintainer's comment was left out of the review for length"] };
+      // A maintainer's entry too long even for its own budget was shown by its start and end: a risk note only, since a follow-up issue
+      // saying so would be filed on every such PR and tell nobody what to fix.
+      if (p.maintCut) got = { ...got, risks: [...got.risks, "a maintainer's comment was too long to show whole; the review read its start and end"] };
       await saveOpus(db, runId, c, { mode, base, baseRef, model: (r.ok && r.model) || deps.model, review: got, snap });
       await tally(c, got);
     } else {
-      await recordReviewFailure(db, c.repo, c.number, c.head_oid);
-      await jobItem(db, c.repo, c.number, "no valid Opus review", log);
+      // A call lost with its Task Runner, or to an outage, says nothing about the PR: it counts apart and never holds the PR for a person.
+      const lost = !r.ok && r.lost === true;
+      await recordReviewFailure(db, c.repo, c.number, c.head_oid, Date.now(), lost);
+      await jobItem(db, c.repo, c.number, lost ? "no Opus review: the call ended without a reply" : "no valid Opus review", log);
       summary.missing.push(refOf(c));
     }
     params.onHandled?.(++handled);

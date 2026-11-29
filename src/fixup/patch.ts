@@ -10,6 +10,12 @@ import { wholeReplyJson } from "../core/reply-json.ts";
 import { rustTokens, rustTokenSpans } from "../cifix/guard.ts";
 
 export const MAX_CHANGED_LINES = 300;
+/** Characters of a PR's diff a fix-up shows the model (src/fixup/index.ts holds a PR over it without a checkout, and trims it with one); a fix session's task message is held to it too. */
+export const DIFF_CAP = 60_000;
+/** The start of the hold reason of a review fix-up over DIFF_CAP that can only be sent as a patch; switching fix sessions on for fix-ups clears it (src/fixsession/switch.ts). */
+/** The start of the hold reason of a conflict in generated files without a fix session; switching fix sessions on for conflicts clears it (src/fixsession/switch.ts). */
+export const GENERATED_HOLD = "the conflicted files are generated output";
+export const PATCH_DIFF_HOLD = `the PR diff is over the ${DIFF_CAP} character limit of a fix-up sent as a patch`;
 
 export type PatchCheck = { ok: true; patch: string; files: string[]; changed: number } | { ok: false; reason: string };
 
@@ -172,20 +178,39 @@ const REJECT_HEADER = /^(old mode|new mode|new file mode|deleted file mode|renam
 const HUNK = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/;
 
 /**
- * Accepts only content edits to existing regular files named in `allowed` (any file `canEdit` accepts when null):
- * no new, deleted, renamed, mode-changed, symlink or binary files, at most
- * MAX_CHANGED_LINES added plus removed lines.
+ * What a patch may do beyond content edits of existing files. `lineCap`: the most added plus removed lines, null for none
+ * (default MAX_CHANGED_LINES). `newFile`: whether a new regular text file may be added at a path (it then needs no place in
+ * `allowed`). `deletes`: whether a regular file `canEdit` accepts, and `allowed` names when given, may be deleted; a rename
+ * is a deletion and a new file (the diff is read with --no-renames).
  */
-export function validatePatch(text: string, allowed: string[] | null, canEdit: (path: string) => boolean = editable): PatchCheck {
-  const patch = recountHunks(extractDiff(text));
-  if (!patch.startsWith("diff --git ")) return { ok: false, reason: "the reply is not a unified diff" };
+export type PatchRules = {
+  lineCap?: number | null; newFile?: (path: string) => boolean; deletes?: boolean;
+  /** `text` is git's own diff (a workspace's), read as it is: no fence or prose taken off, no CRLF made LF, no hunk recount. */
+  exact?: boolean;
+};
+
+/**
+ * Accepts only content edits to existing regular files named in `allowed` (any file `canEdit` accepts when null), and the
+ * new and deleted files `rules` allow: no renamed, mode-changed, symlink or binary files, at most `rules.lineCap`
+ * (default MAX_CHANGED_LINES) added plus removed lines.
+ */
+export function validatePatch(text: string, allowed: string[] | null, canEdit: (path: string) => boolean = editable, rules: PatchRules = {}): PatchCheck {
+  const lineCap = rules.lineCap === undefined ? MAX_CHANGED_LINES : rules.lineCap;
+  const patch = rules.exact ? text.replace(/\n$/, "") : recountHunks(extractDiff(text));
+  if (!patch.startsWith("diff --git ")) return { ok: false, reason: rules.exact ? "the change is not a git diff" : "the reply is not a unified diff" };
   const lines = patch.split("\n");
   if (lines[lines.length - 1] === "") lines.pop();
   const files: string[] = [];
   let changed = 0;
   let cur: string | null = null;
   let sawOld = false, sawNew = false, hunks = 0;
-  const closeFile = (): string | null => (cur !== null && (!sawOld || !sawNew || hunks === 0) ? `incomplete diff for ${cur}` : null);
+  /** The current file is one `rules` allow to be added or deleted; an empty one has no file lines and no hunk. */
+  let added = false, deleted = false;
+  const closeFile = (): string | null => {
+    if (cur === null) return null;
+    if ((added || deleted) && !sawOld && !sawNew && hunks === 0) return null;
+    return !sawOld || !sawNew || hunks === 0 ? `incomplete diff for ${cur}` : null;
+  };
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i]!;
     if (l.startsWith("diff --git ")) {
@@ -195,12 +220,24 @@ export function validatePatch(text: string, allowed: string[] | null, canEdit: (
       if (!m || m[1] !== m[2]) return { ok: false, reason: `unsupported file header: ${l.slice(0, 100)}` };
       cur = m[1]!;
       if (!safePath(cur)) return { ok: false, reason: `unsafe path ${cur}` };
-      if (!canEdit(cur)) return { ok: false, reason: `${cur} is not a file a fix-up may edit` };
-      if (allowed && !allowed.includes(cur)) return { ok: false, reason: `${cur} is not a file named in the review's fixes` };
+      // Git writes a new or deleted file's mode line right after the file header.
+      const next = lines[i + 1] ?? "";
+      added = !!rules.newFile && next.startsWith("new file mode ");
+      deleted = !!rules.deletes && next.startsWith("deleted file mode ");
+      if (added) {
+        if (!rules.newFile!(cur)) return { ok: false, reason: `${cur} is not a file this change may add` };
+      } else {
+        if (!canEdit(cur)) return { ok: false, reason: `${cur} is not a file a fix-up may edit` };
+        if (allowed && !allowed.includes(cur)) return { ok: false, reason: `${cur} is not a file named in the review's fixes` };
+      }
       if (files.includes(cur)) return { ok: false, reason: `${cur} appears twice` };
       files.push(cur);
       sawOld = sawNew = false;
       hunks = 0;
+      if (added || deleted) {
+        if (next !== `${added ? "new" : "deleted"} file mode 100644`) return { ok: false, reason: `${cur} is not a plain file (${next.slice(0, 40)})` };
+        i++;
+      }
       continue;
     }
     if (cur === null) return { ok: false, reason: "text before the first file header" };
@@ -210,12 +247,12 @@ export function validatePatch(text: string, allowed: string[] | null, canEdit: (
       if (!idx) return { ok: false, reason: `${cur} has an index line that is not a plain file mode` };
     }
     if (l.startsWith("--- ")) {
-      if (l !== `--- a/${cur}`) return { ok: false, reason: `unexpected old file line for ${cur}` };
+      if (l !== (added ? "--- /dev/null" : `--- a/${cur}`)) return { ok: false, reason: `unexpected old file line for ${cur}` };
       sawOld = true;
       continue;
     }
     if (l.startsWith("+++ ")) {
-      if (l !== `+++ b/${cur}`) return { ok: false, reason: `unexpected new file line for ${cur}` };
+      if (l !== (deleted ? "+++ /dev/null" : `+++ b/${cur}`)) return { ok: false, reason: `unexpected new file line for ${cur}` };
       sawNew = true;
       continue;
     }
@@ -244,7 +281,7 @@ export function validatePatch(text: string, allowed: string[] | null, canEdit: (
   const bad = closeFile();
   if (bad) return { ok: false, reason: bad };
   if (!files.length) return { ok: false, reason: "the diff changes no file" };
-  if (changed > MAX_CHANGED_LINES) return { ok: false, reason: `${changed} changed lines, over the limit of ${MAX_CHANGED_LINES}` };
+  if (lineCap !== null && changed > lineCap) return { ok: false, reason: `${changed} changed lines, over the limit of ${lineCap}` };
   return { ok: true, patch: patch + "\n", files, changed };
 }
 
@@ -340,6 +377,19 @@ export function resolvablePath(p: string, scripts: BuildScripts): boolean {
 
 /** True when the text holds conflict markers (the merge tree's files do before resolving). */
 export const hasMarkers = (text: string): boolean => MARKER.test(text);
+
+/** Characters of a file's start read for a generated-file header. */
+const GENERATED_HEAD = 2_000;
+/**
+ * A file whose header says it is generated output ("Generated by `cmd`; do not edit", "@generated", "auto-generated", ...), with the command
+ * the header names in backticks, if any; null for a file written by hand. A conflict in such a file is resolved by running its generator.
+ */
+export function generatedBy(text: string): { command: string | null } | null {
+  const head = text.slice(0, GENERATED_HEAD);
+  if (!/@generated\b|\bauto-?generated\b|\b(?:generated|written) (?:by|with|from)\b[^\n]*\bdo not edit\b|\bdo not edit\b[^\n]*\bgenerated\b|\bgenerated (?:by|with|from) `/i.test(head)) return null;
+  const cmd = /\b(?:generated|regenerated?|written|rewrites?) (?:by|with|from)(?: running)? `([^`\n]{1,200})`/i.exec(head) ?? /\b(?:run|regenerate with)\s+`([^`\n]{1,200})`/i.exec(head);
+  return { command: cmd?.[1]?.trim() || null };
+}
 
 type Sections = { pieces: string[]; sections: { ours: string[]; theirs: string[] }[] };
 
@@ -601,4 +651,73 @@ export function spliceSections(text: string, answers: string[], path = ""): stri
   let out = pieces[0]!;
   for (let i = 0; i < resolved.length; i++) out += resolved[i]! + pieces[i + 1]!;
   return out;
+}
+
+/** Splits of an edited file into its sections' answers that answersFromFile checks, and the partial splits it walks, before it gives up. */
+const MAX_SPLITS = 64;
+const MAX_SPLIT_STEPS = 2_000;
+
+/**
+ * The answers of a conflicted file resolved in place (a fix session edits the merge tree's file in its workspace): `content` is the
+ * file with its conflict markers, `view` its conflictView, `edited` the file as the session left it (both with LF line ends). The
+ * text outside the sections must be unchanged: the edited file is the pieces between the sections in order, each section's
+ * replacement in its place, and each replacement is recovered from the pieces around it (lines between two sections may repeat
+ * inside a replacement, so the splits at line starts are tried in order). The first split whose answers keep the section rules
+ * (spliceSections) is the one returned, keyed by section id as parseResolution's.
+ */
+export function answersFromFile(content: string, view: ConflictFile, edited: string): Resolution {
+  const parsed = parseSections(content);
+  if (!parsed || parsed.sections.length !== view.sections.length || !view.sections.length) return { ok: false, reason: "the conflicted file's markers are not well formed" };
+  if (MARKER.test(edited)) return { ok: false, reason: "the file still has conflict markers" };
+  if (edited.includes("\0")) return { ok: false, reason: "the file has a NUL byte" };
+  const { pieces } = parsed;
+  const n = view.sections.length;
+  const first = pieces[0]!, last = pieces[n]!;
+  const outside: Resolution = { ok: false, reason: "lines outside the conflict sections changed; only the lines between the markers may change" };
+  if (edited.length < first.length + last.length || !edited.startsWith(first) || !edited.endsWith(last)) return outside;
+  // The answers take what the pieces leave; over the resolver's size cap they are refused before any split is searched.
+  if (edited.length - pieces.reduce((sum, p) => sum + p.length, 0) > RESOLVE_MAX_TOTAL) return { ok: false, reason: "the resolved sections are over the size limit" };
+  const end = edited.length - last.length;
+  // The last piece follows a marker line, so the text before it ends a line.
+  if (last !== "" && end > first.length && edited[end - 1] !== "\n") return outside;
+  const answers: string[] = [];
+  let tried = 0, steps = 0, split = false;
+  let found: string[] | null = null;
+  /** Section `i`'s answer starts at `from` (a line start); true once a split is found or the tries are spent. */
+  const walk = (i: number, from: number): boolean => {
+    if (++steps > MAX_SPLIT_STEPS) return true;
+    if (i === n - 1) {
+      if (from > end) return false;
+      answers[i] = edited.slice(from, end);
+      split = true;
+      if (spliceSections(content, answers, view.path) !== null) { found = [...answers]; return true; }
+      return ++tried >= MAX_SPLITS;
+    }
+    const piece = pieces[i + 1]!;
+    // A section's answer is at most RESOLVE_MAX_SECTION long, so its piece starts no further on; the search reads no more than that.
+    const span = edited.slice(from, Math.min(end, from + RESOLVE_MAX_SECTION + piece.length));
+    for (let at = 0; at <= span.length - piece.length;) {
+      const w = span.indexOf(piece, at);
+      if (w < 0) break;
+      const k = from + w;
+      if (k === from || edited[k - 1] === "\n") {
+        answers[i] = edited.slice(from, k);
+        if (walk(i + 1, k + piece.length)) return true;
+      }
+      at = w + 1;
+    }
+    return false;
+  };
+  walk(0, first.length);
+  if (!found) return split ? { ok: false, reason: "a section's resolution adds lines that are neither side, or declares code, imports or dependencies" } : outside;
+  const out = new Map<number, string>();
+  let total = 0;
+  for (const [i, a] of (found as string[]).entries()) {
+    const id = view.sections[i]!.id;
+    if (a.length > RESOLVE_MAX_SECTION) return { ok: false, reason: `section ${id} is over the size limit` };
+    total += a.length;
+    out.set(id, a);
+  }
+  if (total > RESOLVE_MAX_TOTAL) return { ok: false, reason: "the resolved sections are over the size limit" };
+  return { ok: true, sections: out };
 }

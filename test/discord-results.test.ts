@@ -15,6 +15,7 @@ import { recommendationLine } from "../src/workflow/status.ts";
 import type { PlanPart, Recommendation } from "../src/workflow/types.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "discord-results-"));
@@ -56,9 +57,9 @@ const rec: Recommendation = { text: "Fix 1 and 2, then merge.", parts: { fix: [1
 
 before(async () => {
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "photocraft" }, { name: "vault" }]).onConflict((oc) => oc.doNothing()));
-  await db.run(db.k.insertInto("repos").values([
+  await putRepos(db, [
     { name: "photocraft", owner: "storytold", visibility: "public" }, { name: "vault", owner: "storytold", visibility: "private" },
-  ]).onConflict((oc) => oc.doNothing()));
+  ]);
   for (const repo of ["photocraft", "vault"]) {
     await db.run(db.k.insertInto("items").values({ repo, number: 7, kind: "pr", state: "OPEN", title: "Fix 7", body: "", url: `https://github.com/storytold/${repo}/pull/7` }));
   }

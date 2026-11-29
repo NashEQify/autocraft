@@ -9,6 +9,7 @@ import { runEval, type EvalDeps } from "../src/eval/run.ts";
 import { setEvalRepo } from "../src/eval/schedule.ts";
 import type { Exec } from "../src/fixup/git.ts";
 import { OPERATOR, world, type World } from "./world-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 let current: World | null = null;
 afterEach(() => current?.close());
@@ -54,7 +55,7 @@ test("a stalled approved item and a call queued past an idle Task Runner make on
 test("a real defect is filed once; new evidence becomes one comment a day on that issue, and private repos stay out of the text", async () => {
   const w = current = await (await world()).repo();
   await setEvalRepo(w.db, "app", OPERATOR);
-  await w.db.run(w.db.k.insertInto("repos").values({ name: "secretcraft", visibility: "private", default_branch: "main" }));
+  await putRepos(w.db, { name: "secretcraft", visibility: "private", default_branch: "main" });
   const finding: EvalFinding = { real_defect: true, severity: "high", title: "Fix-up call waits while a Task Runner idles", cause: "The claim refuses calls that need more time than the login has left.", evidence: [{ where: "src/remote/calls.ts:120", what: "refuses the claim" }], fix: "Refresh the login before refusing." };
   const cause = (seen: number, n: number): EvalCause => ({
     key: "queued-call:fixup", detector: "queued-call-idle-runner", summary: "s", state: "investigated", firstSeen: iso(NOW - 2 * H), lastSeen: iso(NOW), seen,
@@ -92,7 +93,7 @@ test("posted text carries no known login (bare, mentioned, in code or a path), h
   await setEvalRepo(w.db, "app", OPERATOR);
   await w.db.run(w.db.k.insertInto("remote_helpers").values({ token_id: 7, login: "dana-k", readiness: "ready", harness: "claude", models: "{}", reserve: "{}", reported_at: NOW, slots: 1, busy: 0 }));
   await w.db.run(w.db.k.insertInto("access").values({ login: "bob-dev", role: "maintainer" }));
-  await w.db.run(w.db.k.insertInto("repos").values({ name: "secretrepo", visibility: "private", default_branch: "main" }));
+  await putRepos(w.db, { name: "secretrepo", visibility: "private", default_branch: "main" });
   const baseUrl = process.env.AUTOCRAFT_BASE_URL;
   process.env.AUTOCRAFT_BASE_URL = "https://dash.example-host.dev";
   const finding: EvalFinding = {

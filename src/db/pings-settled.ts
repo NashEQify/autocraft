@@ -1,4 +1,4 @@
-// Once: status comments that repos with the PR status switch on showed before their questions were pinged count those questions as
+// Once: status comments that repos switched on showed before their questions were pinged count those questions as
 // pinged (pr_status_comments.pinged, src/prstatus/ping.ts), so the first run pings no question those repos' maintainers already saw. The
 // comments of started items in other repos, which nobody was told about, are left to ping once. Runs on SQLite with backfill() (src/db.ts)
 // and on Postgres inside migratePg's transaction (src/db/pg-triggers.ts); the PINGS_SETTLED_DONE marker makes a second run change nothing.
@@ -19,7 +19,7 @@ const STATEMENTS = (main: string): string[] => {
   return [
     `UPDATE ${main}pr_status_comments SET pinged = (${QUESTION(main)})
       WHERE ${undone} AND comment_id IS NOT NULL AND pinged IS NULL AND final = 0 AND EXISTS (${QUESTION(main)})
-        AND repo IN (SELECT a.repo FROM ${main}repo_step_approvals a WHERE a.step = 'prstatus')`,
+        AND repo IN (SELECT t.name FROM ${main}tracked_repos t WHERE t.pipeline = 1)`,
     `INSERT INTO ${main}settings (key, value) VALUES ('${PINGS_SETTLED_DONE}', '1') ON CONFLICT (key) DO NOTHING`,
   ];
 };

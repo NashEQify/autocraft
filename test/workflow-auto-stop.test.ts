@@ -34,6 +34,7 @@ async function unsure(w: World, n: number, head?: string): Promise<void> {
   else await w.pr(n);
   await w.db.run(w.db.k.insertInto("main.opus_reviews").values({
     repo: "app", number: n, head_oid: head ?? `sha${n}`, run_id: "rv", at: T0, model: "m", mode: "full", verdict: "take", sure: 0, reason: "r",
+    decision: JSON.stringify({ kind: "scope", question: "Do we want the 16-bit export", options: ["keep it", "close the PR"] }),
     workflow: JSON.stringify({ outside_purpose: null, recommendation: { text: "Merge it.", fix: [], merge: true, close: false } }),
   }));
   await (await w.verified(n)).premerge(n, "clean");
@@ -58,7 +59,7 @@ test("the automatic merge rule's unsure stop asks nobody and says why it stopped
   const wf = (await liveWorkflow(w.db, "app", 1))!;
   assert.deepEqual([wf.state, wf.startedBy, wf.approvedBy, wf.recHead], ["recommending", RULE_STARTER, null, "sha1"]);
   assert.equal(openQuestion(wf), null, "a rule row has no open question");
-  assert.match(stateLine(wf), /^Stopped: the review is unsure\. .*Merge it\./, "the state line has the reason and the recommendation");
+  assert.match(stateLine(wf), /^Stopped: the review leaves a decision to a person\. AutoCraft would: The review asks: Do we want the 16-bit export\? Options: keep it; close the PR\. Merge it\./, "the state line has the reason, the review's question and the recommendation");
   assert.equal(await liveWorkflow(w.db, "app", 2), null, "a CI wait is no question");
 
   await advanceWorkflows(w.db);

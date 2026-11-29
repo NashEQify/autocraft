@@ -14,6 +14,8 @@ registerTriggerSource("stages",
 registerTriggerSource("plans",
   { table: "item_plans" },
   { table: "liveness_items" },
+  { table: "item_status" },
+  { table: "item_status_moves" },
 );
 
 // A stored plan of a PR on the automatic merge rule that enters a state the rule stops in for a person, changes its reasons there, or

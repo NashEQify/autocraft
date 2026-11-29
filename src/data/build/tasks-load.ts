@@ -136,3 +136,10 @@ export async function loadCancelIds(db: Db, envId: string, since: string): Promi
   const q = queryDb(db);
   return (await q.all(q.k.selectFrom("build_tasks").select("id").where("env_id", "=", envId).where("cancel_requested_at", ">", since).orderBy("id"), { label: "build.loadCancelIds" })).map((r) => r.id);
 }
+
+/** The id, repo and PR of every build task that is queued, claimed or running (the stall guard's "a build works on it"). 1 statement. */
+export async function loadLiveTaskRefs(db: Db): Promise<{ id: number; repo: string; number: number | null }[]> {
+  const q = queryDb(db);
+  return (await q.all(q.k.selectFrom("main.build_tasks").select(["id", "repo", "number"]).where("state", "in", ["queued", "claimed", "running"])))
+    .map((r) => ({ id: Number(r.id), repo: r.repo, number: r.number === null ? null : Number(r.number) }));
+}

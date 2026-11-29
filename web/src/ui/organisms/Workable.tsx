@@ -181,9 +181,11 @@ export function WorkableGroup({ title, count, hint, dot, aside, children, id }: 
 
 /** `#123` that opens the item on GitHub, with the item's hover card. */
 function GithubId({ repo, number, kind }: { repo: string; number: number; kind: ItemKind | null | undefined }) {
+  const href = githubItemUrl(repo, number, kind);
+  if (href === null) return <ItemPeek repo={repo} number={number}><span className="code">#{number}</span></ItemPeek>;
   return (
     <ItemPeek repo={repo} number={number}>
-      <a href={githubItemUrl(repo, number, kind)} target="_blank" rel="noopener noreferrer" aria-label={`${repo}#${number} on GitHub`} className="code relative z-10 text-accent-ink hover:underline">
+      <a href={href} target="_blank" rel="noopener noreferrer" aria-label={`${repo}#${number} on GitHub`} className="code relative z-10 text-accent-ink hover:underline">
         #{number}
       </a>
     </ItemPeek>

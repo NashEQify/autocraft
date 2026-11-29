@@ -88,7 +88,7 @@ both("loadUserSettings: raw values with defaults, the stored `fast` item choice 
     { login: "Ann", key: "repos", value: JSON.stringify(["b", "a"]), updated_at: at }, { login: "Ann", key: "reserve_weekly", value: "50", updated_at: at },
   ]));
   const s = await loadUserSettings(db, ["ann", "nobody"]);
-  assert.deepEqual(s.get("ann"), { reserve: { fiveHour: 20, weekly: 50 }, repos: ["a", "b"], maxCalls: 3, interactiveSlots: null, manualOnly: true, skipTasks: [], taskItems: "started", runnerPrivate: false });
+  assert.deepEqual(s.get("ann"), { reserve: { fiveHour: 20, weekly: 50 }, repos: ["a", "b"], maxCalls: 3, interactiveSlots: null, manualOnly: true, skipTasks: [], taskItems: "started", runnerPrivate: false, fixRedMain: false, fixRedMainRepos: [] });
   assert.equal(s.get("nobody")!.manualOnly, false);
   assert.equal(s.get("nobody")!.maxCalls, null);
 });

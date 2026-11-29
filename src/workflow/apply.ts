@@ -13,32 +13,29 @@ import { loadImplementFacts, recordAnswers } from "../data/implement/index.ts";
 import { loadLatestIssueReview, queueIssueReviews } from "../data/issuereview/index.ts";
 import { loadItems, loadRepos } from "../data/mirror/index.ts";
 import { retryPremergeAt } from "../data/review/index.ts";
+import { releaseInfraStops } from "../data/changes/index.ts";
 import { dropSnapshotCache, setCallLevels } from "../data/runners/index.ts";
 import { addAudit } from "../data/control/index.ts";
-import { countEventsSince, dropWorkflows, loadItemRunners, releaseItemRunner, takeItemRunner, endFixupRequests, loadFixupRequests, listWorkflows, loadActions, loadLinks, loadPrWorkflows, loadWorkflowHistory, moveWorkflows, recordEvents, retryActions, sameWorkflow, saveWorkflows, startWorkflows, type CloseAs, type WorkflowAction, type WorkflowEvent, type WorkflowPatch } from "../data/workflow/index.ts";
+import { countEventsSince, dropWorkflows, loadItemRunners, releaseItemRunner, takeItemRunner, endFixupRequests, loadFixupRequests, listWorkflows, loadActions, loadLinks, loadPrWorkflows, loadWorkflowHistory, recordEvents, retryActions, sameWorkflow, saveWorkflows, startWorkflows, type CloseAs, type WorkflowAction, type WorkflowEvent, type WorkflowPatch } from "../data/workflow/index.ts";
 import { t } from "../i18n/index.ts";
 import { chainsOwn } from "../core/evidence.ts";
 import { ACTION_WAITS } from "../core/may.ts";
 import { takeRefusal, type TakeRefusal } from "../core/item-runner.ts";
 import { parseTripKey } from "../core/push-outcome.ts";
 import { loadOwnPushes } from "../data/views/own-pushes.ts";
-import { redAtHead } from "../core/decide.ts";
 import { connectUrl, loadRunnerRoom } from "../core/runner-room.ts";
 import type { Tier } from "../remote/protocol.ts";
-import { loadPrFact } from "../core/facts.ts";
 import type { Db } from "../db/index.ts";
 import type { Exec } from "../fixup/git.ts";
-import { ownerOf, slugOf } from "../owners.ts";
+import { knownOwner, ownedBy, slugOf } from "../owners.ts";
 import { claimLevels } from "../remote/level.ts";
 import { actRefusal } from "../github/identity.ts";
-import { mirrorBehind } from "../preapproval/index.ts";
+import { dropFixParts, mirrorBehind } from "../preapproval/index.ts";
 import { settlesNow } from "../preapproval/permissions.ts";
 import * as fx from "./effects.ts";
 import { isOpenQuestion } from "./question.ts";
-import { premergeParts } from "./premerge.ts";
-import { atBlocker } from "./recommend.ts";
-import { isLive, premergeStopped, resolve, type Refusal, type Run } from "./resolve.ts";
-import { approvedNowLine, attributionLines, confirmLine, currentStep, listText, recommendationLine, recommendationText, replyLine, runnerLine, stateLine, stepsFor, utcClock, workflowSteps, type Clock } from "./status.ts";
+import { isLive, resolve, type Refusal, type Run } from "./resolve.ts";
+import { approvedNowLine, attributionLines, confirmLine, currentStep, listText, recommendationLine, replyLine, runnerLine, stateLine, stepsFor, utcClock, workflowSteps, type Clock } from "./status.ts";
 import { asksForApprover, heldWork, openRecommendation, RULE_STARTER, WEIGHT_NORMAL, type CloseReason, type HeldWork, type ItemKind, type ItemRef, type ItemWorkflow, type Parsed, type QuestionRef, sameQuestion, type Surface, type WorkflowEventKind } from "./types.ts";
 import { takenOver } from "./work.ts";
 
@@ -68,8 +65,8 @@ export type CommandInput = {
   keepBatch?: boolean;
   /** The app's mention name, for replies that tell the sender what to write back. */
   mention?: string;
-  /** A command a model read in text the parser could not read (read.ts): the unclear reply proposes it. */
-  proposed?: string;
+  /** One or two commands a model read in text the parser could not read (read.ts), likeliest first: the unclear reply proposes them. */
+  proposed?: string | readonly string[];
 };
 
 export type ItemOutcome = { repo: string; number: number; outcome: "run" | "ambiguous" | "refused"; line: string; workflowId: number | null; /** The question the line shows: it took the place of the one the person answered. */ question?: { workflowId: number; recAt: string }; /** Why a clear command is not possible on the item. */ refusal?: Refusal["why"]; /** A list item's Task Runner line (runnerLine), which the reply shows once. */ runners?: string };
@@ -83,7 +80,11 @@ const OPEN_ACTIONS = ["pending", "waiting-token", "waiting-permission"] as const
 export const COMMAND_LIMITS: Record<Surface, number> = { dashboard: 200, agent: 200, discord: 60, github: 30, cli: Number.POSITIVE_INFINITY };
 const HOUR_MS = 3_600_000;
 
-const refText = (repo: string, n: number): string => `${slugOf(repo)}#${n}`;
+/** A ref as a reply shows it: as written when it names an owner, else under the repo's known owner, else bare. */
+const refText = (repo: string, n: number): string => {
+  const owner = repo.includes("/") ? null : knownOwner(repo);
+  return `${owner ? `${owner}/` : ""}${repo}#${n}`;
+};
 
 async function refusalOf(r: access.ActRefusal, actor: Actor, repo: string): Promise<string> {
   const why = r === "no-write" ? await actor.writeError?.(repo).catch(() => null) : null;
@@ -103,7 +104,7 @@ function refusalLine(r: access.ActRefusal, login: string | null, repo: string): 
 function trackedRepo(tracked: ReadonlySet<string>, written: string): string | null {
   const [owner, name] = written.includes("/") ? written.split("/", 2) as [string, string] : [null, written];
   if (!tracked.has(name)) return null;
-  return owner === null || owner.toLowerCase() === ownerOf(name).toLowerCase() ? name : null;
+  return owner === null || ownedBy(name, owner) ? name : null;
 }
 
 type ItemNow = { kind: ItemKind; state: string; head: string | null };
@@ -306,7 +307,7 @@ async function tryOne(db: Db, actor: Actor, via: Surface, input: CommandInput, t
     return out("ambiguous", reply(line), wf?.id ?? null);
   }
   // Runs the open question's answer, as against a word that ends the work whatever was asked.
-  const accepts = r.kind === "run" && r.run.answers && (r.run.end === null || (r.run.end === "close" && !says(input.parsed, "close")));
+  const accepts = r.kind === "run" && r.run.answers && (r.run.end === null || (r.run.end === "close" && !says(input.parsed, "close")) || (r.run.end === "backlog" && !says(input.parsed, "backlog")));
   const read = accepts && wf?.recAt ? input.asked?.({ ref: key, workflow: wf }) : null;
   if (read && Date.parse(wf!.recAt!) > Date.parse(read)) {
     const why = t("The question changed after you read it. A new question follows. {question}", { question: recommendationLine(wf!.rec) ?? "" });
@@ -318,15 +319,6 @@ async function tryOne(db: Db, actor: Actor, via: Surface, input: CommandInput, t
     const why = input.parsed.kind === "yes" ? t("{login} held it after you read it. Reply resume to go on.", { login: held!.stoppedBy ?? "" })
       : t("{login} held it after you wrote. Send it again, or reply resume to go on.", { login: held!.stoppedBy ?? "" });
     return out("refused", reply(t("Nothing ran on {ref}: {why}", { ref: refText(on.repo, on.number), why })), held!.id);
-  }
-  if (r.kind === "refused" && r.refusal.why === "premerge-defects") {
-    const now = await askToFix(db, wf!, on);
-    const line = t("Nothing ran on {ref}: {why}", { ref: refText(on.repo, on.number), why: [replyLine(r, input.clock, input.mention), premergeStopped(now)?.length ? t("Fix them first?") : null, recommendationLine(now.rec)].filter((x) => x !== null).join(" ") });
-    return { ...out("refused", reply(line), now.id), ...(now.recAt ? { question: { workflowId: now.id, recAt: now.recAt } } : {}) };
-  }
-  if (r.kind === "refused" && r.refusal.why === "red-ci") {
-    const line = t("Nothing ran on {ref}: {why}", { ref: refText(on.repo, on.number), why: `${replyLine(r, input.clock, input.mention)} ${t("Already asked: {question}", { question: recommendationText(wf!.rec!) })}` });
-    return { ...out("refused", reply(line), wf!.id), ...(wf!.recAt ? { question: { workflowId: wf!.id, recAt: wf!.recAt } } : {}) };
   }
   if (r.kind === "refused") {
     const now = r.refusal.why === "already-approved" && wf ? approvedNowLine(wf, input.clock) : null;
@@ -408,10 +400,10 @@ function takeRefusalText(r: TakeRefusal, connect: string): string {
 
 /**
  * A run that gives a Task Runner work: anything but an end, an autorepin, a take or release, a weight alone, a resume of what nobody
- * started, and a question to an issue's reporter, which only posts.
+ * started, and a question to an issue's reporter or a PR's author, which only posts.
  */
 const needsRunner = (r: Run): boolean =>
-  r.end === null && r.autorepin === null && r.runner === null && r.resume !== "unstarted" && r.asks === null
+  r.end === null && r.autorepin === null && r.runner === null && r.resume !== "unstarted" && r.asks === null && r.asksAuthor === null
   && (r.start !== null || r.again !== null || r.approve || r.retryMerge || r.answers || r.resume !== null || r.goesOn || r.pick !== null || r.fix.length > 0 || r.implements);
 
 /** The tier of the workflow's model steps (review, fix-up, implement), which run on Opus. */
@@ -454,6 +446,7 @@ function eventKind(r: Run): WorkflowEventKind {
   if (r.end === "close") return "closed";
   if (r.end === "backlog") return "backlog";
   if (r.autorepin !== null) return "set";
+  if (r.asksAuthor && r.how === "started") return "started";
   if (r.start || (r.implements && !r.answers)) return "started";
   // An answer to the open recommendation is an answer also when it approves the merge: it accepts what the recommendation showed.
   if (r.answers) return "answered";
@@ -549,6 +542,29 @@ async function carryOut(c: fx.Ctx, r: Run, wf: ItemWorkflow | null, actor: Actor
     return { failed: [], commit: unchanged };
   }
 
+  if (r.asksAuthor) {
+    // The PR waits for its author: everything that runs on it ends, and the comment to them is queued at the head the person saw.
+    if (wf?.kind === "issue") throw new fx.EffectError(t("ask author is for pull requests."));
+    const ask = await fx.authorAskOf({ ...c, ...shown }, r.asksAuthor.words, wf?.plan ?? []);
+    const patch: WorkflowPatch = {
+      state: "waiting", rec: null, recAt: null, recHead: null, blocker: null, blockerParams: { author: ask }, step: null,
+      ...(r.weight !== null ? { weight: r.weight } : {}), ...(r.approve ? { approvedBy: by, approvedAt: at, approvedVia: via } : {}),
+      ...(r.answers && wf?.startedBy === RULE_STARTER && by !== RULE_STARTER ? { takenBy: by } : {}),
+    };
+    const id = await db.write(async () => {
+      if (wf) {
+        const now = (await listWorkflows(db, { ids: [wf.id], live: true }))[0];
+        if (!now || !sameWorkflow(now, wf)) throw new Moved();
+      }
+      const id = wf?.id ?? (await startWorkflows(db, [{ repo: item.repo, number: item.number, kind: "pr", entry: "review", weight: r.weight ?? WEIGHT_NORMAL, startedBy: by, startedVia: via, baseHead: item.head, at }]))
+        .get(`${item.repo}#${item.number}`);
+      if (id === undefined) throw new fx.EffectError(t("{ref} was started a moment ago. Send the command again.", { ref: refText(item.repo, item.number) }));
+      await saveWorkflows(db, [{ id, patch, at }]);
+      return id;
+    });
+    const failed = await fx.stopAll({ ...c, workflowId: id, keepBatch: false });
+    return { failed, commit: async () => { await fx.queueAuthorAsk(db, id, item, ask); return id; } };
+  }
   if (r.start) {
     const entry = r.start;
     const ends = r.replaces ? wf! : null;
@@ -606,6 +622,8 @@ async function carryOut(c: fx.Ctx, r: Run, wf: ItemWorkflow | null, actor: Actor
   // A new weight also orders the queued calls of the item and of the PR that implements it.
   const weighed = patch.weight === undefined ? [] : [item, ...(live.kind === "issue" ? [await issuePr(live)] : [])].filter((x) => x !== null);
   const work = runs ? await fx.again(on, { again: r.again, plan: live.plan, fix: r.fix, merges: r.merges, says: o.says && r.approve, instruction: r.instruction }) : null;
+  // The PR whose fix-ups the dropped parts come out of (src/preapproval dropFixParts).
+  const dropOn = r.drop.length ? (on.item.kind === "pr" ? on.item : live.kind === "issue" ? await issuePr(live) : null) : null;
   if (r.drop.length) {
     // The head the parts are dropped at: a dropped pre-merge finding overrules the review only there and at the heads our own pushes make from it.
     const at = live.kind === "issue" ? (await issuePr(live))?.head ?? null : item.head;
@@ -624,6 +642,8 @@ async function carryOut(c: fx.Ctx, r: Run, wf: ItemWorkflow | null, actor: Actor
     const pr = live.kind === "issue" && !r.pick ? await issuePr(live) : null;
     if (pr?.head) patch.acceptedHead = pr.head;
   }
+  // The head the person's command is about: fork CI runs are approved there and at our own pushes on top of it (src/core/decide.ts).
+  if (runs && live.kind === "pr" && item.head) patch.personHead = item.head;
   // A PR that merges without a review is reviewed once a person asks for it. The word merge approves the author's commits without that (resolve.ts);
   // commits the review round has read keep its review, whose fixes still count.
   if (live.entry === "merge" && r.again === "review") patch.reviewAskedAt = (r.answers ? live.recAt : null) ?? at;
@@ -653,8 +673,11 @@ async function carryOut(c: fx.Ctx, r: Run, wf: ItemWorkflow | null, actor: Actor
       if (issueReview) await queueIssueReviews(db, [{ workflowId: live.id, repo: live.repo, number: live.number, by, at, ...issueReview }]);
       if (r.approve) await fx.takeOver(c, on.item);
       if (r.retryPremerge && live.recHead !== null) await retryPremergeAt(db, [{ repo: on.item.repo, number: on.item.number, head: live.recHead }]);
+      // A person going on with the item releases its steps stopped on the infrastructure once.
+      if (r.goesOn || r.resume !== null || r.again !== null) await releaseInfraStops(db, { repo: on.item.repo, number: on.item.number });
       if (weighed.length) await setCallLevels(db, [...await claimLevels(db, weighed)].map(([ref, level]) => ({ ref, level })));
       await work?.write(live.id);
+      if (dropOn) await dropFixParts(db, { repo: dropOn.repo, number: dropOn.number, titles: live.plan.filter((p) => r.drop.includes(p.n)).map((p) => p.title), by });
       return live.id;
     },
   };
@@ -734,33 +757,14 @@ async function answerQuestion(c: fx.Ctx, q: QuestionRef, option: string): Promis
 }
 
 /**
- * The question of an item stopped at the pre-merge review's defects: whether to fix them first. One whose plan has no part for them gets
- * those parts, and the recommendation to fix them, then merge, takes the place of the open one.
+ * What the word merge depends on. `reviewFailed`: the item's question is about a review that failed for good, and no commit of ours that owes
+ * a review of its own followed (the author's are refused as for any answer).
  */
-async function askToFix(db: Db, wf: ItemWorkflow, on: fx.Target): Promise<ItemWorkflow> {
-  const pr = on.kind === "pr" ? on.number : (await implementationPr(db, wf))?.number;
-  if (!wf.rec || premergeStopped(wf)?.length || pr === undefined || wf.recHead === null) return wf;
-  const parts = await premergeParts(db, { repo: wf.repo, number: pr, head: wf.recHead }, wf.plan, wf.approvedBy !== null);
-  if (!parts.length) return wf;
-  const plan = [...wf.plan, ...parts], blockerParams = { ...wf.blockerParams, premerge: parts.map((p) => p.n) }, recAt = new Date().toISOString();
-  const patch = { plan, blockerParams, recAt, rec: atBlocker({ blocker: wf.blocker!, params: blockerParams }, null, plan) };
-  if (!(await moveWorkflows(db, [{ id: wf.id, patch, at: recAt, was: wf }])).size) throw new Moved();
-  return { ...wf, ...patch };
-}
-
-/**
- * What the word merge depends on. `redCi`: the item's question is about red CI, and CI still fails on the PR's head. `reviewFailed`: it is about a
- * review that failed for good, and no commit of ours that owes a review of its own followed (the author's are refused as for any answer).
- */
-async function mergeFacts(db: Db, wf: ItemWorkflow, on: fx.Target): Promise<{ redCi?: boolean; reviewFailed?: boolean }> {
-  const rec = openRecommendation(wf), red = rec?.cause?.code === "red-ci";
-  if (!red && !(rec?.skipsReview && wf.recHead !== null)) return {};
+async function mergeFacts(db: Db, wf: ItemWorkflow, on: fx.Target): Promise<{ reviewFailed?: boolean }> {
+  const rec = openRecommendation(wf);
+  if (!(rec?.skipsReview && wf.recHead !== null)) return {};
   const pr = on.kind === "pr" ? on : await implementationPr(db, wf);
   if (!pr?.head) return {};
-  if (red) {
-    const f = await loadPrFact(db, pr.repo, pr.number);
-    return { redCi: f !== null && (f.ci === "failure" || redAtHead(f)) };
-  }
   const ours = (await loadOwnPushes(db, [{ repo: pr.repo, number: pr.number }])).get(`${pr.repo}#${pr.number}`) ?? [];
   return { reviewFailed: !chainsOwn(ours, wf.recHead!, pr.head) || chainsOwn(ours.filter((p) => p.small), wf.recHead!, pr.head) };
 }

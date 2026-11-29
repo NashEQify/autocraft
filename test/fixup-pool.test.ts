@@ -3,7 +3,6 @@ import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { Querier } from "../src/mirror.ts";
-import { setPushApproval } from "../src/fixup/approval.ts";
 import type { Exec, ExecResult } from "../src/fixup/git.ts";
 import { runFixup, type FixupDeps } from "../src/fixup/index.ts";
 import { CancelledError, StoppedError } from "../src/agents/call.ts";
@@ -13,6 +12,8 @@ import { SCRATCH } from "./scratch.ts";
 import { validating } from "./gql.ts";
 import { insertWorkflow } from "../src/workflow/store.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
+import { setRepoSwitches } from "../src/data/control/index.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "fixup-pool-"));
@@ -25,7 +26,8 @@ async function setup(prs: number): Promise<Db> {
   const db = await connectDb(join(mkdtempSync(join(dir, "db-")), "t.db"));
   await reportingTaskRunner(db);
   await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: T0, pipeline: 1 }));
-  await setPushApproval(db, "op", "app", true);
+  await putRepos(db, { name: "app" });
+  await setRepoSwitches(db, [{ repo: "app", on: true }], "op");
   for (let n = 1; n <= prs; n++) {
     await db.run(db.k.insertInto("items").values({ repo: "app", number: n, kind: "pr", state: "OPEN", title: "Fix a thing", author: "someone", additions: 5, deletions: 0, head_oid: head(n), head_ref: "fix", head_repo: "contrib/app", base_ref: "main",
       maintainer_can_modify: 1, mergeable: "MERGEABLE", created_at: T0, updated_at: T0 }));

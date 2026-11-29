@@ -22,11 +22,43 @@ function parse(diff: string): Parsed {
   return out;
 }
 
-/** A hash of what the diff adds and removes, equal for two diffs whose changes are the same lines whatever the surrounding context. */
+/** A file's header lines, sorted, and its added and removed lines in order, whatever hunks the diff split them into. */
+const fileOf = (hunks: string[]): { meta: string; lines: string[] } => ({
+  meta: hunks.filter((x) => x.startsWith("# ")).sort().join("\n"),
+  lines: hunks.filter((x) => !x.startsWith("# ")).flatMap((x) => x.split("\n")),
+});
+
+/**
+ * A hash of what the diff adds and removes, equal for two diffs whose changes are the same lines in the same order whatever the surrounding
+ * context: a merge of the base that changes lines near the PR's moves line numbers and splits or joins hunks.
+ */
 export function ownDiffKey(diff: string): string {
   const h = createHash("sha256");
-  for (const [path, hunks] of [...parse(diff)].sort((a, b) => (a[0] < b[0] ? -1 : 1))) h.update(`${path}\0${hunks.join("\0")}\0\0`);
+  for (const [path, hunks] of [...parse(diff)].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+    const f = fileOf(hunks);
+    h.update(`${path}\0${f.meta}\0${f.lines.join("\n")}\0\0`);
+  }
   return h.digest("hex");
+}
+
+/**
+ * The PR's own diff is the same after a clean git merge of the base: the same files, and in each the same header lines and the same added and
+ * removed lines, counted without their order. A clean merge writes none of the PR's lines, so a different order can only be the diff
+ * aligning the PR's lines differently against the base's new context (a repeated line, a generated file); git's merge of the PR's change
+ * and the base's is CI's to check. A binary file, whose content the lines do not show, is never the same.
+ */
+export function sameAfterCleanMerge(before: string, after: string): boolean {
+  if (hasBinary(before) || hasBinary(after)) return false;
+  const was = parse(before), now = parse(after);
+  if (was.size !== now.size) return false;
+  const counted = (lines: string[]): string => [...lines].sort().join("\n");
+  for (const [path, hunks] of was) {
+    const other = now.get(path);
+    if (!other) return false;
+    const a = fileOf(hunks), b = fileOf(other);
+    if (a.meta !== b.meta || counted(a.lines) !== counted(b.lines)) return false;
+  }
+  return true;
 }
 
 /** True when the diff touches a binary file, whose content the added and removed lines do not show. */
@@ -88,6 +120,30 @@ export function changedLines(before: string, after: string): number {
     count(was.get(path), 1);
     count(now.get(path), -1);
     for (const d of left.values()) n += Math.abs(d);
+  }
+  return n;
+}
+
+/**
+ * How many of the lines another PR's own diff (`other`) adds or removes a combination undid, where `combined` is the diff the combination
+ * makes onto a tree that holds `other`, and `own` is the combined PR's own diff: lines `other` added that `combined` removes beyond what
+ * `own` removes, and lines `other` removed that `combined` adds back beyond what `own` adds. Lines are counted as a multiset per file.
+ */
+export function otherLinesChanged(own: string, combined: string, other: string): number {
+  const mine = parse(own), all = parse(combined), theirs = parse(other);
+  const lines = (p: Parsed, path: string, sign: "+" | "-"): Map<string, number> => {
+    const m = new Map<string, number>();
+    for (const l of (p.get(path) ?? []).filter((h) => !h.startsWith("# ")).flatMap((h) => h.split("\n"))) if (l.startsWith(sign)) m.set(l.slice(1), (m.get(l.slice(1)) ?? 0) + 1);
+    return m;
+  };
+  let n = 0;
+  for (const path of theirs.keys()) {
+    if (!all.has(path)) continue;
+    for (const [sign, undo] of [["-", "+"], ["+", "-"]] as const) {
+      // Lines the combination removes (adds) beyond the combined PR's own diff, met against the lines the other PR added (removed).
+      const extra = lines(all, path, sign), ownSide = lines(mine, path, sign), theirSide = lines(theirs, path, undo);
+      for (const [l, k] of extra) n += Math.min(Math.max(0, k - (ownSide.get(l) ?? 0)), theirSide.get(l) ?? 0);
+    }
   }
   return n;
 }

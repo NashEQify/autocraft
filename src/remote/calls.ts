@@ -11,6 +11,7 @@ import type { Role } from "../dash/types.ts";
 import { fillHarness, rootArgs, validRoot } from "../prompts/harness.ts";
 import { rootAgents } from "../sandbox/agents.ts";
 import { joinParts, TASK_BUDGET_CLAUDE, taskBudgetOf, withoutTaskBudget, withTaskBudget } from "../prompts/index.ts";
+import { TURN_LIMIT_SUBTYPE } from "./turn-limit.ts";
 import { scrub } from "../runner/scrub.ts";
 import { remoteToolRows } from "../agents/tools.ts";
 import { loadFreshWrites, permKey } from "../data/access/index.ts";
@@ -38,7 +39,7 @@ import { WORKSPACE_SERVER } from "../build/workspace-tools.ts";
 import { NO_TAKER_SKIP, skipItem } from "../runner/leases.ts";
 import { tierTaker } from "./takers.ts";
 import { heldForOwner, startedOf, tierTokens, type StartedCalls } from "./started.ts";
-import { orderedOf, type Cand } from "./cands.ts";
+import { orderedOf, releaseSkip, type Cand } from "./cands.ts";
 import { pickCounts } from "./picks-rules.ts";
 import { fastLaneFits, judges, roleFits, runnerTakes, sameLogin } from "./rules.ts";
 import { itemFilterIn, settingsOf, type RemoteView } from "./view.ts";
@@ -67,8 +68,7 @@ export const WORKSPACE_HELPER = "1.3.7";
 type InteractiveMode = "lane" | "off" | "legacy";
 /** Where a claim's bound calls go (claimOrder). */
 type BoundCalls = "only" | "with" | "without";
-/** A call this login released is not offered to it again for this long (its helper could not run it). */
-export const RELEASE_SKIP_MS = scaled(10 * 60_000);
+export { RELEASE_SKIP_MS } from "./cands.ts";
 /**
  * The skip after a give-back for a local setup failure (Release.setup: a fetch, git or disk error on the helper): such a failure is
  * usually transient, and the releasing runner may be the only one allowed on the repo. At most the call's attempts give-backs get it.
@@ -276,7 +276,7 @@ export const leasedBy = async (db: Db, login: string): Promise<number> => leased
 export const leaseTurnover = async (db: Db, login: string): Promise<string> => (await runners.loadLeaseTurnover(db, [login])).get(login.toLowerCase()) ?? "0:";
 
 /** Whether the queued call is for work the caller started or approved (started.ts): never a call bound to a user. */
-const startedBy = (s: StartedCalls, r: Cand, login: string): boolean => r.forLogin === null && s.owners(r.refs, r.step, r.tier).has(login.toLowerCase());
+const startedBy = (s: StartedCalls, r: Cand, login: string): boolean => r.forLogin === null && s.owners(r.refs, r.step, r.tier, r.repos).has(login.toLowerCase());
 
 /** What the claim order reads of the caller: Manual only, skipped tasks, item filter; whose calls are whose; whose picks count. */
 type OrderReads = { manual: boolean; skip: ReadonlySet<string>; items: ItemFilter; started: StartedCalls; pickers: ReadonlySet<string> };
@@ -310,7 +310,7 @@ function claimOrderAll(q: ReturnType<typeof orderedOf>, reads: OrderReads, calle
   const { manual, skip, items, started, pickers } = reads;
   const login = caller.login.toLowerCase();
   const live = (r: Cand): boolean => r.seen_at >= nowMs - CALLER_STALE_MS;
-  const released = (r: Cand): boolean => r.refusedToken === caller.tokenId || (r.releasedBy === login && r.releasedAt !== null && r.releasedAt >= nowMs - (r.releaseWaitMs ?? RELEASE_SKIP_MS));
+  const released = (r: Cand): boolean => r.refusedToken === caller.tokenId || releaseSkip(r, nowMs)?.login === login;
   const fits = (r: Cand): boolean => live(r) && !released(r) && tiers.has(r.tier) && (!repos || r.repos.every((x) => repos.has(x)));
   const fast = (r: Cand): boolean => !fastLane || fastLaneFits(r);
   const sessions = new Set(sessionIds);
@@ -631,14 +631,14 @@ async function leaseOne(db: Db, caller: Caller, claim: Claim, r: Cand, timeoutMs
  * A queued bundle as one harness reads it: the marked harness phrases of its text, and of the `claude` hints that carry the
  * system prompt, filled in. With the claim's path root (a macOS helper) the marked sandbox paths, the path arguments of the
  * hints and the explorer's prompt name the same paths below it; the mounts keep the fixed paths, which the helper places
- * below its root itself. The `claude` hints get the prompt's task budget here, not in the queued bundle, and only when the
+ * below its root itself. The `claude` hints get the task budget here (the prompt's, or the bundle's own after a turn-limit stop), not in the queued hints, and only when the
  * claim's `harnessVersion` is at least the first Claude Code that takes it (unknown counts as older): an older Claude Code
  * still runs the call, and a server of an earlier version leasing a queued bundle never hands the flag on.
  */
 export function forHarness<B extends Omit<TaskBundle, "callId">>(b: B, harness: HarnessId, root = "", harnessVersion?: string | null): B {
   const claude = b.hints.claude;
   const takes = harness === "claude" && harnessVersion && !olderVersion(harnessVersion, TASK_BUDGET_CLAUDE);
-  const budget = takes ? taskBudgetOf(b.promptId, b.maxTurns !== null) : undefined;
+  const budget = takes ? b.taskBudget ?? taskBudgetOf(b.promptId, b.maxTurns !== null) : undefined;
   const args = claude && (budget !== undefined ? withTaskBudget(withoutTaskBudget(claude.args), budget) : withoutTaskBudget(claude.args));
   return {
     ...b, stdin: fillHarness(b.stdin, harness, root), system: b.system === null ? null : fillHarness(b.system, harness, root),
@@ -774,7 +774,9 @@ export async function submitCall(db: Db, secret: string | undefined, raw: unknow
     return { accepted: true };
   }
   // The last attempt's tokens stay with the failed call.
-  if (await runners.failLease(db, l, { error, skipLogin: true, usage, duration, summary: "helper failed", output }, nowMs)) await keep("failed");
+  // A run that used every turn goes back with more of them (src/remote/turn-limit.ts).
+  const turnLimit = s.subtype === TURN_LIMIT_SUBTYPE ? { promptBudget: taskBudgetOf(l.promptId, true) } : undefined;
+  if (await runners.failLease(db, l, { error, skipLogin: true, usage, duration, summary: "helper failed", output, ...(turnLimit && { turnLimit }) }, nowMs)) await keep("failed");
   return { accepted: true };
 }
 
@@ -829,15 +831,16 @@ function refusalRetry(v: RemoteView, l: LiveLease): RefusalRetry {
 }
 
 /**
- * The helper gives the lease back (it could not prepare or start the run): the call returns to the queue without using an attempt and is
- * not offered to that login for RELEASE_SKIP_MS, or for SETUP_RETRY_MS after a setup failure while the call has had fewer such short waits
- * than attempts. False when the lease is gone.
+ * The helper gives the lease back (it could not prepare or start the run, or it is stopping): the call returns to the queue without using an
+ * attempt and is not offered to that login for RELEASE_SKIP_MS, or for SETUP_RETRY_MS after a setup failure while the call has had fewer such
+ * short waits than attempts. A give-back because the helper is stopping (Release.stopped) skips nobody. False when the lease is gone.
  */
 export async function releaseCall(db: Db, secret: string | undefined, raw: unknown, nowMs: number = Date.now()): Promise<boolean> {
   const l = await liveLease(db, secret, nowMs);
   if (!l) return false;
   const body = raw as Release | undefined;
   const reason = progressLine(body?.reason) ?? "released by the helper";
+  if (body?.stopped === true) return await runners.returnLease(db, l, `released by the helper: ${reason}`, { usage: null }, nowMs);
   const setupRetry = body?.setup === true && l.setupRetries < l.maxAttempts;
   return await runners.releaseLease(db, l, `released by the helper: ${reason}`, nowMs, { ms: setupRetry ? SETUP_RETRY_MS : null, setupRetry });
 }

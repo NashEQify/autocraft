@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { afterEach } from "node:test";
 import { advancePreapprovals } from "../src/preapproval/index.ts";
-import { addOwnCommits, setStepApproval } from "../src/data/control/index.ts";
+import { addOwnCommits } from "../src/data/control/index.ts";
 import { advanceWorkflows } from "../src/workflow/advance.ts";
 import { runCommand, type Actor } from "../src/workflow/apply.ts";
 import { parse } from "../src/workflow/parse.ts";
@@ -33,7 +33,6 @@ export const later = (): string => new Date(Date.now() + 5_000).toISOString();
 export async function approvedReview(): Promise<World> {
   const w = current = await (await world()).repo();
   const db = w.db;
-  await setStepApproval(db, [{ repo: "app", step: "merge", on: true }], MAINT);
   await db.run(db.k.updateTable("main.tracked_repos").set({ workflow: "new" }).where("name", "=", "app"));
   await db.run(db.k.insertInto("main.settings").values({ key: "github_identity", value: "app" }).onConflict((oc) => oc.column("key").doUpdateSet({ value: "app" })));
   await db.run(db.k.insertInto("main.access").values({ login: MAINT, role: "maintainer" }));

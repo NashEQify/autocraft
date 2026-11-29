@@ -2,6 +2,7 @@
 // approved (workflow/asked.ts) recommends or stops at a blocker and it may still answer there, with the link and the command that
 // answers it. A row only the automatic merge rule started asks nobody and sends none. Stored per message: the workflow and the
 // recommendation's time, nothing else about the content.
+import { questionAt } from "../workflow/quiet.ts";
 import { loadAccess, loadPermissionsOfLogins, permKey, readsUseApp, isWrite, savePermissions, type PermEntry } from "../data/access/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { addSentAlerts, loadAlertOptIns, loadAlertState, pruneSentAlerts, removeAlertOptIns, saveAlertOptIn } from "../data/discord/index.ts";
@@ -183,7 +184,8 @@ export class Alerts {
       listWorkflows(db, { states: ["blocked", "recommending"], recAfter: new Date(now - WORKFLOW_ALERT_DAYS * DAY_MS).toISOString() }),
       loadTrackedRepos(db), readsUseApp(db),
     ]));
-    const rows = workflows.filter((w) => w.recAt !== null && tracked.has(w.repo) && openQuestion(w) !== null);
+    // A question that came back after its cause closed it by itself, unchanged or changed within a day of its last notice, alerts nobody again (workflow/quiet.ts).
+    const rows = workflows.filter((w) => w.recAt !== null && tracked.has(w.repo) && openQuestion(w) !== null && questionAt(w) === w.recAt);
     const logins = [...new Set(state.alerters.map((a) => a.login))];
     const [access, permRows, shown] = await db.together(() => Promise.all([
       loadAccess(db, logins), loadPermissionsOfLogins(db, logins), loadShown(db, rows.map((w) => ({ repo: w.repo, number: w.number }))),

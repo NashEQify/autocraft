@@ -1,5 +1,5 @@
 // Executors take their work from Plans: the PRs whose Plan holds an action of their kind.
-import { approvedForMerge, decidePr, workflowOf } from "./decide.ts";
+import { approvedForMerge, decidePr, decidePrs, workflowOf } from "./decide.ts";
 import { RULE_STARTER } from "../workflow/types.ts";
 import { loadPass, loadPrFact, loadPrFacts } from "./facts.ts";
 import { loadPassBase } from "./pass-load.ts";
@@ -96,7 +96,11 @@ export async function planned(db: Db, kind: ActionKind, opts: PlannedOptions = {
     const [current, due] = load.refs || onPlan || load.now !== undefined ? [null, null] : await db.together(() => Promise.all([loadPassBase(db), loadDueRefs(db, kind, "pr", load.repo)]));
     const stored = current && typeof load.run === "string" && load.run !== current.run ? null : due;
     const base = current && load.run !== undefined ? { ...current, run: load.run } : current;
-    source = stored && !stored.length ? [] : (await loadPrFacts(db, { ...load, ...(stored ? { refs: stored } : {}), ...(base ? { base } : {}) })).map((facts) => ({ facts, plan: decidePr(facts, pass) }));
+    const facts = stored && !stored.length ? [] : await loadPrFacts(db, { ...load, ...(stored ? { refs: stored } : {}), ...(base ? { base } : {}) });
+    // The PRs the stored Plans have due are past their repo's merge line already (decide.ts lineHolds, decided over every PR of the
+    // pass): each is decided alone, so a subset cannot hold one back that the planner let through.
+    const plans = stored ? facts.map((f) => decidePr(f, pass)) : decidePrs(facts, pass);
+    source = facts.map((f, i) => ({ facts: f, plan: plans[i]! }));
   }
   for (const { facts, plan } of source) {
     onPlan?.(facts, plan);

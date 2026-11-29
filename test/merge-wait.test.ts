@@ -2,7 +2,7 @@
 // again until they sign in, and the item's state line names them.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
-import { addOwnCommits, setStepApproval } from "../src/data/control/index.ts";
+import { addOwnCommits } from "../src/data/control/index.ts";
 import { recordSteps, startAttempt } from "../src/data/implement/index.ts";
 import { loadActions } from "../src/data/workflow/index.ts";
 import { planned } from "../src/core/select.ts";
@@ -47,7 +47,6 @@ async function startWork(w: World, kind: "pr" | "issue"): Promise<number> {
 for (const kind of ["pr", "issue"] as const) test(`an approved merge of ${kind === "pr" ? "a PR" : "an issue's implementation PR"} whose approver has no sign-in waits, is neither planned nor tried again, and merges once they signed in`, async () => {
   const w = current = await (await world()).repo();
   const db = w.db;
-  await setStepApproval(db, [{ repo: "app", step: "merge", on: true }], APPROVER);
   await db.run(db.k.insertInto("main.settings").values({ key: "github_identity", value: "app" }).onConflict((oc) => oc.column("key").doUpdateSet({ value: "app" })));
   await db.run(db.k.insertInto("main.access").values({ login: APPROVER, role: "operator" }));
   await db.run(db.k.insertInto("main.repo_permissions").values({ login: APPROVER, repo: "app", permission: "write", checked_at: new Date().toISOString() }));

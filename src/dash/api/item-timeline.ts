@@ -195,7 +195,7 @@ export function timelineOf(c: Ctx, ev: Ev[], preapprovals: Preapproval[], impl: 
     const info = { id: p.id, state: p.state, latest: i === preapprovals.length - 1 };
     const fix = [...out].reverse().find((x) => x.icon === "fixup" && x.at >= p.at && near(x.at, p.updatedAt, 600_000));
     if (p.state === "failed" && fix) fix.preapproval = info;
-    else if (["asked", "cancelled", "failed"].includes(p.state)) {
+    else if (["asked", "cancelled", "failed", "parked"].includes(p.state)) {
       const o = base(`preapproval:${p.id}:end`, p.updatedAt, "harness", "AutoCraft", "fixup", `Pre-approved merge ${p.state}${p.reason && staff ? `: ${clip(p.reason, 120)}` : ""}`);
       o.major = true; o.tone = p.state === "failed" ? "bad" : "warn"; o.preapproval = info; out.push(o);
     } else if (["fixup", "review", "ci", "queued"].includes(p.state)) t.preapproval = info;

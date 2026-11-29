@@ -140,6 +140,10 @@ export const withLiveLinks = (db: Db, k: any): any => k.with((cte: any) => cte(L
 const implementsLiveIn = (eb: kx.AnyEb, repo: kx.Ex, pr: kx.Ex): AliasableExpression<SqlBool> =>
   eb.exists(kx.schemaEb(eb).selectFrom(`${LIVE_LINKS} as ll` as never).select(one(eb)).where("ll.repo" as never, "=", kx.exprOf(eb, repo)).where("ll.pr" as never, "=", kx.exprOf(eb, pr)));
 
+/** The item has had a workflow, in any state. */
+export const everHadWorkflow = (eb: kx.AnyEb, repo: kx.Ex, number: kx.Ex): AliasableExpression<SqlBool> =>
+  eb.exists(kx.schemaEb(eb).selectFrom("main.item_workflows as hw").select(one(eb)).where("hw.repo", "=", kx.exprOf(eb, repo)).where("hw.number", "=", kx.exprOf(eb, number)));
+
 /** `liveWorkflowExpr` for a statement made with `withLiveLinks`. */
 export const liveWorkflowIn = (eb: kx.AnyEb, repo: kx.Ex, number: kx.Ex): AliasableExpression<SqlBool> => {
   const r = kx.exprOf(eb, repo), n = kx.exprOf(eb, number);
@@ -189,7 +193,7 @@ const ENDED_BY_PERSON = ["stopped", "backlog", "closed"];
  * A person ended the item: its newest workflow, or the newest of the issue a PR was opened for (speaksFor), whichever is newer, is stopped,
  * closed or in the backlog (loadEndedWorkflows is the set form).
  */
-function endedByPerson(eb: kx.AnyEb, repo: kx.Ex, number: kx.Ex): Expression<SqlBool> {
+export function endedByPerson(eb: kx.AnyEb, repo: kx.Ex, number: kx.Ex): Expression<SqlBool> {
   const t = kx.schemaEb(eb), r = kx.exprOf(eb, repo), n = kx.exprOf(eb, number);
   const own = t.selectFrom("main.item_workflows as ew").select(["ew.id as id", "ew.state as state"]).where("ew.repo", "=", r).where("ew.number", "=", n);
   const ofPr = t.selectFrom("main.implementations as ei").innerJoin("main.item_workflows as ew", (j) => j.onRef("ew.repo", "=", "ei.repo").onRef("ew.number", "=", "ei.number"))

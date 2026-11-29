@@ -11,7 +11,7 @@ import * as access from "../data/access/index.ts";
 import * as control from "../data/control/index.ts";
 import * as discord from "../data/discord/index.ts";
 import * as mirror from "../data/mirror/index.ts";
-import { DEFAULT_OWNER, OWNER } from "../owners.ts";
+import { OWNER } from "../owners.ts";
 import { accountByLogin, AppError, installationRepos, installations, type AppDeps, type Installation } from "./app.ts";
 import { readAppSecrets } from "./install-token.ts";
 import { removeInstallation } from "./write.ts";
@@ -60,7 +60,8 @@ export async function keptOwners(db: Db, appOwner: string | null): Promise<Map<s
 
 async function keptRepos(db: Db): Promise<{ owner: string; name: string; kind: "tracked" | "filing-only" }[]> {
   const [tracked, repos, filing] = await db.together(() => Promise.all([control.loadTrackedRepos(db), mirror.loadRepos(db, { all: true }), discord.listFilingRepos(db)]));
-  return [...[...tracked.keys()].map((name) => ({ name, owner: repos.get(name)?.owner ?? DEFAULT_OWNER, kind: "tracked" as const })),
+  // A tracked repo without a `repos` row has no owner to keep.
+  return [...[...tracked.keys()].flatMap((name) => { const owner = repos.get(name)?.owner; return owner ? [{ name, owner, kind: "tracked" as const }] : []; }),
     ...filing.map((f) => ({ owner: f.owner, name: f.name, kind: "filing-only" as const }))];
 }
 

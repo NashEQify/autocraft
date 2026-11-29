@@ -2,6 +2,8 @@
 // (docs/dashboard-spec.md, Data) in camelCase.
 
 import type { UserSettings, UserSettingsReply } from "../../../src/remote/protocol.ts";
+import type { StepValue } from "../../../src/core/item-query.ts";
+import type { DiffLine } from "../../../src/prompts/diff.ts";
 export type RepoName = string;
 
 export interface ItemRef {
@@ -176,11 +178,11 @@ export interface Preapproval {
   by: string;
   at: string;
   instructions: string;
-  state: "fixup" | "review" | "ci" | "queued" | "merged" | "asked" | "cancelled" | "failed";
+  state: "fixup" | "review" | "ci" | "queued" | "merged" | "asked" | "cancelled" | "failed" | "parked";
   /** The head the fix-up started from, and the head it pushed (null until it pushed). */
   fromHead: string;
   head: string | null;
-  /** Why it ended in asked, cancelled or failed, one plain sentence. */
+  /** Why it ended in asked, cancelled or failed, or is parked at a blocker, one plain sentence. */
   reason: string | null;
   updatedAt: string;
 }
@@ -441,14 +443,17 @@ export type MainCiState = "green" | "red" | "optional" | "running" | "none";
 export type MainCiSummary = Record<MainCiState, number>;
 export interface MainCiRepo {
   repo: RepoName;
+  /** What the branch counts as: red also while the newest head's checks run after a red head. */
   state: MainCiState;
+  /** The newest head's own state. */
+  headState: MainCiState;
   branch: string;
   headSha: string;
   headline: string | null;
   committedAt: string | null;
-  /** The checks that failed at the head; url is the run's page. */
+  /** The checks that failed at the head `state` comes from; url is the run's page. */
   failing: { name: string; url: string | null }[];
-  /** When the culprit head turned red; null unless the head is red. */
+  /** When the culprit head turned red; null unless the branch is red. */
   redSince: string | null;
   lastGreenSha: string | null;
   /** The first red head after the last green one, with the PR its message names. */
@@ -456,29 +461,6 @@ export interface MainCiRepo {
   updatedAt: string;
   /** What AutoCraft is doing about the red head ("rerunning failed jobs", "asked an operator", "needs a fix", ...); null when nothing. */
   autocraft: string | null;
-}
-/** One open item the liveness check flags: `stuck` (nothing is due and nobody is asked) or `long` (live, but unchanged past the limit). */
-export interface StuckItem {
-  repo: RepoName;
-  number: number;
-  kind: "pr" | "issue";
-  verdict: "stuck" | "long";
-  /** Why it is stuck, or for a long item why it is live. */
-  cause: string;
-  state: string;
-  wait: string | null;
-  phase: string;
-  /** When the plan state or wait last changed. */
-  since: string;
-  title: string | null;
-}
-/** GET /api/stuck. */
-export interface StuckItems {
-  checkedAt: string | null;
-  open: number;
-  stuck: number;
-  long: number;
-  items: StuckItem[];
 }
 /** GET /api/main-ci: red first, then optional, running, none, green; each group by name. */
 export interface MainCi {
@@ -574,17 +556,15 @@ export interface OverrideInput {
   note?: string;
 }
 
-/** The Label stage for one repo: approval and what the plan holds. */
+/** A per-repo approval: Fix red main (TrackedRepo.mainFixing). */
 export interface RepoApproval {
   approved: boolean;
   approvedBy: string | null;
   approvedAt: string | null;
 }
 
+/** What the Label stage's plan holds for one repo. */
 export interface RepoLabels {
-  approved: boolean;
-  approvedBy: string | null;
-  approvedAt: string | null;
   /** open items that would get labels */
   toAdd: number;
   /** open items with nothing to add: already labelled or not settled */
@@ -593,10 +573,24 @@ export interface RepoLabels {
   conflicts: number;
 }
 
+/**
+ * A repo's switch for automatic work (GET /api/repos/:repo/switch; POST with `{ on }` answers the same). On: AutoCraft also works the
+ * items nobody started there (triage, reviews, fixes, the automatic merge rule); off: only what people start, approve or command runs.
+ */
+export interface RepoSwitch {
+  repo: RepoName;
+  on: boolean;
+  /** who last flipped it; null when nobody has */
+  by: string | null;
+  at: string | null;
+  /** the viewer may flip it: an operator, or a maintainer with write access to the repo */
+  mayFlip: boolean;
+}
+
 export interface TrackedRepo {
   name: RepoName;
-  /** GitHub org or user that owns the repo */
-  owner: string;
+  /** GitHub org or user that owns the repo; null for a tracked repo without a repos row, which is not synced until it has one */
+  owner: string | null;
   tracked: boolean;
   openPrs: number | null;
   openIssues: number | null;
@@ -605,29 +599,17 @@ export interface TrackedRepo {
   syncedAt: string | null;
   /** null for repos that are not tracked */
   labels: RepoLabels | null;
-  /** Whether the pipeline may merge pull requests here; null for repos that are not tracked */
-  merging: RepoApproval | null;
-  /** Whether the Fix-up step may push to contributor branches here; null for repos that are not tracked */
-  pushing: RepoApproval | null;
-  /** Whether the Act step may comment on and close items here; null for repos that are not tracked */
-  commenting: RepoApproval | null;
-  /** Fix issues: pushes to the pipeline's fork and opens PRs and comments for issue fixes. */
-  fixing: RepoApproval | null;
-  /** Fix red main: reruns flaky failed jobs on a red default branch and opens an issue on an operator's answer. */
+  /** Fix red main: reruns flaky failed jobs on a red default branch, pushes a fix PR and opens an issue for an infrastructure failure, whether or not automatic work is on; null for repos that are not tracked. */
   mainFixing: RepoApproval | null;
-  /** CI runs: approves the runs GitHub holds for reviewed outside pull requests. */
-  ciApproving: RepoApproval | null;
-  /** PR status comments: one status comment per pull request, edited in place. */
-  statusComments: RepoApproval | null;
   /** Checks whose failure does not stop a merge or turn main red; set by operators. Empty for repos that are not tracked. */
   optionalChecks: string[];
   /** Check names seen on the repo's recent PRs and default-branch heads. */
   seenChecks: string[];
-  /** Whether the pipeline stages run on this repo; off means sync only. False for repos that are not tracked. */
-  pipeline: boolean;
-  /** Whether the viewer may switch this repo's pipeline: an operator, or a maintainer with write access to the repo. */
+  /** The repo's switch for automatic work (RepoSwitch). False for repos that are not tracked. */
+  on: boolean;
+  /** Whether the viewer may flip this repo's switch: an operator, or a maintainer with write access to the repo. */
   canSwitch: boolean;
-  /** The caller may change the repo's GitHub-write approvals, optional checks and build features (the same rule as canSwitch). */
+  /** The caller may change the repo's optional checks and build features (the same rule as canSwitch). */
   canManage: boolean;
   /** The build features shown for the repo, each with its switch; empty for repos that are not tracked. */
   buildFeatures: RepoBuildFeature[];
@@ -995,7 +977,7 @@ export type StageLimit = { step: string; title: string; perDay: number | null; u
   trips?: StageTrip[];
   /** What the stage is doing when nothing pauses it: "running", "queued", or why it is not starting ("nothing to do", "waiting for CI on 3 PRs in x"). */
   status?: string | null };
-export type PipelineState = { enabled: boolean; /** Switched to drain: no new jobs, jobs already running keep their writes; shown as "Draining". Never true with enabled. */ draining: boolean; changedBy: string | null; changedAt: string | null; heartbeat: string | null; limits: StageLimit[]; outside: OutsideState; /** Thresholds of the workflow blockers for changes outside a PR's purpose. */ blockers: { outsidePurposeMin: number } };
+export type PipelineState = { enabled: boolean; /** Switched to drain: no new jobs, jobs already running keep their writes; shown as "Draining". Never true with enabled. */ draining: boolean; changedBy: string | null; changedAt: string | null; heartbeat: string | null; limits: StageLimit[]; outside: OutsideState };
 
 export interface PipelineStep {
   name: string;
@@ -1049,18 +1031,140 @@ export interface PromptInfo {
   settings: { label: string; value: string }[];
   /** Items per call, attempts per item and the time limit per call. */
   limits: { perCall: number; attempts: number; timeoutSeconds: number };
-  /** Static text with `{{name}}` placeholders; for Jev, the request body. */
+  /** The text that runs, with its `{{name}}` placeholders; for Jev, the request body. */
   template: string;
   /** Claude without tools: the fixed text sent as `--system-prompt`; null when the call keeps the CLI's own system prompt (sandboxed) or is a Jev request. */
   system: string | null;
   placeholders: { name: string; meaning: string }[];
-  /** Jev only: every question with its type and criteria. */
-  questions: { id: string; type: string; instructions: string; criteria: Record<string, string> | null }[];
+  /** Jev only: each question as it runs; `lead` is the opening of its instructions (the untrusted-data sentence), which an edit keeps. */
+  questions: { id: string; type: string; lead: string; instructions: string; criteria: Record<string, string> | null }[];
   output: string;
   validation: string;
   /** Exactly what would be sent on stdin for `exampleItems` (made-up items). */
   example: string;
   exampleItems: string[];
+  /** Who may change the prompt and how it stands against the release. */
+  edit: PromptEditState;
+  /** Claude: the text that runs, in its editable and locked parts (what an edit starts from); Jev: [] (edited with the Jev form). */
+  segments: PromptSegment[];
+}
+
+/** A part of a Claude prompt's text form: editable text, or a locked block (`name`) that an edit keeps as it is. */
+export interface PromptSegment {
+  locked: boolean;
+  /** The locked block's name; null for editable text. */
+  name: string | null;
+  text: string;
+}
+
+export type PromptRevisionKind = "release" | "edit" | "rollback" | "use-release";
+
+/** One stored revision of a prompt or of a repository's guidance. */
+export interface PromptRevisionInfo {
+  rev: number;
+  /** release: the release default; edit: a saved edit; rollback: an earlier revision's text again; use-release: the switch back to the release default. */
+  kind: PromptRevisionKind;
+  /** What a call of this revision records as its prompt version. */
+  version: string;
+  /** "release" for a release default. */
+  author: string;
+  at: string;
+  note: string;
+  /** The revision it was made from (an edit's starting revision, the revision a rollback copies). */
+  fromRev: number | null;
+  active: boolean;
+}
+
+export interface PromptEditState {
+  /** The active revision; null while no revision is stored (the release default runs as revision 1). */
+  rev: number | null;
+  /** Who made the active revision ("release" for a release default); null while no revision is stored. */
+  author: string | null;
+  /** The release default runs (no edit is active). */
+  following: boolean;
+  /** The active edit was made against an older release default than the running release's. */
+  newerDefault: boolean;
+  /** With a newer default: the revision that ran the release default the active edit was made against; null otherwise, or when that default is not stored. */
+  baseRev: number | null;
+  /** The active edit no longer fits the release's locked blocks or placeholders (Jev: its question keys or criteria labels), so the release's text runs. */
+  structureChanged: boolean;
+  /** The signed-in user may save, roll back and switch this prompt to the release default. */
+  mayEdit: boolean;
+  /** The prompt receives each repository's guidance. */
+  guidanceSlot: boolean;
+  /** An interactive prompt that runs another prompt's text: its edits are made on that one. */
+  sameAs: string | null;
+}
+
+export interface PromptProblem {
+  /** Where the problem is: "body", "note", "rev", "locked block output (2)", "editable text 3", "guidance", ... */
+  where: string;
+  message: string;
+}
+
+/** A dry run of a save (POST .../check): the problems that would refuse it, the change against the text that runs now and the version it would record. */
+export interface PromptCheckReply {
+  ok: boolean;
+  problems: PromptProblem[];
+  diff: PromptDiffLine[];
+  /** The version the text would record; null when it is refused. */
+  version: string | null;
+}
+
+/** POST /api/prompts/:id, its check, and the same for a repository's guidance. `baseRev`: the active revision the edit started from (null while none is stored). */
+export interface PromptSaveBody {
+  body: string;
+  note: string;
+  baseRev: number | null;
+}
+
+/** The reply of a save, a rollback or a switch to the release default: the new revision, or the problems that refused it (nothing stored). */
+export interface PromptSaveReply {
+  ok: boolean;
+  problems: PromptProblem[];
+  rev: number | null;
+  version: string | null;
+}
+
+export type PromptDiffLine = DiffLine;
+
+/** GET /api/prompts/:id/diff?from=&to= (a revision number, "release" for the running release default, "active" for the text that runs). */
+export interface PromptDiffReply {
+  id: string;
+  scope: string;
+  from: string;
+  to: string;
+  diff: PromptDiffLine[];
+}
+
+/** GET /api/prompts/:id/history (with ?repo= for repo.guidance), newest first; [] while no revision is stored. */
+export interface PromptHistory {
+  id: string;
+  scope: string;
+  revisions: PromptRevisionInfo[];
+}
+
+/** A repository's guidance for its review and fix-writing prompts (one per repository). */
+export interface RepoGuidance {
+  repo: RepoName;
+  /** "" for none. */
+  text: string;
+  rev: number | null;
+  author: string | null;
+  at: string | null;
+  note: string | null;
+  /** The prompts that receive it. */
+  prompts: string[];
+  /** The signed-in user may change it (an operator, or a maintainer with write access on the repo). */
+  mayEdit: boolean;
+  /** Newest first. */
+  history: PromptRevisionInfo[];
+}
+
+/** GET /api/prompt-guidance: the repositories with guidance that the user can see. */
+export interface PromptGuidanceList {
+  prompts: string[];
+  repos: RepoGuidance[];
 }
 
 export interface PromptsReport {
@@ -1093,7 +1197,7 @@ export interface CommentTemplate {
  * needs-decision (outside the rule and not approved: waits for a maintainer), merged, held-backlog (sent to the backlog),
  * batch-checking (in an integration batch whose combined tree is being checked), in-batch (the batch PR is open),
  * batch-failed (failed alone in a batch: on hold until a new head), changes-requested (a maintainer's
- * changes-requested review stands), waiting-main-ci (ready, but the repo's main CI is red; AutoCraft's main-fix PRs are not held).
+ * changes-requested review stands).
  */
 export type QueueState =
   | "ready"
@@ -1114,8 +1218,7 @@ export type QueueState =
   | "in-batch"
   | "batch-failed"
   | "ci-approval"
-  | "changes-requested"
-  | "waiting-main-ci";
+  | "changes-requested";
 
 /** An integration batch: PRs landed together through one integration branch and one PR. */
 export type BatchState = "checking" | "open" | "merged" | "failed" | "split" | "superseded";
@@ -1169,8 +1272,10 @@ export interface BatchEvent {
   kind: BatchEventKind;
   summary: string;
   by: string | null;
-  /** Another batch (parent or child) or the batch's sandbox task, when the event names one. */
+  /** Another batch (parent, child or the merge train car below) or the batch's sandbox task, when the event names one. */
   batchId?: number;
+  /** The batch PR of the batch the event names, when it has one. */
+  pr?: { number: number; url: string };
   taskId?: number;
   /** A member PR the event is about. */
   number?: number;
@@ -1326,8 +1431,11 @@ export type AgentRun = {
  * nothing else could take it. `retry`: the call's last later run, null while none ran or for refusals recorded before runs kept their call.
  */
 export type AgentRunRefusal = { outcome: "retried" | "failed"; retry: { id: number; state: AgentRunState } | null };
-/** A model call run by a user's helper: their login, the harness (claude, codex) and the model it reported. */
-export type RemoteVia = { login: string; harness: string; model: string };
+/**
+ * A model call run by a user's helper: their login, the harness (claude, codex) and the model it reported. `runner`: the Task Runner's
+ * label, absent when the reader may not see it (another person's private runner, a label that is the machine's hostname).
+ */
+export type RemoteVia = { login: string; harness: string; model: string; runner?: string };
 export type AgentRunDetail = AgentRun & {
   prompt: string | null;     // rendered prompt; null once past retention (ten years)
   output: string | null;     // raw model output, same retention
@@ -1379,8 +1487,11 @@ export type AgentRunTool = {
   check: { id: number; command: string; crate: string | null; testName: string | null; outcome: string | null } | null;
 };
 export type AgentRunPage = { runs: AgentRun[]; nextCursor: string | null };
-/** `refused` and `window` (runs started in the last 24 hours, 7 days or 30 days) are for operators and maintainers. */
-export type AgentRunFilter = { state?: AgentRunState | "recent"; step?: string; repo?: string; cursor?: string; limit?: number; refused?: boolean; window?: RefusalWindow };
+/**
+ * `finished`: done or failed; `recent`: every state. `person` (the login whose Task Runner ran the call), `runner` (a Task Runner's label),
+ * `refused` and `window` (runs started in the last 24 hours, 7 days or 30 days) are for operators and maintainers.
+ */
+export type AgentRunFilter = { state?: AgentRunState | "finished" | "recent"; step?: string; repo?: string; person?: string; runner?: string; cursor?: string; limit?: number; refused?: boolean; window?: RefusalWindow };
 export type RefusalWindow = "24h" | "7d" | "30d";
 /** Refused runs in a time range per prompt, repo (a run's first item), model and Task Runner user; `failed`: those nothing else could take. `key` null: none (no item, no user). */
 export type RefusalGroup = { key: string | null; n: number; failed: number };
@@ -1821,7 +1932,7 @@ export interface ConversationCard {
 export interface ConversationTurn {
   id: number;
   kind: "operator" | "maintainer" | "opus" | "system";
-  /** The writer's login, "opus" or "system". */
+  /** The writer's login, "opus", "system", or "item-update" for a turn that says what changed in the item. */
   login: string;
   at: string;
   body: string;
@@ -2219,8 +2330,12 @@ export type { HelperInfo as RemoteHelper, Readiness as HelperReadiness, UsageWin
  * the runners' labels, slots or models.
  */
 export type TaskItems = "all" | "started" | "mine";
-export type MySettings = UserSettingsReply & { manualOnly: boolean; tasks: string[]; taskChoices: { id: string; title: string; about: string; models: string[] }[]; taskItems: TaskItems; runnerPrivate: boolean; };
-export type MySettingsChange = UserSettings & { manualOnly: boolean; tasks: string[]; taskItems: TaskItems; runnerPrivate: boolean; };
+/**
+ * `fixRedMain`: the runners take Fix red main's calls of `fixRedMainRepos` (empty: every repo), also under Manual only (src/remote/fix-red-main.ts).
+ * `setupDismissed`: the person dismissed the setup banner (web/src/shell/SetupBanner.tsx).
+ */
+export type MySettings = UserSettingsReply & { manualOnly: boolean; tasks: string[]; taskChoices: { id: string; title: string; about: string; models: string[] }[]; taskItems: TaskItems; runnerPrivate: boolean; fixRedMain: boolean; fixRedMainRepos: string[]; setupDismissed: boolean; };
+export type MySettingsChange = UserSettings & { manualOnly: boolean; tasks: string[]; taskItems: TaskItems; runnerPrivate: boolean; fixRedMain: boolean; fixRedMainRepos: string[]; setupDismissed: boolean; };
 
 /** Why a queued model call waits, most specific first: picked by a user; waiting for the runner that holds its session; no runner ready for its tier; every ready runner is Manual only; every runner that may take it is busy; no ready runner's user can take calls on its repo; calls ahead of it. */
 export type ModelQueueWhyCode = "picked" | "session" | "bound" | "bound-off" | "owner" | "owner-off" | "login" | "no-runner" | "manual-only" | "busy" | "no-repo-access" | "task-off" | "items-off" | "behind";
@@ -2229,7 +2344,8 @@ export type ModelQueueWhyCode = "picked" | "session" | "bound" | "bound-off" | "
 export interface ModelQueueCall {
   id: number;
   items: (ItemRef & ItemShown)[];
-  /** The step's title. */
+  /** The runner step's name, and its title. */
+  step: string;
   kind: string;
   tier: InferenceTier;
   model: string;
@@ -2247,6 +2363,9 @@ export interface ModelQueueCall {
   /** Maintainers and operators: the last attempt's error, when it had one. */
   lastError?: string;
 }
+
+/** GET /api/model-queue narrowed: `person` and `runner` (a Task Runner's label: its owners) keep the calls picked by or bound to them; staff only. */
+export type ModelQueueFilter = { repo?: string; step?: string; person?: string; runner?: string };
 
 /** GET /api/model-queue. `runners`: fresh ready runners taking calls on their own and Manual only ones (`manualLogins` for maintainers and operators). `me.picks` of `me.pickMax`: the user's live picks and the most they may hold. */
 export interface ModelQueue {
@@ -2281,7 +2400,14 @@ export type OutsideState = { prsPerDay: number; issuesPerDay: number; surgePerHo
 export type HeldAuthor = { author: string; prs: number; issues: number; /** When the oldest of them was opened. */ oldest: string | null; surge: boolean };
 
 export type ProblemKind = "stopped" | "health" | "stuck" | "gave-up";
-export interface HomeProblem { kind: ProblemKind; title: string; detail: string; to: string }
+/** What a Needs attention row lets the reader do there; the server sends it only to readers allowed to run it. */
+export type HomeAction =
+  | { kind: "resume-breaker"; key: string }
+  | { kind: "release-author"; author: string }
+  | { kind: "ack-deadline"; step: string }
+  | { kind: "ack-foreign-install" };
+/** A Needs attention row; `to` opens what it names: the item beside the Items list, an Items filter, or the page that holds it. */
+export interface HomeProblem { kind: ProblemKind; title: string; detail: string; to: string; action?: HomeAction }
 
 export type ReviewTrigger = "new-head" | "discussion" | "operator" | "base" | "model-change";
 export type ReviewVerdict = "take" | "take-fix" | "hold" | "close";
@@ -2532,6 +2658,8 @@ export interface ItemPageData {
   number: number;
   kind: ItemKind;
   state: ItemState;
+  /** PRs: a draft on GitHub; false for issues. */
+  draft: boolean;
   title: string;
   author: string;
   /** Changes when anything the page shows changes; send it back as `since`. */
@@ -2570,6 +2698,15 @@ export interface ItemPeek {
   status: ItemStatus;
   /** PRs: the issues it closes when it merges. */
   closes: number[];
+}
+/** An author's items in the repos the reader may see (GET /api/authors/<login>). Rejected: pull requests closed without a merge. */
+export interface AuthorStats {
+  /** The login as GitHub spells it. */
+  login: string;
+  /** On the team, as Items rows mark it. */
+  team: boolean;
+  prs: { opened: number; merged: number; rejected: number; open: number };
+  issues: { opened: number; open: number; closed: number };
 }
 /** A PR's merge checks as the merge queue shows them. */
 export type ItemChecks = Pick<QueueRow, "verdict" | "ci" | "mergeable" | "verify" | "size" | "prBuild">;
@@ -2773,7 +2910,8 @@ export interface MaintainRunnerLine {
 /** One tracked repo on the Repos page: its counts, whether automatic work is on, and the breakers that paused a step. */
 export interface MaintainRepo {
   name: RepoName;
-  automatic: boolean;
+  /** The repo's switch (RepoSwitch). */
+  on: boolean;
   /** The reader runs the repo: an operator, or a maintainer with write access. */
   canRun: boolean;
   open: number;
@@ -2879,7 +3017,12 @@ export interface MaintainItems {
 
 /** AutoCraft's part in an item, in one word: working on it, waiting for a person, held, in the Backlog, done, or never started. */
 /** `stopped`: only the automatic merge rule started it and it stopped; it asks nobody until a maintainer takes it over. */
-export type BrowseAutocraft = "running" | "waiting" | "stopped" | "held" | "backlog" | "done" | "none";
+export type BrowseAutocraft = "running" | "waiting" | "author" | "stopped" | "held" | "backlog" | "done" | "none";
+/**
+ * How a live workflow stands at its step: `running`, `waiting` (on something that moves by itself, such as CI), `answer` (back with its
+ * question or recommendation), `stopped` (at a blocker, or the automatic merge rule stopped it and asks nobody).
+ */
+export type BrowseStepState = "running" | "waiting" | "answer" | "stopped";
 
 /** One row of the Items browser. */
 export interface BrowseRow {
@@ -2890,8 +3033,10 @@ export interface BrowseRow {
   draft: boolean;
   title: string;
   author: string | null;
-  /** The author is not an owner, member or collaborator of the repo. */
+  /** The author is outside the team: not an owner, member or collaborator of the repo, nor an operator, maintainer or own login. */
   outside: boolean;
+  /** The author is on the team: an owner, member or collaborator of the repo, an operator, maintainer or own login, and no bot. */
+  team: boolean;
   /** GitHub label names. */
   labels: string[];
   priority: PriorityLevel | null;
@@ -2908,12 +3053,18 @@ export interface BrowseRow {
   linked: number | null;
   ci: "green" | "red" | "pending" | null;
   autocraft: BrowseAutocraft;
+  /** The step its live workflow is at (a `step:` value of src/core/item-query.ts) and how it stands there; null with no live workflow. */
+  step: { name: StepValue; state: BrowseStepState } | null;
   /** The open question of its workflow is addressed to the reader. */
   asksYou: boolean;
+  /** Work the reader started or approved waits because no Task Runner may take it: theirs is not ready and none that opted in to the repo is. */
+  waitsForRunner: boolean;
   approved: boolean;
   duplicate: boolean;
   createdAt: string;
   updatedAt: string;
+  /** Staff, on a list filtered by `is:stuck` or `is:stale`: why the liveness check flags the item, what its plan waits for and since when. */
+  liveness?: { cause: string; wait: string | null; since: string };
 }
 
 export interface BrowseQuery {

@@ -117,6 +117,28 @@ test("an unsure Jev answer whose Haiku batch nobody may take is not asked of Jev
   } finally { restore(); }
 });
 
+test("a tiered job interrupted before its Haiku stage does not ask Jev again when it resumes", async () => {
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "pool-skip-")), "t.db"));
+  await setJevEnabled(db, true, "test");
+  const asked: string[] = [];
+  const restore = setRunner(async (_cmd, _args, stdin) => {
+    const sure = String(stdin).includes("plain bug");
+    asked.push(sure ? "sure" : "unsure");
+    const p = sure ? 0.99 : 0.5;
+    return { code: 0, stderr: "", stdout: JSON.stringify({ answers: { impact: { choice: "P2", probabilities: { P2: p } } }, usage: { input_tokens: 10, output_tokens: 1 } }) };
+  });
+  try {
+    const items = [{ repo: "photocraft", number: 7, kind: "issue", title: "plain bug", body: "" }, { repo: "photocraft", number: 8, kind: "issue", title: "vague idea", body: "" }] as unknown as Item[];
+    // The run stops once both Jev answers are in, before any Haiku batch: what a restart does to a job waiting for a Task Runner.
+    const first = await runTiered(db, PRIORITY, items, { cancelled: async () => asked.length >= 2 });
+    assert.equal(first.asked.size + first.skipped.size, 0, "the first run ended before its Haiku stage");
+    const resumed = await runTiered(db, PRIORITY, items);
+    assert.equal(asked.length, 2, "the resumed run reads both answers instead of asking Jev");
+    assert.deepEqual(resumed.jev.get("photocraft#7"), first.jev.get("photocraft#7"));
+    assert.deepEqual([...resumed.skipped], ["photocraft#8"], "only the unsure item waits for Haiku");
+  } finally { restore(); }
+});
+
 test("a pool starts as many units as the room it read while none has queued its call, and one when there is no room", async () => {
   // The room a cached reading keeps showing while the units prepare their calls.
   const fixed = (room: number): PoolRoom => ({

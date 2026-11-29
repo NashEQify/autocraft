@@ -13,6 +13,7 @@ import { advanceScanTests, NOT_SHOWN_NOTE } from "../src/security/scantest.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { cols, excluded, jsonNum } from "../src/db/kx.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "scan-tests-"));
@@ -24,7 +25,7 @@ const db = await connectDb(join(dir, "dash.db"));
 await db.run(db.k.insertInto("build_envs").values({ id: "vault", label: "vault", kind: "remote", slots: 1, key_hash: "x", confidential: 1, confidential_since: "2020-01-01T00:00:00Z", confidential_online_at: "2020-01-01T00:00:00Z", created_at: "2020-01-01T00:00:00Z" }));
 after(async () => { await db.close(); rmSync(dir, { recursive: true, force: true }); });
 
-for (const r of ["plain", "wired", "on"]) await db.run(db.k.insertInto("repos").values({ name: r, visibility: "public", default_branch: "main", open_prs: 0, open_issues: 0 }));
+for (const r of ["plain", "wired", "on"]) await putRepos(db, { name: r, visibility: "public", default_branch: "main", open_prs: 0, open_issues: 0 });
 await db.run(db.k.insertInto("main.tracked_repos").values(["plain", "wired", "on"].map((name) => ({ name, added_by: "cli", added_at: "x" }))).onConflict((oc) => oc.doNothing()));
 await scopeToTracked(db);
 

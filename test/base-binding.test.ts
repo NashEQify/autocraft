@@ -9,6 +9,7 @@ import { authorWrites, ensureAuthorWrites } from "../src/fixup/author-permission
 import { prFacts } from "./world.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "base-binding-"));
@@ -17,7 +18,7 @@ const HEAD = "a".repeat(40);
 
 test("a merge goes only into the default branch, when the review read the diff against it", async () => {
   const db = await connectDb(join(dir, "t.db"));
-  await db.run(db.k.insertInto("repos").values({ name: "app", default_branch: "main" }));
+  await putRepos(db, { name: "app", default_branch: "main" });
   await db.run(db.k.insertInto("opus_reviews").values({ repo: "app", number: 7, head_oid: HEAD, at: "t", mode: "full", verdict: "take", base_ref: "main" }));
   assert.equal(await baseRefusal(db, "app", HEAD, 7, "main"), null);
   assert.match((await baseRefusal(db, "app", HEAD, 7, "release"))!, /release.*main/);
@@ -31,6 +32,7 @@ test("a merge goes only into the default branch, when the review read the diff a
 
 test("a diff is stored only for the head it was fetched at, and read again for another base", async () => {
   const db = await connectDb(join(dir, "diff.db"));
+  await putRepos(db, { name: "app" });
   let calls = 0;
   const moved: DiffFetcher = async () => { calls++; return { ok: false, tooLarge: false, error: "head moved" }; };
   assert.equal((await cachedDiff(db, "app", 7, HEAD, moved)).ok, false);
@@ -45,7 +47,7 @@ test("a diff is stored only for the head it was fetched at, and read again for a
 
 test("a private-org member's PR is pushable once the author's permission is read, and is waiting before", async () => {
   const db = await connectDb(join(dir, "perm.db"));
-  await db.run(db.k.insertInto("repos").values({ name: "app", default_branch: "main" }));
+  await putRepos(db, { name: "app", default_branch: "main" });
   await db.run(db.k.insertInto("items").values({ repo: "app", number: 9, kind: "pr", state: "OPEN", author: "ana", author_association: "CONTRIBUTOR", head_repo: "storytold/app", head_ref: "ana/fix" }));
   assert.equal(await authorWrites(db, "app", 9), "unknown");
   let reads = 0;

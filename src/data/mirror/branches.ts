@@ -4,13 +4,13 @@ import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import type { RefKey } from "./types.ts";
 
-const DEFAULT_OWNER = "storytold";
 /** Author associations whose open PRs on one shared branch make that branch shared rather than one contributor's. */
 const TRUSTED = ["OWNER", "MEMBER", "COLLABORATOR"];
 
 /**
  * Per repo: its default branch, the base of every PR, and the same-repo head branches that several open PRs by trusted authors
- * use. Three statements in one wave. A repo without any of them has no entry.
+ * use (a repo without a `repos` row has no owner, so no head branch counts as its own). Three statements in one wave. A repo
+ * without any of them has no entry.
  */
 export async function loadLongLivedBranches(db: Db, repos?: string[]): Promise<Map<string, Set<string>>> {
   const out = new Map<string, Set<string>>();
@@ -20,9 +20,9 @@ export async function loadLongLivedBranches(db: Db, repos?: string[]): Promise<M
   const [defaults, bases, shared] = await db.together(() => Promise.all([
     q.all(q.k.selectFrom("repos").select(["name", "default_branch"]).where("default_branch", "is not", null).$if(!!repos, (b) => b.where(kx.inList(db, "name", repos!)))),
     q.all(q.k.selectFrom("items").select(["repo", "base_ref"]).distinct().where("kind", "=", "pr").where("base_ref", "is not", null).$if(!!repos, (b) => b.where(kx.inList(db, "repo", repos!)))),
-    q.all(q.k.selectFrom("items as i").leftJoin("main.repos as r", "r.name", "i.repo").select(["i.repo", "i.head_ref"])
+    q.all(q.k.selectFrom("items as i").innerJoin("main.repos as r", "r.name", "i.repo").select(["i.repo", "i.head_ref"])
       .where("i.kind", "=", "pr").where("i.state", "=", "OPEN").where("i.head_ref", "is not", null).where("i.author_association", "in", TRUSTED)
-      .where((eb) => eb(eb.fn<string | null>("lower", ["i.head_repo"]), "=", eb.fn<string>("lower", [eb(eb(eb.fn.coalesce("r.owner", eb.val(DEFAULT_OWNER)), "||", eb.val("/")), "||", eb.ref("i.repo"))])))
+      .where((eb) => eb(eb.fn<string | null>("lower", ["i.head_repo"]), "=", eb.fn<string>("lower", [eb(eb(eb.ref("r.owner"), "||", eb.val("/")), "||", eb.ref("i.repo"))])))
       .$if(!!repos, (b) => b.where(kx.inList(db, "i.repo", repos!)))
       .groupBy(["i.repo", "i.head_ref"]).having((eb) => eb.fn.countAll(), ">", 1)),
   ]));

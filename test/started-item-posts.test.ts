@@ -1,6 +1,6 @@
-// A person's start is the approval of the writes that show the workflow's work: on a repo without the comment and PR status approvals, the
-// review and the status comment of an item a maintainer started go out; those of an item only the automatic merge rule started stay
-// refused, and its status says why.
+// A person's start is the approval of the writes that show the workflow's work: in a repo whose automatic work is off, the review and the
+// status comment of an item a maintainer started go out; those of an item only the automatic merge rule started stay refused, and its
+// status says why.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { writePlanCache } from "../src/core/plan-cache.ts";
@@ -14,8 +14,8 @@ import { RULE_STARTER } from "../src/workflow/types.ts";
 import { notPostedLines } from "../src/workflow/waits.ts";
 import { world } from "./world-db.ts";
 
-test("a maintainer's start posts the review and the status comment without the repo's approvals; the rule's start says why it does not", async () => {
-  const w = await (await (await (await (await world()).repo(["comment"])).pr(1)).review(1)).pr(2);
+test("a maintainer's start posts the review and the status comment where automatic work is off; the rule's start says why it does not", async () => {
+  const w = await (await (await (await (await world()).repo(false)).pr(1)).review(1)).pr(2);
   await (await w.review(2)).acting("mira");
   const db = w.db;
   try {
@@ -30,12 +30,12 @@ test("a maintainer's start posts the review and the status comment without the r
     const lines = await notPostedLines(db, wfs);
     const of = (n: number) => lines.get(wfs.find((x) => x.number === n)!.id);
     assert.equal(of(1), undefined);
-    assert.match(of(2) ?? "", /^Not posted on GitHub: comments in app are not approved/);
+    assert.match(of(2) ?? "", /^Not posted on GitHub: automatic work is off for app/);
 
     const posted: string[] = [];
     const exec: Exec = async (_cmd, args) => { posted.push(args[2]!); return { code: 0, stdout: `https://github.com/o/app/pull/${args[2]}#issuecomment-1${args[2]}\n`, stderr: "" }; };
     const querier: Querier = { spent: 0, remaining: 5000, query: async () => ({ repository: { pullRequest: { comments: { pageInfo: { hasPreviousPage: false, startCursor: null }, nodes: [] } } } }) as never };
-    // The planner's request for the step is accepted without the repo's PR status switch.
+    // The planner's request for the step is accepted without the repo's switch.
     await checkRequest(db, "pr-status", { repo: "app" });
     const r = await runPrStatus(db, { repo: "app", by: "pipeline", runId: "t", limit: 10, exec, querier, base: null, mint: async () => "installation-token" });
     assert.deepEqual([r.posted, posted], [["app#1"], ["1"]], "the status comment goes out for the maintainer's item only");

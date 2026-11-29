@@ -49,12 +49,15 @@ export async function repoLabels(client: Querier, repo: string, wait: Wait = sle
   return { id: d.repository.id, labels };
 }
 
-// Creates the missing labels of the set. Returns the names missing (created when apply).
-export async function ensureLabels(client: Querier, repo: string, apply: boolean, w: Writer, wait: Wait = sleepMs as Wait, by: By = CLI_BY): Promise<LabelDef[]> {
+/**
+ * Creates the missing labels of the set, or of `only` (lower-case names) when given. Returns the names missing (created when apply).
+ * `members`: the verdicts of the items the labels are for (src/core/guard.ts guardRepo).
+ */
+export async function ensureLabels(client: Querier, repo: string, apply: boolean, w: Writer, wait: Wait = sleepMs as Wait, by: By = CLI_BY, o: { only?: ReadonlySet<string>; members?: readonly { ok: boolean }[] } = {}): Promise<LabelDef[]> {
   const have = await repoLabels(client, repo, wait);
-  const missing = ALL_LABELS.filter((l) => !have.labels.has(l.name.toLowerCase()));
+  const missing = ALL_LABELS.filter((l) => !have.labels.has(l.name.toLowerCase()) && (!o.only || o.only.has(l.name.toLowerCase())));
   if (apply && missing.length) {
-    const g = await guardRepo(w.db, repo, "labels", by);
+    const g = await guardRepo(w.db, repo, "labels", by, undefined, o.members ? { members: o.members } : {});
     if ("refused" in g) throw new LabelsError(g.refused);
     for (const l of missing) {
       await createLabel(w, g, client, repo, have.id, { name: l.name, color: l.color, description: l.description }, (f) => retrying(f, wait));
@@ -86,8 +89,14 @@ export async function applyLabels(db: Db, client: Querier, repo: string, o: Appl
   const res: ApplyResult = { planned: todo.length, labeled: 0, failed: [], skipped: 0, batches: 0, dryRun: !o.apply, held };
   if (!o.apply) for (const r of todo) log(`${repo}#${r.number}: would add ${r.add.join(", ")}`);
   if (!o.apply || !todo.length) return res;
-  const have = await repoLabels(client, repo, wait);
+  let have = await repoLabels(client, repo, wait);
   const needed = new Set(todo.flatMap((r) => r.add.map((a) => a.toLowerCase())));
+  const lacking = new Set([...needed].filter((n) => !have.labels.has(n)));
+  if (lacking.size) {
+    // The labels the items need: each item's label action may run, so its verdict passes, also in a repo that is off when a person started it.
+    for (const l of await ensureLabels(client, repo, true, w, wait, o.by ?? CLI_BY, { only: lacking, members: todo.map(() => ({ ok: true })) })) log(`${repo}: created "${l.name}"`);
+    have = await repoLabels(client, repo, wait);
+  }
   const unknown = [...needed].filter((n) => !have.labels.has(n));
   if (unknown.length) throw new LabelsError(`missing labels on ${repo}: ${unknown.join(", ")}; run labels ensure --repo ${repo} --apply`);
 

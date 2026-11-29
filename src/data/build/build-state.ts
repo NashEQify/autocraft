@@ -3,7 +3,7 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { EndpointStatus, StoredCaches, UpdateSpec, WorkerUpdate } from "./types.ts";
-import { ENDPOINT_KEY, PENDING_UPDATE_KEY, UPDATE_FAILURES_KEY, WARM_GC_KEY, WARM_REPORT_KEY, WARM_TRIMMED_KEY, warmBytesKey } from "./warm-key.ts";
+import { ENDPOINT_KEY, PENDING_UPDATE_KEY, UPDATE_FAILURES_KEY, WARM_GC_KEY, WARM_REPORT_KEY, WARM_TRIMMED_KEY, mirrorSourcesKey, warmBytesKey, warmReflinkKey } from "./warm-key.ts";
 
 /** The warm gc runs in one producer pod at most this often, and a failed one is due again after `WARM_GC_RETRY_MS`. */
 export const WARM_GC_EVERY_MS = 24 * 3600_000;
@@ -40,6 +40,26 @@ async function values(db: Db, keys: string[], alone = false): Promise<Map<string
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("main.build_state").select(["key", "value"]).where(kx.inList(db, "key", keys)), alone ? { alone: true } : undefined);
   return new Map(rows.map((r) => [r.key, r.value]));
+}
+
+/** A node's probes count this long; a node that ran no warm pod since drops out of the fleet's answer. */
+export const WARM_REFLINK_DAYS = 30;
+
+/** Records what a warm pod's reflink probe on `node` found. 1 statement. */
+export async function saveWarmReflink(db: Db, node: string, ok: boolean): Promise<void> {
+  await put(db, [{ key: warmReflinkKey(node), value: ok ? "1" : "0" }], iso(Date.now()));
+}
+
+/**
+ * Whether the build nodes copy a warm version into a pod's volume by reflink: some node probed in the last WARM_REFLINK_DAYS
+ * and every such node's last probe worked. On a mixed or unprobed fleet a volume-backed copy may write every byte. 1 statement.
+ */
+export async function loadWarmReflink(db: Db): Promise<boolean> {
+  const q = queryDb(db);
+  const since = iso(Date.now() - WARM_REFLINK_DAYS * 86400_000);
+  const rows = await q.all(q.k.selectFrom("main.build_state").select(["value"])
+    .where((eb) => kx.like(db, "key", eb.val("warm\\_reflink:%"), "\\")).where("updated_at", ">=", since));
+  return rows.length > 0 && rows.every((r) => r.value === "1");
 }
 
 /** Stores the Caches page's report JSON. 1 statement. */
@@ -147,4 +167,23 @@ export async function loadEndpointStatus(db: Db): Promise<EndpointStatus | null>
 /** Stores the runner's EndpointSlice record. 1 statement. */
 export async function saveEndpointStatus(db: Db, status: EndpointStatus): Promise<void> {
   await put(db, [{ key: ENDPOINT_KEY, value: JSON.stringify(status) }], iso(Date.now()));
+}
+
+/** The git sources a repo's default-branch Cargo.lock names, as read at `sha`; `note` says why `repos` were kept from an older read. */
+export type MirrorSources = { sha: string; repos: string[]; note: string | null };
+
+/** The stored git sources of `repos`; a repo without a valid row is absent. 1 statement. */
+export async function loadMirrorSources(db: Db, repos: string[]): Promise<Map<string, MirrorSources>> {
+  const out = new Map<string, MirrorSources>();
+  const byKey = new Map(repos.map((r) => [mirrorSourcesKey(r), r]));
+  for (const [key, v] of await values(db, [...byKey.keys()])) {
+    const s = parse<MirrorSources>(v);
+    if (s && typeof s.sha === "string" && Array.isArray(s.repos) && s.repos.every((r) => typeof r === "string")) out.set(byKey.get(key)!, { sha: s.sha, repos: s.repos, note: typeof s.note === "string" ? s.note : null });
+  }
+  return out;
+}
+
+/** Stores repos' git sources. 1 statement. */
+export async function saveMirrorSources(db: Db, rows: { repo: string; sources: MirrorSources }[]): Promise<void> {
+  await put(db, rows.map((r) => ({ key: mirrorSourcesKey(r.repo), value: JSON.stringify(r.sources) })), iso(Date.now()));
 }

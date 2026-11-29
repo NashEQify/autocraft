@@ -1,6 +1,6 @@
 // Rows of the security deep scan and their views for the API (web/src/api/types.ts), composed from the security data module.
 import { dropSessions } from "../prepush/resume.ts";
-import { slugOf } from "../owners.ts";
+import { knownOwner } from "../owners.ts";
 import { securityRepo } from "./rules.ts";
 import type { FindingCall, FindingRef, FindingSeverity, FindingState, FindingSummary, FindingVerification, FindingView, ScanArea, ScanCall, ScanDetail, ScanEntryPoint, ScanTestState, FindingScanTest, ScanView, SecurityOverview } from "../../web/src/api/types.ts";
 import * as sec from "../data/security/index.ts";
@@ -97,6 +97,8 @@ export async function findingDetail(db: Db, repo: string, n: number): Promise<Fi
   const d = await sec.loadFindingDetail(db, sec.findingKey(repo, n));
   if (!d) return undefined;
   const r = asFinding(d.finding);
+  // A repo without a known owner gets no GitHub links rather than a guessed one.
+  const owner = knownOwner(r.repo);
   const timeline: FindingCall[] = [
     ...d.calls.map((c) => ({ kind: c.kind as FindingCall["kind"], at: c.started_at, endedAt: c.ended_at, ok: c.ok === 1, costUsd: c.cost_usd })),
     ...d.repeats.map((x): FindingCall => ({ kind: "duplicate", at: x.created_at, endedAt: null, ok: true, costUsd: null })),
@@ -104,8 +106,8 @@ export async function findingDetail(db: Db, repo: string, n: number): Promise<Fi
   const view: FindingView = {
     ...summary(r), scanTestResult: d.scanTest ? { state: d.scanTest.state as ScanTestState, detail: d.scanTest.detail, path: d.scanTest.test_path, source: d.scanTest.test_source } satisfies FindingScanTest : null,
     refs: parse<FindingRef[]>(r.refs, []), reach: r.reach, impact: r.impact, verification: parse<FindingVerification | null>(r.verification, null),
-    fixDiff: r.fix_patch, fixPr: r.fix_pr, fixPrUrl: r.fix_pr === null ? null : `https://github.com/${r.fork ?? slugOf(r.repo)}/pull/${r.fix_pr}`,
-    ghsaId: r.ghsa_id, advisoryUrl: r.ghsa_id ? `https://github.com/${slugOf(r.repo)}/security/advisories/${r.ghsa_id}` : null, note: r.note,
+    fixDiff: r.fix_patch, fixPr: r.fix_pr, fixPrUrl: r.fix_pr === null || (!r.fork && !owner) ? null : `https://github.com/${r.fork ?? `${owner}/${r.repo}`}/pull/${r.fix_pr}`,
+    ghsaId: r.ghsa_id, advisoryUrl: r.ghsa_id && owner ? `https://github.com/${owner}/${r.repo}/security/advisories/${r.ghsa_id}` : null, note: r.note,
     reason: r.reason, decidedBy: r.decided_by,
     timeline,
   };

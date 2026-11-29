@@ -43,8 +43,8 @@ export type WorkflowRow = {
 };
 
 export type PrRows = {
-  approvals: { merge: boolean; push: boolean; comment: boolean; ci: boolean; fixissue: boolean };
-  pipelineOn: boolean; pipelineRepo: boolean; outsideHold: boolean; tripped: PrFacts["tripped"]; noCi: boolean; mainRed: boolean; implementOn: boolean; publicRepo: boolean;
+  /** `pipelineRepo`: the repo's switch. */
+  pipelineOn: boolean; pipelineRepo: boolean; outsideHold: boolean; tripped: PrFacts["tripped"]; noCi: boolean; implementOn: boolean; publicRepo: boolean;
   /** Oldest first; the last one is the head. `at`: when an autorepin or a revision was pushed (the others have a patch row). */
   commits: { sha: string; by: CommitBy; at?: string }[];
   /** We pushed off the head and the mirror does not show it yet. */
@@ -141,7 +141,7 @@ export function randomPrRows(x: Rnd): PrRows {
     const approvedBy = entry === "merge" || ((state !== "recommending" || kind === "issue") && x.bool(0.6)) ? "mira" : null;
     workflow = {
       id: 7, kind, entry, state, approvedBy, baseHead: kind === "issue" && x.bool(0.5) ? null : baseOf(),
-      blocker: state === "blocked" ? (approvedBy ? x.pick(["major-finding", "author-commits", "failed-twice", "other"] as const) : "failed-twice") : null,
+      blocker: state === "blocked" ? (approvedBy ? x.pick(["author-commits", "failed-twice", "other"] as const) : "failed-twice") : null,
     };
   }
   const ended = workflow ? null : x.pick([null, null, null, "stopped", "backlog", "closed", "done"] as const);
@@ -170,8 +170,7 @@ export function randomPrRows(x: Rnd): PrRows {
   const mergeable = x.pick(["MERGEABLE", "MERGEABLE", "MERGEABLE", "MERGEABLE", "MERGEABLE", "CONFLICTING", "UNKNOWN"] as const);
   const lastBy = commits.at(-1)!.by;
   return {
-    approvals: { merge: x.bool(0.6), push: x.bool(0.6), comment: x.bool(0.7), ci: x.bool(0.7), fixissue: x.bool(0.5) },
-    pipelineOn: x.bool(0.93), pipelineRepo: x.bool(0.8), outsideHold: x.bool(0.03), noCi: x.bool(0.1), mainRed: x.bool(0.06), implementOn: x.bool(0.8), publicRepo: x.bool(0.85),
+    pipelineOn: x.bool(0.93), pipelineRepo: x.bool(0.8), outsideHold: x.bool(0.03), noCi: x.bool(0.1), implementOn: x.bool(0.8), publicRepo: x.bool(0.85),
     tripped: x.bool(0.07) ? { [x.pick(["fixup", "cifix", "implement", "merge"] as const)]: "2 of the last 10 pushes broke a required check" } : {},
     commits, pushedOff: x.bool(0.03), ghState: x.pick(["OPEN", "OPEN", "OPEN", "OPEN", "OPEN", "OPEN", "OPEN", "OPEN", "MERGED", "CLOSED"] as const), draft: x.bool(0.05), gone: x.bool(0.01), ours, mainFix,
     tier: x.pick(["whitelisted", "whitelisted", "allow", "not", "deny"] as const), lines: x.pick([20, 20, 120, 900]), label: x.pick(["bugfix", "bugfix", "bugfix", "infra", "performance", null]), labelUnsure: x.bool(0.05), needsDecision: x.bool(0.05),
@@ -197,7 +196,7 @@ export function randomPrRows(x: Rnd): PrRows {
 /** A started PR that its approver's leg handed to the merge queue, with everything green, and the given rows instead. */
 export function greenRows(over: Partial<PrRows> = {}): PrRows {
   return {
-    approvals: { merge: true, push: true, comment: true, ci: true, fixissue: true }, pipelineOn: true, pipelineRepo: true, outsideHold: false, tripped: {}, noCi: false, mainRed: false, implementOn: true, publicRepo: true,
+    pipelineOn: true, pipelineRepo: true, outsideHold: false, tripped: {}, noCi: false, implementOn: true, publicRepo: true,
     commits: [{ sha: "c0", by: "author" }], pushedOff: false, ghState: "OPEN", draft: false, gone: false, ours: false, mainFix: false, tier: "whitelisted", lines: 20, label: "bugfix", labelUnsure: false, needsDecision: false,
     duplicates: false, ruledOut: false, integration: false, quiet: false, workflow: startedAs("fixup"), ended: null, endedOwn: false,
     legs: [{ state: "queued", head: "c0", fromHead: "c0", workflow: 7, updatedAt: at("10:20"), fixId: null }], request: null, mergeWaits: false, implementation: null,
@@ -258,16 +257,16 @@ export function factsOf(w: PrRows): PrFacts {
   const ownHead = pushChainOf(moves, head).some((h) => ownCommit(h) && !moves.some((m) => m.to === h && m.from !== h));
   const f: PrFacts = {
     repo: "app", number: 1, now: NOW, ...(owed ? { reviewOwed: true } : {}), ...(w.pushedOff && open && !w.integration ? { pushedOff: true } : {}), assignment: { login: OURS, assignees: [w.assignedToUs ? OURS : AUTHOR], ours: w.assignedToUs },
-    pipelineOn: w.pipelineOn, tripped: w.tripped, ghState: w.ghState, head, draft: w.draft || w.gone, ...(w.gone ? { gone: true as const } : {}), author: w.ours ? OURS : AUTHOR, authorIsPipeline: w.ours, tier: "not", lines: w.lines, size: sizeOf(w.lines),
+    pipelineOn: w.pipelineOn, repoOn: w.pipelineRepo, tripped: w.tripped, ghState: w.ghState, head, draft: w.draft || w.gone, ...(w.gone ? { gone: true as const } : {}), author: w.ours ? OURS : AUTHOR, authorIsPipeline: w.ours, tier: "not", lines: w.lines, size: sizeOf(w.lines),
     label: null, needsDecisionFlag: false, inScope: w.integration ? w.pipelineRepo : inScope, ...(w.outsideHold ? { outsideHold: { reason: "limit", author: AUTHOR, kind: "pr", limit: 5 } as const } : {}),
     integration: w.integration, batchPr: w.integration, heldBacklog, quiet: w.quiet, score: 1,
-    repoFacts: { commentApproved: w.approvals.comment, ciApproved: w.approvals.ci, noCi: w.noCi, mainRed: w.mainRed, implementOn: w.implementOn },
-    review: null, post: { postable: false, posted: null }, checksHere: false, checksOpen: false, ci: "unknown", mergeable: w.mergeable, unknown: null, runs: null, lastMerge: null, runsApprovedAfterMerge: false,
-    verifyOverride: false, verification: null, verifyUnavailable: null, handOver: false, mergeWaiting: false, premerge: null, premergeFixUsed: false, sensitive: null, statementConflicts: [], pushable: false, pushChain: [],
+    repoFacts: { noCi: w.noCi, implementOn: w.implementOn },
+    review: null, post: { postable: false, posted: null }, checksHere: false, checksOpen: false, ci: "unknown", vsMain: null, mergeable: w.mergeable, unknown: null, runs: null, lastMerge: null, runsApprovedAfterMerge: false, behind: false, staleCi: false, baseUpdates: 0,
+    verifyOverride: false, verification: null, verifyUnavailable: null, verifyCarry: null, handOver: false, mergeWaiting: false, premerge: null, premergeFixUsed: false, sensitive: null, statementConflicts: [], pushable: false, pushChain: [],
     conflict: null, inActiveBatch: w.batch === "in-batch" || w.batch === "batch-checking", fixup: null, lint: [], cifix: null, postmerge: null, batch: null, mainFix: false, baseOffDefault: false,
     changesRequested: null, gateFailureNote: null,
     may: {
-      repoMerge: w.approvals.merge ? APPROVAL : null, repoPush: w.approvals.push ? APPROVAL : null, workflow: workflowGate(wfRow, { legs: legRows }),
+      repoOn: w.pipelineRepo ? APPROVAL : null, workflow: workflowGate(wfRow, { legs: legRows }),
       ended: w.ended, pushes: moves, ownHead, fixupBy: w.request?.from === head ? w.request.by : null,
     },
     inFlight: open && !w.integration && w.mainFix,
@@ -324,7 +323,7 @@ export function factsOf(w: PrRows): PrFacts {
   f.checksHere = w.checks.head === qh;
   f.checksOpen = f.checksHere && open && !f.draft;
   f.ci = f.checksHere ? (w.checks.approvedRuns ? "pending" : w.checks.overall) : "unknown";
-  f.runs = w.runs && { waiting: w.runs.waiting, reread: false, crossRepo: !w.ours, approvable: w.runs.approvable, blocked: !w.approvals.ci ? "off" : w.ours ? "unsupported" : w.runs.approvable ? null : "failed" };
+  f.runs = w.runs && { waiting: w.runs.waiting, reread: false, crossRepo: !w.ours, approvable: w.runs.approvable, blocked: !(w.pipelineRepo || live) ? "off" : w.ours ? "unsupported" : w.runs.approvable ? null : "failed" };
   f.brokeByUs = w.brokeByUs && redNow;
   f.gateRed = !f.brokeByUs && !!f.reviewHold?.red && head !== qh && redNow;
   if (w.attempt && !(handed && handed.updatedAt > at("10:05"))) { f.lastMerge = w.attempt; f.runsApprovedAfterMerge = w.runsApprovedAfterMerge; }
@@ -343,7 +342,7 @@ export function factsOf(w: PrRows): PrFacts {
     }
   }
   if (f.mergeable === "CONFLICTING") {
-    const bucket = conflictBucketOf(w.patches.conflicts, { head: qh, pushable: f.pushable, gone: qh === head && !f.pushedOff, uncapped: !!w.workflow?.approvedBy }, { push: pushAllowed(f, "conflict"), comment: w.approvals.comment && !f.quiet }, NOW);
+    const bucket = conflictBucketOf(w.patches.conflicts, { head: qh, pushable: f.pushable, gone: qh === head && !f.pushedOff, uncapped: !!w.workflow?.approvedBy }, { push: pushAllowed(f, "conflict"), comment: (w.pipelineRepo || !!w.workflow) && !f.quiet }, NOW);
     const until = bucket === "capped" ? NOW + 12 * 3600_000 : bucket === "ask-retry" ? conflictAskRetryAtOf(w.patches.conflicts, qh, NOW) : undefined;
     f.conflict = { bucket, base: "main", baseOk: w.baseOk, ...(until !== undefined ? { until } : {}) };
   }

@@ -5,6 +5,7 @@ import { health } from "../src/dash/api/health.ts";
 import type { Req } from "../src/dash/types.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import * as kx from "../src/db/kx.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 const req = (role: "operator" | "viewer"): Req => ({
   method: "GET", path: "", params: {}, query: new URLSearchParams(), form: new URLSearchParams(),
@@ -14,7 +15,7 @@ const req = (role: "operator" | "viewer"): Req => ({
 test("health lists a failing sync, a tripped breaker and failed jobs, and hides a private repo and error texts from a viewer", async () => {
   const db = await connectDb(":memory:");
   const at = (minAgo: number) => new Date(Date.now() - minAgo * 60_000).toISOString();
-  await db.run(db.k.insertInto("repos").values([{ name: "photocraft", visibility: "public" }, { name: "secretcraft", visibility: "private" }]).onConflict((oc) => oc.column("name").doUpdateSet(kx.excluded(["visibility"]))));
+  await putRepos(db, [{ name: "photocraft", visibility: "public" }, { name: "secretcraft", visibility: "private" }]);
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "photocraft" }, { name: "secretcraft" }]).onConflict((oc) => oc.doNothing()));
   await db.run(db.k.updateTable("tracked_repos").set({ pipeline: 1 }));
   for (const m of [30, 20, 10]) await db.run(db.k.insertInto("sync_runs").values({ started_at: at(m), ended_at: at(m - 1), mode: "full", items: 0, error: "HTTP 502 from GitHub" }));

@@ -188,13 +188,14 @@ test("a started pull request whose pre-approved merge had stopped comes back wit
   const db = await legacy();
   // Stopped at a hold while it conflicts: its findings cannot be fixed before the base is merged.
   await db.prepare("UPDATE main.preapprovals SET reason = 'the review says hold' WHERE workflow_id = 1002").run();
-  await db.prepare("UPDATE main.opus_reviews SET verdict = 'hold', fixes = ? WHERE number = 5").run(JSON.stringify([{ file: "a.ts", anchor: "x", change: "Check the length." }]));
+  await db.prepare("UPDATE main.opus_reviews SET verdict = 'hold', model = 'm', fixes = ? WHERE number = 5").run(JSON.stringify([{ file: "a.ts", anchor: "x", change: "Check the length." }]));
   await insert(db, "pr_checks", { repo: "demo", number: 5, head_oid: "h5", state: "OPEN", overall: "success", checks: "[]", mergeable: "CONFLICTING", fetched_at: AFTER });
   await switchOver(db, { now: NOW });
   await advanceWorkflows(db);
   const w = (await rows(db, "SELECT state, approved_by, rec, rec_head FROM main.item_workflows WHERE id = 1002"))[0]!;
-  const rec = JSON.parse(w.rec as string) as { parts: { fix: number[] }; merges: boolean; again?: string };
-  assert.deepEqual([w.state, w.approved_by, w.rec_head, rec.parts.fix, rec.merges, rec.again], ["blocked", "erin", "h5", [], true, "review"]);
+  const rec = JSON.parse(w.rec as string) as { parts: { fix: number[] }; merges: boolean; again?: string; waits?: string };
+  // The merge stays approved and waits for a person to resolve the conflict; the held head is not reviewed again.
+  assert.deepEqual([w.state, w.approved_by, w.rec_head, rec.parts.fix, rec.merges, rec.again, rec.waits], ["blocked", "erin", "h5", [], true, undefined, "person"]);
   assert.deepEqual((await rows(db, "SELECT state FROM main.preapprovals WHERE number = 5")).map((l) => l.state), ["cancelled"]);
   await db.close();
 });

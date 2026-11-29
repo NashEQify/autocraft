@@ -3,6 +3,8 @@
 import { ciAt } from "../core/evidence.ts";
 import { personReviewSince, roundWaits } from "../core/author-round.ts";
 import { optionalChecksOf } from "../optional-checks.ts";
+import { ciVsMain, failingAt, vsMainOf, type RedMain } from "../mainci/no-new.ts";
+import type { VsMainRow } from "../data/merge/index.ts";
 import { BLOCKED_EXPIRES_MS, BLOCKS_REVIEW, activeFrom, hasOpenQuestion, loadBlockerReads, type BlockerReads } from "./blockers.ts";
 import { MAX_RERUNS_PER_DAY, maintainerSince, discussionStateOf, nextUtcMidnight, staleMarksOf } from "./discussion.ts";
 import { ourPathIn } from "./ours.ts";
@@ -25,8 +27,23 @@ export const MIN_INTERVAL_KEY = "review_min_interval_minutes";
 export const MIN_INTERVAL_DEFAULT = 120;
 const MIN_INTERVAL_MAX = 7 * 24 * 60;
 
-/** Waits after the 1st, 2nd and 3rd failed review at one head; a 4th failure holds the head until a new commit or Review again. */
-export const FAILURE_BACKOFF_MS = [10 * 60_000, 30 * 60_000, 2 * 3600_000];
+const HOUR = 3600_000;
+/**
+ * Waits after each failed review at one head: 10 and 30 minutes and 2 hours, then every 6 hours for about a day. The failure after the
+ * last wait holds the head for a person: a new commit, a Review again press or a maintainer's comment.
+ */
+export const FAILURE_BACKOFF_MS = [10 * 60_000, 30 * 60_000, 2 * HOUR, 6 * HOUR, 6 * HOUR, 6 * HOUR, 6 * HOUR];
+/**
+ * Waits after review calls in a row at one head that ended without a reply (a lost Task Runner, an outage). The call after the last wait
+ * counts as one model failure (recordReviewFailures), and the count of lost calls starts over.
+ */
+export const LOST_BACKOFF_MS = [10 * 60_000, 30 * 60_000, 2 * HOUR, 6 * HOUR];
+
+/** When the review may run again after the `n`th failure counted by `delays`, made at `at`; past the last delay null, or with `repeat` that delay again. */
+const retryAt = (delays: readonly number[], n: number, at: string | null, repeat: boolean): number | null => {
+  const d = delays[n - 1] ?? (repeat ? delays.at(-1)! : undefined);
+  return d === undefined ? null : Date.parse(at ?? "") + d;
+};
 
 /** The setting's value as stored. */
 export function minIntervalOf(v: string | null | undefined): number {
@@ -44,9 +61,9 @@ export async function setReviewMinInterval(db: Db, input: unknown, by: string): 
   return n;
 }
 
-/** Counts a review call at this head that gave no valid review; the earlier heads' counts are forgotten. */
-export async function recordReviewFailure(db: Db, repo: string, number: number, head: string, nowMs: number = Date.now()): Promise<void> {
-  await recordReviewFailures(db, [{ repo, number, head, at: new Date(nowMs).toISOString() }]);
+/** Counts a review call at this head that gave no valid review, or with `lost` one that ended without a reply; the earlier heads' counts are forgotten. */
+export async function recordReviewFailure(db: Db, repo: string, number: number, head: string, nowMs: number = Date.now(), lost = false): Promise<void> {
+  await recordReviewFailures(db, [{ repo, number, head, at: new Date(nowMs).toISOString(), ...(lost ? { lost } : {}) }]);
 }
 
 /** `until`: when a timed wait ends (ms), so the planner wakes then. `red`: a ci hold whose head's CI has failed (not still running). */
@@ -57,7 +74,7 @@ export { nextUtcMidnight };
 /** What the hold check of a set of PRs reads besides their review facts: one wave. */
 export async function loadHoldInputs(db: Db, keys: KeySource, nowMs: number) {
   const [runs, legs, checks] = await db.together(() => Promise.all([
-    loadReviewRunCounts(db, keys, new Date(nowMs).toISOString().slice(0, 10)), loadLegs(db, keys, { activeOnly: true }), loadChecks(db, keys, { checksOnlyIfFailing: true }),
+    loadReviewRunCounts(db, keys, new Date(nowMs).toISOString().slice(0, 10)), loadLegs(db, keys, { activeOnly: true }), loadChecks(db, keys, { checksOnlyIfNotGreen: true }),
   ]));
   return { runs, legs, checks };
 }
@@ -65,6 +82,8 @@ export async function loadHoldInputs(db: Db, keys: KeySource, nowMs: number) {
 export type HoldInputs = Awaited<ReturnType<typeof loadHoldInputs>> & {
   facts: ReviewFacts;
   optional: (repo: string) => string[];
+  /** The red main and the comparison row of `ref` at `head` (src/mainci/no-new.ts ciVsMain): checks failing only where main fails do not make CI red. */
+  vsMain: (ref: string, head: string) => { red: RedMain | undefined; row: VsMainRow | undefined };
   /** The least minutes between two reviews of one PR. */
   interval: number;
   /** The blockers the holds among the latest reviews name. */
@@ -85,14 +104,14 @@ export type HoldCheck = (repo: string, number: number, head: string, refresh?: (
 /** The hold check of `refs` ("repo#number"; every PR without them), with what it reads loaded once. */
 export async function reviewHolds(db: Db, nowMs: number = Date.now(), refs?: Iterable<string>): Promise<HoldCheck> {
   const keys: KeySource = refs ? [...refs].map((r) => ({ repo: r.slice(0, r.lastIndexOf("#")), number: Number(r.slice(r.lastIndexOf("#") + 1)) })) : { mode: "full" };
-  const [facts, inputs, interval, optional, edges, approvals, workflows, pushes] = await db.together(() => Promise.all([
+  const [facts, inputs, interval, optional, edges, approvals, workflows, pushes, vsMain] = await db.together(() => Promise.all([
     loadReviewFacts(db, keys, { now: nowMs }), loadHoldInputs(db, keys, nowMs), reviewMinInterval(db), optionalChecksOf(db), loadPushEdges(db, keys), loadRunApprovals(db, keys),
-    loadWorkflowFacts(db, keys, { nowMs }), loadOwnPushes(db, keys),
+    loadWorkflowFacts(db, keys, { nowMs }), loadOwnPushes(db, keys), vsMainOf(db, keys, nowMs),
   ]));
   const reads = await loadBlockerReads(db, [...facts.latest.values()].filter((r) => r.verdict === "hold").flatMap((r) => r.blocked_by));
   const authorRound = (ref: string, head: string): boolean => roundWaits(workflows.live.get(ref), pushes.get(ref) ?? [], head);
   const personReview = (ref: string): string | null => personReviewSince(workflows.live.get(ref));
-  return holdsFrom({ ...inputs, facts, interval, optional, reads, edges, approvals, authorRound, personReview }, nowMs);
+  return holdsFrom({ ...inputs, facts, interval, optional, vsMain, reads, edges, approvals, authorRound, personReview }, nowMs);
 }
 
 /**
@@ -119,14 +138,19 @@ export function holdsFrom(d: HoldInputs, nowMs: number): HoldCheck {
     const mark = facts.marks.get(ref);
     const failed = mark && mark.failHead === head && mark.failCount > 0 ? mark : undefined;
     if (failed) {
-      const [n, at] = [failed.failCount, Date.parse(failed.failAt ?? "")];
-      const delay = FAILURE_BACKOFF_MS[n - 1];
-      if (delay === undefined) {
+      const n = failed.failCount, until = retryAt(FAILURE_BACKOFF_MS, n, failed.failAt, false);
+      if (until === null) {
         // Final. A request newer than the last failure grants one more try; a failure then stamps a newer time and makes it final again.
         const since = failed.failAt ?? "";
         const asked = staleSince(repo, number, since) || await maintainerSince(states.get(ref), since, null);
         if (!asked) return { kind: "failed", wait: `its review failed ${n} times at this commit; a new commit, a Review again press or a maintainer's comment gives it one more try` };
-      } else if (at + delay > nowMs) return { kind: "failed", wait: `the review after ${n} failed ${n === 1 ? "try" : "tries"} at this commit, from ${new Date(at + delay).toISOString().slice(11, 16)}`, until: at + delay };
+      } else if (until > nowMs) return { kind: "failed", wait: `the review after ${n} failed ${n === 1 ? "try" : "tries"} at this commit, from ${new Date(until).toISOString().slice(11, 16)}`, until };
+    }
+    const lost = mark && mark.failHead === head && mark.lostCount > 0 ? mark : undefined;
+    const lostUntil = lost ? retryAt(LOST_BACKOFF_MS, lost.lostCount, lost.lostAt, true)! : 0;
+    // A person's request since the last lost call goes ahead of its wait.
+    if (lost && lostUntil > nowMs && !(staleSince(repo, number, lost.lostAt ?? "") || await maintainerSince(states.get(ref), lost.lostAt ?? "", null))) {
+      return { kind: "failed", wait: `the review after ${lost.lostCount} ${lost.lostCount === 1 ? "call" : "calls"} at this commit that ended without a reply, from ${new Date(lostUntil).toISOString().slice(11, 16)}`, until: lostUntil };
     }
     // A person's pre-approved merge waits for the review of the head the pipeline pushed for it: that is their request for it, as a review-again press would be.
     // So does the review round of the author's new commits on a PR approved for merge.
@@ -144,7 +168,8 @@ export function holdsFrom(d: HoldInputs, nowMs: number): HoldCheck {
       }
       settled = true;
     }
-    const ci = ciAt(checks.get(ref), head, { optional: optional(repo), approvedRuns: d.approvals.get(`${ref}@${head}`)?.approved.length ?? 0 });
+    const approvedRuns = d.approvals.get(`${ref}@${head}`)?.approved.length ?? 0;
+    const ci = ciVsMain({ ci: (passing) => ciAt(checks.get(ref), head, { optional: [...optional(repo), ...passing], approvedRuns }), failing: failingAt(checks.get(ref), head, optional(repo)), ...d.vsMain(ref, head), now: nowMs }).ci;
     if (ci === "pending") return { kind: "ci", wait: "CI on the latest commit to finish" };
     const ours = last && last.head !== head ? ourPathIn(d.edges.get(ref) ?? [], last.head, head) : null;
     if (ci === "failure" && last && !settled) {

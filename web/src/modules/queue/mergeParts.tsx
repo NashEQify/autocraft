@@ -15,7 +15,6 @@ export const STATE: Record<QueueState, [string, Tone, string]> = {
   "decision-answered-merge": ["Merge approved", "ok", "A maintainer approved the merge; merges on the next run"],
   refused: ["Refused", "bad", "The merge command or a pre-merge check said no; tried again next run"],
   "waiting-ci": ["Waiting for CI", "neutral", "CI is pending or hasn't run, or GitHub is still checking mergeability"],
-  "waiting-main-ci": ["Waiting: main CI red", "neutral", "The repo's default branch fails CI; ready PRs wait until main is green"],
   "ci-failed": ["CI failed", "bad", "CI fails at this head"],
   conflict: ["Conflict", "bad", "Conflicts with the base branch"],
   "needs-fix-up": ["Needs fix-up", "warn", "The review lists small fixes; a later step makes them"],
@@ -72,9 +71,11 @@ export function BatchFacts({ b }: { b: QueueBatch }) {
         {b.size} PR{b.size === 1 ? "" : "s"}
       </span>
       {b.prNumber !== null && <ItemRef repo={b.repo} number={b.prNumber} kind="pr" state={b.state === "merged" ? "merged" : b.state === "open" || b.state === "checking" ? "open" : "closed"} title={null} size="sm" className="flex-none" />}
-      <a href={gh(`${repoSlug(b.repo)}/commit/${b.baseSha}`)} target="_blank" rel="noopener noreferrer" title="Base commit on GitHub" className={cn("code text-xs", extLink)}>
-        {b.baseSha.slice(0, 7)}
-      </a>
+      {repoSlug(b.repo) === null ? <span className="code text-xs">{b.baseSha.slice(0, 7)}</span> : (
+        <a href={gh(`${repoSlug(b.repo)!}/commit/${b.baseSha}`)} target="_blank" rel="noopener noreferrer" title="Base commit on GitHub" className={cn("code text-xs", extLink)}>
+          {b.baseSha.slice(0, 7)}
+        </a>
+      )}
       <span className="num text-2xs text-ink/50" title={`created ${when(b.createdAt)}, updated ${when(b.updatedAt)}`}>
         <TimeAgo iso={b.updatedAt} />
       </span>

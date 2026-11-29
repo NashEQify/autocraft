@@ -13,6 +13,7 @@ import type { EditBody, MessageBody } from "../src/discord/rest.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { SCRATCH } from "./scratch.ts";
 import { RULE_STARTER } from "../src/workflow/types.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "discord-wf-alerts-"));
@@ -35,7 +36,7 @@ class FakeRest implements DmRest {
 test("a workflow waiting for an answer reaches its starter and approver while they may answer, once, within the hourly limit; a rule row reaches nobody", async () => {
   const now = Date.now(), old = new Date(now - 30 * 3_600_000).toISOString(), at = new Date(now).toISOString();
   await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: old, pipeline: 1 }));
-  await db.run(db.k.insertInto("repos").values({ name: "app", visibility: "public" }));
+  await putRepos(db, { name: "app", visibility: "public" });
   for (const n of [2, 3, 4, 5]) await db.run(db.k.insertInto("items").values({ repo: "app", number: n, kind: "pr", state: "OPEN", title: `PR ${n}`, body: "", author: "x", head_oid: "sha", created_at: old, updated_at: old, labels: "[]" }));
   for (const [login, role] of [["op", "operator"], ["mia", "maintainer"], ["vi", "viewer"]]) await db.run(db.k.insertInto("access").values({ login, role }));
   await db.run(db.k.insertInto("settings").values({ key: "github_identity", value: "app" }));

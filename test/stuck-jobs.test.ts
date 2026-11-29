@@ -5,7 +5,6 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { setCommentApproval } from "../src/act/approval.ts";
 import { SCRATCH } from "./scratch.ts";
 import { world } from "./world-db.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -75,8 +74,7 @@ test("a job that works in slices ends as a success before its deadline, with wor
 });
 
 test("draining keeps a running job's writes and starts nothing; off blocks the writes", async () => {
-  const pipe = (await (await (await (await world()).repo(["comment"])).pr(1)).pipeline(false)).db;
-  await setCommentApproval(pipe, "op", "app", true);
+  const pipe = (await (await (await (await world()).repo()).pr(1)).pipeline(false)).db;
   const refused = async () => (await guardRepo(pipe, "app", "comment", "pipeline") as { refused?: string }).refused;
   await setEnabled(pipe, false, "op", "drain");
   assert.ok(await isDraining(pipe) && !await isEnabled(pipe));

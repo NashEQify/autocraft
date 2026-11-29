@@ -3,7 +3,6 @@ import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { Querier } from "../src/mirror.ts";
-import { setPushApproval } from "../src/fixup/approval.ts";
 import { runFixup, type FixupDeps } from "../src/fixup/index.ts";
 import { selectFixups } from "../src/fixup/select.ts";
 import { acting, appLane } from "./acting.ts";
@@ -12,6 +11,8 @@ import { SCRATCH } from "./scratch.ts";
 import { validating } from "./gql.ts";
 import { insertWorkflow } from "../src/workflow/store.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
+import { setRepoSwitches } from "../src/data/control/index.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "fixup-conflict-skip-"));
@@ -22,7 +23,8 @@ const FIXES = JSON.stringify([{ file: "src/lib.rs", change: "rename a to b" }]);
 test("PRs found conflicting live go to the conflict merge and do not use up the fix-up limit", async () => {
   const db = await connectDb(join(dir, "t.db"));
   await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: T0, pipeline: 1 }));
-  await setPushApproval(db, "op", "app", true);
+  await putRepos(db, { name: "app" });
+  await setRepoSwitches(db, [{ repo: "app", on: true }], "op");
   await reportingTaskRunner(db);
   const heads = new Map<number, string>();
   for (const n of [1, 2, 3, 4]) {

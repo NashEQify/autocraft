@@ -12,7 +12,9 @@ import type { Lint, LintProblem } from "../replylint.ts";
 import type { Db } from "../db/index.ts";
 import { loadLiveConfig, loadTrackedRepos } from "../data/control/index.ts";
 import { keepEarlierUsage, loadUnsure, pruneUnsure, saveUnsure } from "../data/inference/index.ts";
+import { lostCallError } from "../data/jobs/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
+import { ensurePrompts } from "../data/prompts/index.ts";
 import { createHash } from "node:crypto";
 
 /** What a parser knows about the reply it reads. */
@@ -103,7 +105,7 @@ export type StepOpts<I, C = void> = Omit<AskOptions, "lint"> & {
 
 export type StepResult<I, V> =
   | { ok: true; value: V; values: V[]; rest?: I; usage: Usage; runId: string | undefined; /** The model id that gave the last answer, when the harness reported one (user-local calls); otherwise absent. */ model?: string }
-  | { ok: false; error: string; usage: Usage; runId: string | undefined };
+  | { ok: false; error: string; usage: Usage; runId: string | undefined; /** The last attempt's call ended without a reply because it was lost (lostCallError), not for the model's work. */ lost?: true };
 
 const zero = (): Usage => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: null });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -128,21 +130,22 @@ export async function runModelStep<I, V, C = void>(db: Db, step: ClaudeStep<I, V
   let usage = zero();
   let todo: I | undefined = input, rest: I | undefined = input;
   let fallback: V | null = null, error = "no answer", sawUsage = false;
-  let ran: string | undefined, untaken: NoTakerError | undefined;
+  let ran: string | undefined, untaken: NoTakerError | undefined, lost = false;
   for (let attempt = 0; attempt < attempts && todo !== undefined; attempt++) {
     if (await opts.cancelled?.()) break;
     if (step.provider === "jev" && !await (opts.available ?? (() => jevAvailable(db)))()) { error = "jev unavailable"; break; }
     if (attempt > 0 && step.backoffMs) await sleep(step.backoffMs);
     opts.onAttempt?.(todo, attempt);
     let r: Reply | null;
-    let refusal: string | null = null;
-    try { r = await call(db, step, todo, { ...opts, onRefused: (e) => { refusal = e; opts.onRefused?.(e); } }); } catch (e) {
+    let refusal: string | null = null, failed: string | null = null;
+    try { r = await call(db, step, todo, { ...opts, onRefused: (e) => { refusal = e; opts.onRefused?.(e); }, onFailed: (e, spent) => { failed = e; opts.onFailed?.(e, spent); } }); } catch (e) {
       if (!(e instanceof NoTakerError)) throw e;
       // A call withdrawn for its item ends the item's work, earlier answers included.
       if (!values.length || e instanceof ItemWithdrawnError) untaken = e;
       break;
     }
     if (!r && refusal !== null) { error = refusal; break; }
+    lost = !r && failed !== null && lostCallError(failed);
     if (!r) { error = "no answer"; continue; }
     usage = add(usage, r.usage);
     if ("text" in r) opts.onReply?.(r as LintedReply);
@@ -180,7 +183,7 @@ export async function runModelStep<I, V, C = void>(db: Db, step: ClaudeStep<I, V
   }
   if (untaken) throw untaken;
   const runId = opts.usage?.run;
-  if (!ok) return { ok: false, error, usage, runId };
+  if (!ok) return { ok: false, error, usage, runId, ...(lost && error === "no answer" ? { lost: true as const } : {}) };
   return { ok: true, value: values[values.length - 1]!, values, ...(rest !== undefined && { rest }), usage, runId, ...(ran && { model: ran }) };
 }
 
@@ -191,8 +194,10 @@ async function call<I, V, C>(db: Db, step: ClaudeStep<I, V, C> | JevStep<I, V, C
     const model = m ?? step.model ?? CLAUDE_PROMPTS[step.id].models[0]!;
     return ask ? ask(input, lint) : askClaude(step.id, model, (step.toPrompt ? step.toPrompt(input) : input) as never, db, { ...ask_, ...(lint && { lint }) });
   }
+  // The request is rendered after the prompt cache is up to date, so its text and recorded version are the same revision.
+  await ensurePrompts(db);
   const { item, body } = step.request(input, opts.ctx as C);
-  const p = await askJev(step.id, item as never, db, body ?? renderJev(step.id, item as Item | DupeAsk), opts.usage === undefined);
+  const p = await askJev(step.id, item as never, db, { body: body ?? renderJev(step.id, item as Item | DupeAsk), version: promptVersion(step.id) }, opts.usage === undefined);
   opts.onJevProc?.(p);
   type Json = { answers?: unknown; usage?: { input_tokens?: number; output_tokens?: number } };
   let parsed: unknown = null;
@@ -203,9 +208,10 @@ async function call<I, V, C>(db: Db, step: ClaudeStep<I, V, C> | JevStep<I, V, C
 }
 
 /**
- * A Jev step with its Haiku fallback. Jev answers each item; Haiku answers (in batches) the items Jev is not sure about. An unsure
- * answer whose Haiku batch no Task Runner could take is kept (jev_unsure) and stands in for Jev's answer while the item's Jev
- * request is unchanged, so later passes ask only Haiku.
+ * A Jev step with its Haiku fallback. Jev answers each item; Haiku answers (in batches) the items Jev is not sure about. Each Jev
+ * answer is kept (jev_unsure) from the moment it comes until the pass settles its item; an unsure answer whose Haiku batch no Task
+ * Runner could take stays kept. A kept answer stands in for Jev's while the item's Jev request is unchanged, so a resumed job or a
+ * later pass asks only Haiku.
  */
 export type TieredStep<It, JV, HV, C = void, B = It[]> = {
   jev: JevStep<It, JV, C>;
@@ -258,12 +264,16 @@ export async function runTiered<It, JV, HV, C = void, B = It[]>(db: Db, tier: Ti
   for (const x of items) if (opts.given?.has(tier.ref(x))) out.jev.set(tier.ref(x), opts.given.get(tier.ref(x))!);
   const kept = await keptUnsure(db, tier, items, opts.ctx as C);
   for (const x of items) { const k = kept.rows.get(tier.ref(x)); if (k !== undefined && !out.jev.has(tier.ref(x)) && k.hash === kept.hashOf(x)) { out.jev.set(tier.ref(x), k.answer); out.kept.add(tier.ref(x)); } }
+  // Jev's answers are kept as soon as they are known, so a job interrupted before its Haiku stage ends (a restart while it waits
+  // for a Task Runner) reads them when it resumes instead of asking Jev again; keepUnsure drops those of the items this pass settles.
+  await keepAnswers(db, tier, items.filter((x) => opts.given?.has(tier.ref(x))), out.jev, kept);
   const toJev = items.filter((x) => !out.jev.has(tier.ref(x)));
   if (toJev.length && await jevAvailable(db)) {
     await pool(toJev.map((x) => async () => {
       if (!await jevAvailable(db)) return;
       const r = await runModelStep(db, tier.jev, x, { ctx: opts.ctx, usage: opts.jevUsage?.(x), cancelled: opts.cancelled });
       out.jev.set(tier.ref(x), r.ok ? r.value : null);
+      await keepAnswers(db, tier, [x], out.jev, kept);
     }), opts.jevWidth ?? (async () => (await loadLiveConfig(db)).jevParallel));
   }
   const down = !await jevAvailable(db);
@@ -301,6 +311,7 @@ type Kept<It, JV> = { rows: Map<string, { hash: string; answer: JV | null }>; ha
 
 /** The unsure Jev answers kept for `items` (jev_unsure), and the hash of each item's Jev request they are valid for. */
 async function keptUnsure<It, JV, HV, C, B>(db: Db, tier: TieredStep<It, JV, HV, C, B>, items: It[], ctx: C): Promise<Kept<It, JV>> {
+  await ensurePrompts(db);
   const hashes = new Map<It, string>();
   const hashOf = (x: It): string => {
     let h = hashes.get(x);
@@ -315,9 +326,36 @@ async function keptUnsure<It, JV, HV, C, B>(db: Db, tier: TieredStep<It, JV, HV,
   return { rows, hashOf };
 }
 
-/** Whether a kept Jev answer with `hash` is for the item's current request: its next call is then Haiku's, not Jev's. */
-export async function keptIsCurrent<It, JV, HV, C, B>(db: Db, tier: TieredStep<It, JV, HV, C, B>, item: It, hash: string, ctx: C): Promise<boolean> {
-  return (await keptUnsure(db, tier, [], ctx)).hashOf(item) === hash;
+/**
+ * Whether a kept Jev answer (`hash`, and `answer` as stored JSON) leaves the item waiting for Haiku: it is for the item's current
+ * request and not sure. A sure one only waits for the pass that stores it.
+ */
+export async function keptWaitsForHaiku<It, JV, HV, C, B>(db: Db, tier: TieredStep<It, JV, HV, C, B>, item: It, kept: { hash: string; answer: string }, ctx: C): Promise<boolean> {
+  if ((await keptUnsure(db, tier, [], ctx)).hashOf(item) !== kept.hash) return false;
+  let answer: JV | null;
+  try { answer = JSON.parse(kept.answer) as JV | null; } catch { return false; }
+  return answer === null || !tier.sure(answer);
+}
+
+/** Keeps the Jev answers of `items` that are not kept yet at their current request (an item without a valid answer keeps nothing here), and records them in `kept`. */
+async function keepAnswers<It, JV, HV, C, B>(db: Db, tier: TieredStep<It, JV, HV, C, B>, items: It[], answers: ReadonlyMap<string, JV | null>, kept: Kept<It, JV>): Promise<void> {
+  const at = new Date().toISOString();
+  const keep = items.flatMap((x) => {
+    const ref = tier.ref(x), answer = answers.get(ref) ?? null, hash = kept.hashOf(x);
+    return answer === null || kept.rows.get(ref)?.hash === hash ? [] : [{ ref, hash, answer, at }];
+  });
+  if (!keep.length) return;
+  await saveUnsure(db, { promptId: tier.jev.id, keep: keep.map((k) => ({ ...k, answer: JSON.stringify(k.answer) })), drop: [] });
+  for (const k of keep) kept.rows.set(k.ref, { hash: k.hash, answer: k.answer });
+}
+
+/**
+ * Keeps Jev answers to the step's requests that came in another request (src/runner/classify.ts asks the impact with the type), as
+ * runTiered keeps its own, so they outlast a restart before the step's pass takes them as `given`.
+ */
+export async function keepJevAnswers<It, JV, HV, C, B>(db: Db, tier: TieredStep<It, JV, HV, C, B>, items: It[], answers: ReadonlyMap<string, JV>, ctx: C): Promise<void> {
+  const todo = items.filter((x) => answers.has(tier.ref(x)));
+  if (todo.length) await keepAnswers(db, tier, todo, answers, await keptUnsure(db, tier, todo, ctx));
 }
 
 /**

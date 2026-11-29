@@ -26,6 +26,7 @@ import { STATUS_NAMESPACE, WarmStatus } from "./warm-status.ts";
 import { takeLog, type LogPos } from "./pod-log.ts";
 import { WarmPlacer } from "./warm-place.ts";
 import { CacheReporter } from "./caches.ts";
+import { MirrorAllowlistWriter } from "./mirror-sources.ts";
 import {
   ARCH_LABEL, DISK_CONTAINER, MIRROR_WAIT_CONTAINER, envSelector, FIRST_GROUP, groupsOf, CREATE_TRIES, kubeCapabilities, LIST_GRACE_MS, PACKAGES_CONTAINER, parsePrepared, PENDING_LIMIT_MS, PENDING_WARN_MS, PULL_LIMIT_MS,
   ciCheckout, PULL_REASONS, pvcSpec, stepMemory, warmEnvHash, quantity, sourcePod, STAGE_SOURCE, STAGE_TASK, stepCap, stepContainer, stepPod, STUCK_MS, taskLimits, taskPod, taskRequest, toolchainImage, uploadPod, uploadStage,
@@ -36,7 +37,7 @@ import { workspacePass, WorkspaceState } from "./workspace-launch.ts";
 import { claimConfigKeys } from "./choose.ts";
 import { readConfig } from "../data/control/index.ts";
 import { appendLog, finishTask, loseTask, pickTasks, satisfies, type ClaimFit, MAX_CHUNK_BYTES, MAX_LOG_BYTES, WARM_STEP, warmKeyOf } from "./tasks.ts";
-import { appendTaskLogs, claimRun, failQueuedTasks, loadClaimInputs, loadEnvPass, loadEnvTasks, loadTasks, reportKubeEnv, releaseClaims, removePodRuns, savePodRuns, touchTasks } from "../data/build/index.ts";
+import { appendTaskLogs, claimRun, failQueuedTasks, loadClaimInputs, loadEnvPass, loadEnvTasks, loadTasks, reportKubeEnv, releaseClaims, removePodRuns, savePodRuns, saveWarmReflink, touchTasks } from "../data/build/index.ts";
 import type { ClaimInputs, EnvRecord, PodRun, PodRunPatch } from "../data/build/index.ts";
 import type { Db } from "../db/index.ts";
 import { effect } from "../db/effects.ts";
@@ -70,7 +71,7 @@ export type LauncherDeps = {
   api: KubeApi | null;
   /** Reads the nodes' warm status (src/build/warm-status.ts); null or left out: no warm status is shown. */
   configMaps?: Pick<ConfigMapApi, "listConfigMaps"> | null;
-  /** Writes the warm placement (src/build/warm-place.ts); null or left out: none is written. */
+  /** Writes the warm placement (src/build/warm-place.ts) and the crate mirror's derived git allowlist (src/build/mirror-sources.ts); null or left out: neither is written. */
   placement?: Pick<ConfigMapApi, "getConfigMap" | "patchConfigMap"> | null;
   /** Reads the crate mirror's allowlist for the caches report (src/build/caches.ts); null or left out: none is read. */
   caches?: Pick<ConfigMapApi, "getConfigMap"> | null;
@@ -109,6 +110,7 @@ export class LauncherState {
   warm: WarmStatus | null = null;
   placer: WarmPlacer | null = null;
   caches: CacheReporter | null = null;
+  mirrorList: MirrorAllowlistWriter | null = null;
   reads = new PassReads();
   access = new Map<string, { at: number; missing: string[] }>();
   /** `capacity`: the quota refused a first pod, a capacity wait rather than a fault. */
@@ -116,6 +118,8 @@ export class LauncherState {
   unknownSince = new Map<string, number>();
   /** Runs whose next pod the quota refused, with the health text shown while they wait for the retry. */
   quotaWait = new Map<number, string>();
+  /** Warm store volumes (`namespace/name`) found missing, so the launcher says so once (warmVolumeThere). */
+  warmVolumeMissing = new Set<string>();
 }
 
 const json = <T>(s: string | null, fallback: T): T => {
@@ -137,13 +141,18 @@ export async function launcherPass(d: LauncherDeps, state: LauncherState): Promi
   if (envs.length && d.configMaps) {
     state.warm ??= new WarmStatus(d.configMaps, { namespace: envVar("WARM_STATUS_NAMESPACE"), now: d.now, log: d.log });
     await state.warm.refresh();
+    const mirrorUsed = envs.some((e) => e.enabled && envSettings(e).crateMirror);
     if (d.placement) {
       state.placer ??= new WarmPlacer(d.placement, { namespace: envVar("WARM_STATUS_NAMESPACE") ?? STATUS_NAMESPACE, now: d.now ?? Date.now, log: d.log });
       await state.placer.pass(d.db, state.warm);
+      if (mirrorUsed) {
+        state.mirrorList ??= new MirrorAllowlistWriter(d.placement, { namespace: envVar("WARM_STATUS_NAMESPACE") ?? STATUS_NAMESPACE, now: d.now ?? Date.now, log: d.log });
+        await state.mirrorList.pass(d.db);
+      }
     }
     state.caches ??= new CacheReporter(d.caches ?? null, d.now);
     try {
-      await state.caches.pass(d.db, state.warm, state.placer, envs.some((e) => e.enabled && envSettings(e).crateMirror));
+      await state.caches.pass(d.db, state.warm, state.placer, mirrorUsed);
     } catch (e) {
       d.log(`caches report: ${(e as Error).message}`);
     }
@@ -370,7 +379,7 @@ async function requestOf(c: EnvCtx, repo: string, step: string): Promise<{ res: 
   const memory = memoryOf(sizing, c.s);
   const key = warmKeyOf(repo);
   let extra = 0;
-  if (step === WARM_STEP && c.s.warmWriter) extra = warmMemory({ key, gc: false, bytes: sizing.warmBytes }) ?? 0;
+  if (step === WARM_STEP && c.s.warmWriter) extra = warmMemory({ key, gc: false, bytes: sizing.warmBytes, volume: sizing.reflink }) ?? 0;
   else if (step !== WARM_STEP && !c.s.warmWriter && sizing.warmTarget === "tmpfs") extra = warmCopyMemory(sizing.warmBytes) ?? 0;
   const lim = taskLimits(c.s, memory, extra);
   return { res: { ...toRes(taskRequest(c.s, memory, extra)), limCpu: lim.cpuM, limMem: lim.memBytes, ephReq: lim.ephRequest, ephLim: lim.ephLimit }, memory };
@@ -448,6 +457,28 @@ const warmNodes = (c: EnvCtx, t: TaskRow): string[] => c.state.warm?.warmNodesFo
 /** The warm version of the repository's key that `node`'s fresh status lists, or null. */
 const nodeWarm = (c: EnvCtx, repo: string, node: string | null) =>
   (node && c.state.warm?.warmNodesFor(warmKeyOf(repo)).find((n) => n.node === node)) || null;
+
+/**
+ * Whether the node's warm store volume (`craft-warm-<node>`, src/build/warm-mount.ts warmNodeVolume) is in the environment's
+ * namespace, so a producer's restore can copy from it. Without it the restore fetches every file; that is logged once per node.
+ */
+async function warmVolumeThere(c: EnvCtx, node: string): Promise<boolean> {
+  const name = `craft-warm-${node}`;
+  let names: string[];
+  try {
+    names = (await c.api!.listPvcs(c.s.namespace, "app.kubernetes.io/name=craft-warm")).filter((p) => !p.metadata.deletionTimestamp).map((p) => p.metadata.name);
+  } catch (e) {
+    c.d.log(`pod launcher: could not list the warm store volumes in ${c.s.namespace} (${(e as Error).message}); the warm restore fetches every file`);
+    return false;
+  }
+  const there = names.includes(name);
+  const said = `${c.s.namespace}/${name}`;
+  if (!there && !c.state.warmVolumeMissing.has(said)) {
+    c.state.warmVolumeMissing.add(said);
+    c.d.log(`pod launcher: no volume ${name} in ${c.s.namespace}; warm restores on ${node} fetch every file from the store`);
+  } else if (there) c.state.warmVolumeMissing.delete(said);
+  return there;
+}
 
 /** Whether a task of this environment may start warm at all: not a warm producer's, and its repository has a warm target. */
 async function warmTargetOf(c: EnvCtx, t: TaskRow) {
@@ -777,6 +808,10 @@ async function endStage(c: EnvCtx, run: Run, t: TaskRow, pod: KPod): Promise<voi
       // The restore's and the copy's output say which version the build starts from, or why it starts cold.
       const warmLog = name === WARM_RESTORE_CONTAINER ? "warm restore" : name === WARM_COPY_CONTAINER ? "warm copy" : null;
       if (warmLog) await podLog(c, run, name, warmLog);
+      // Its probe of whether the node's warm store reflinks into the task's volume picks memory or the volume for warm targets.
+      const probe = warmLog && term.exitCode === 0 ? /"reflink":(true|false)/.exec(term.message ?? "") : null;
+      const node = run.node ?? pod.spec?.nodeName;
+      if (probe && node) await saveWarmReflink(db, node, probe[1] === "true");
       if (term.exitCode !== 0) {
         if (!warmLog) await podLog(c, run, name, "environment");
         failed = (name === WARM_RESTORE_CONTAINER ? reported(term.message) : clean(term.message)) || fallback;
@@ -880,8 +915,11 @@ async function createStage(c: EnvCtx, run: Run, t: TaskRow, stage: number): Prom
     await patchRun(db, run.task_id, { key_hash: hashKey(key) });
     spec = (ctx) => taskPod(ctx, c.image!, key);
   } else if (stage === STAGE_SOURCE) {
-    // The source pod lists what changed since the version the node holds now; a later version means touching every file.
-    const commit = (await warmTargetOf(c, t)) !== "none" ? nodeWarm(c, t.repo, run.node)?.commit ?? null : null;
+    // The source pod lists what changed since the version the node holds now; a later version means touching every file. A
+    // warm producer restores the store's newest version, which the newest one any node holds names (the restore checks it).
+    const commit = t.step === WARM_STEP
+      ? c.state.warm?.warmNodesFor(warmKeyOf(t.repo))[0]?.commit ?? null
+      : (await warmTargetOf(c, t)) !== "none" ? nodeWarm(c, t.repo, run.node)?.commit ?? null : null;
     spec = (ctx) => sourcePod(ctx, c.image!, commit);
   }
   else if (stage >= FIRST_GROUP && stage < FIRST_GROUP + groups.length) {
@@ -896,7 +934,11 @@ async function createStage(c: EnvCtx, run: Run, t: TaskRow, stage: number): Prom
       if (!isWarmGroup(c, t, groups, index)) return finish(c, run, run.failed ?? "a warm build needs a warm writer environment and an offline last step");
       const key = warmKeyOf(t.repo);
       gcTaken = await takeGc(db, c.now());
-      warm = { key, gc: gcTaken, bytes: await warmBytes(db, key), recheck: c.d.warmRecheck ? await c.d.warmRecheck(key).catch(() => []) : c.state.warm?.badBlobsFor(key) ?? [] };
+      const node = nodeWarm(c, t.repo, run.node) && await warmVolumeThere(c, run.node!) ? run.node! : undefined;
+      warm = {
+        key, gc: gcTaken, bytes: await warmBytes(db, key), recheck: c.d.warmRecheck ? await c.d.warmRecheck(key).catch(() => []) : c.state.warm?.badBlobsFor(key) ?? [],
+        ...(node ? { node } : {}), volume: (await sizingOf(c, t.repo)).reflink,
+      };
     }
     memory = await repoMemory(db, t.repo, c.s);
     let use: WarmUse | undefined;

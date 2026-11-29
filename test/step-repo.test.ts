@@ -51,7 +51,8 @@ test("step_parallel: two repos run together with none, wait for each other with 
   await r.tick();
   assert.equal(await state(d.id), "queued", "with step_parallel 1 the second repo waits");
   await settle(r, [c.id, d.id]);
-  assert.equal((await db.get(db.k.selectFrom("audit").select((eb) => eb.fn.countAll<number>().as("n")).where("action", "=", "step-parallel")))!.n, 2);
+  // "none" is the default, so only the change to 1 is a change, audited.
+  assert.equal((await db.get(db.k.selectFrom("audit").select((eb) => eb.fn.countAll<number>().as("n")).where("action", "=", "step-parallel")))!.n, 1);
 });
 
 test("at the process cap a queued security-class job starts before an older normal job", async () => {

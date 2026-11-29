@@ -17,7 +17,7 @@ import { EXTRAS_PENDING_REASON } from "../core/sensitive.ts";
 import { loadPass } from "../core/facts.ts";
 import type { PlanSet } from "../core/plan-set.ts";
 import type { PrFacts } from "../core/plan.ts";
-import { PREMERGE_MAX_TRIES, RETRY_AFTER_MS } from "../core/rules.ts";
+import { premergeRetryAt, RETRY_AFTER_MS } from "../core/rules.ts";
 import { CLAUDE_PROMPTS } from "../prompts/index.ts";
 import { referenceDir } from "../reference.ts";
 import { defaultSemanticDeps, type SemanticDeps } from "../reference-lint.ts";
@@ -30,6 +30,7 @@ import { carriedPremerges } from "../review/carry.ts";
 import { opusCandidateOf, type OpusCandidate } from "../review/opus-candidates.ts";
 import { REPO_PATH } from "../sandbox/command.ts";
 import { checkoutForPr } from "../sandbox/index.ts";
+import { inReviewWorkspace } from "../fixsession/review.ts";
 import { type PremergeReview } from "./parse.ts";
 import { notBlocking } from "./types.ts";
 import { loadItems } from "../data/mirror/index.ts";
@@ -53,12 +54,12 @@ export type PremergeParams = {
   /** Only PRs approved for merge (the step's approved job), or only the others; absent: every PR. */
   approved?: boolean;
 };
-export type PremergeDeps = Pick<OpusDeps, "fetchDiff" | "model" | "maxChars" | "checkout" | "semantic"> & { now?: () => number };
+export type PremergeDeps = Pick<OpusDeps, "fetchDiff" | "model" | "maxChars" | "checkout" | "semantic" | "workspace"> & { now?: () => number };
 export type PremergeSummary = { runId: string; repo: string; candidates: string[]; reviewed: number; /** Rows stored with no model call (carriedPremerges). */ carried: number; findings: number; /** Defects that block, or carry no class (which blocks). */ defects: number; /** Defects classed as not blocking: on a PR approved for merge they are filed as follow-ups. */ notBlocking: number; failed: string[]; moved: string[]; /** PRs that left the path that asked for the review (their diff keeps them outside the merge rule, or the plan changed): no model call. */ off: string[] };
 
 export function defaultPremergeDeps(): PremergeDeps {
   const d = defaultOpusDeps();
-  return { fetchDiff: d.fetchDiff, model: PROMPT.models[0]!, maxChars: d.maxChars, checkout: (r, n, h) => checkoutForPr(r, n, h, console.log) };
+  return { fetchDiff: d.fetchDiff, model: PROMPT.models[0]!, maxChars: d.maxChars, checkout: (r, n, h) => checkoutForPr(r, n, h, console.log), workspace: d.workspace ?? null };
 }
 
 /** A PR due its pre-merge review: the head to review and the facts it was planned from. */
@@ -75,7 +76,8 @@ export async function premergeCandidates(db: Db, opts: { repo?: string; at?: num
     ...rest, by, ...(at !== undefined ? { now: at } : {}),
     onPlan: wake ? (f, plan) => {
       const pm = f.premerge;
-      if ((plan.state === "waiting-premerge" || f.operator?.premerge) && mergePermission(f).ok && pm && !pm.hasFindings && pm.tries < PREMERGE_MAX_TRIES) wake.push(Date.parse(pm.at) + RETRY_AFTER_MS);
+      const due = pm && !pm.hasFindings ? premergeRetryAt(pm) : null;
+      if ((plan.state === "waiting-premerge" || f.operator?.premerge) && mergePermission(f).ok && due !== null) wake.push(due);
       if (f.diffPending) {
         const t = Math.max(f.diffPending.lastRead != null ? f.diffPending.lastRead + RETRY_AFTER_MS : 0, pace);
         if (t > f.now) wake.push(t);
@@ -115,11 +117,25 @@ export async function runPremerge(db: Db, params: PremergeParams, log: (line: st
     if (!release) return;
     try { await fn(); } finally { await release(); }
   };
-  await pool(cands.map((e) => async () => await leased(e, async () => {
+  // A head of a PR approved for merge that owes no reading of its own (our base merge that kept the PR's own diff, a checked fix-up) gets
+  // its row without a model call, so it does not wait for room on a Task Runner.
+  const calls: PremergeItem[] = [];
+  for (const e of cands) {
+    const kept = carried.get(`${refOf(e)}@${e.head}`);
+    if (!kept) { calls.push(e); continue; }
+    await leased(e, async () => {
+      await saveReviews(db, [kept]);
+      const n = kept.findings?.length ?? 0;
+      await jobItem(db, repo, e.number, n ? `pre-merge review carried from an earlier head, no model call: ${n} findings` : "pre-merge review not owed since the full review: clean, no model call", log);
+      s.carried++;
+      params.onHandled?.(++handled);
+    });
+  }
+  await pool(calls.map((e) => async () => await leased(e, async () => {
     const ref = refOf(e), head = e.head;
-    const fail = async (error: string, final = false) => {
+    const fail = async (error: string, final = false, lost = false) => {
       await jobItem(db, repo, e.number, error, log);
-      await saveReviews(db, [{ repo, number: e.number, head, at: now(), runId, model: deps.model, error, final }]);
+      await saveReviews(db, [{ repo, number: e.number, head, at: now(), runId, model: deps.model, error, final, ...(lost ? { lost } : {}) }]);
       s.failed.push(ref);
     };
     // A diff that waits for what the merge rule reads beside it is read again, with no model call, within the hour's re-reads
@@ -143,16 +159,6 @@ export async function runPremerge(db: Db, params: PremergeParams, log: (line: st
       params.onHandled?.(++handled);
       return;
     }
-    // A head of a PR approved for merge that owes no reading of its own gets its row without a model call.
-    const kept = carried.get(`${ref}@${head}`);
-    if (kept) {
-      await saveReviews(db, [kept]);
-      const n = kept.findings?.length ?? 0;
-      await jobItem(db, repo, e.number, n ? `pre-merge review carried from an earlier head, no model call: ${n} findings` : "pre-merge review not owed since the full review: clean, no model call", log);
-      s.carried++;
-      params.onHandled?.(++handled);
-      return;
-    }
     // A person's approval does not read the diff's facts: only the merge rule's own merges wait for what they read beside the diff.
     const off = async (): Promise<string | null> => {
       const p = await planNow(db, repo, e.number, deps.now?.());
@@ -167,14 +173,16 @@ export async function runPremerge(db: Db, params: PremergeParams, log: (line: st
     else if (p.kind === "no-threads") await fail(`retry: ${p.error}`);
     else {
       const { input } = p;
-      const checkout = (await deps.checkout?.(repo, e.number, head)) ?? undefined;
-      if (checkout) input.repo_dir = REPO_PATH;
       const dir = referenceDir(repo);
       const semantic: SemanticDeps | undefined = dir ? deps.semantic ?? defaultSemanticDeps(db, ref) : undefined;
-      const r = await runModelStep(db, PREMERGE_OPUS, input, {
-        model: deps.model, checkout, reference: checkout ? dir : undefined, ctx: { dir, semantic },
-        usage: { run: runId, agent: `premerge-${ref.replace("#", "-")}`, stage: "premerge", items: (ok) => (ok ? 1 : 0) },
-        onReply: (reply) => { if (reply.fixTurn) log(`  ${ref}: reply lint: ${reply.problems?.length ? `${reply.problems.length} problems left after the fix turn` : "fixed by one fix turn"}`); },
+      const r = await inReviewWorkspace(db, deps.workspace, e, head, log, async (workspace) => {
+        const checkout = workspace ? undefined : (await deps.checkout?.(repo, e.number, head)) ?? undefined;
+        if (checkout) input.repo_dir = REPO_PATH;
+        return await runModelStep(db, PREMERGE_OPUS, input, {
+          model: deps.model, checkout, reference: checkout || workspace ? dir : undefined, ...(workspace && { workspace }), ctx: { dir, semantic },
+          usage: { run: runId, agent: `premerge-${ref.replace("#", "-")}`, stage: "premerge", items: (ok) => (ok ? 1 : 0) },
+          onReply: (reply) => { if (reply.fixTurn) log(`  ${ref}: reply lint: ${reply.problems?.length ? `${reply.problems.length} problems left after the fix turn` : "fixed by one fix turn"}`); },
+        });
       });
       const got: PremergeReview | null = r.ok ? r.value : null;
       // The call takes minutes: a push or a merge meanwhile makes the review one of a head nobody will merge.
@@ -182,13 +190,14 @@ export async function runPremerge(db: Db, params: PremergeParams, log: (line: st
         await jobItem(db, repo, e.number, "the head moved during the review; not stored", log);
         s.moved.push(ref);
       } else if (got) {
-        await saveReviews(db, [{ repo, number: e.number, head, at: now(), runId, model: (r.ok && r.model) || deps.model, findings: got.findings, searched: got.searched, conflicts: got.conflicts, unsure: got.unsure, claims: got.claims, baseRef: p.baseRef }]);
+        await saveReviews(db, [{ repo, number: e.number, head, at: now(), runId, model: (r.ok && r.model) || deps.model, findings: got.findings, searched: got.searched, conflicts: got.conflicts, unsure: got.unsure, decision: got.decision, doubts: got.doubts, claims: got.claims, baseRef: p.baseRef }]);
         await jobItem(db, repo, e.number, `pre-merge review: ${got.findings.length} findings`, log);
         s.reviewed++; s.findings += got.findings.length; s.defects += got.findings.filter((f) => f.severity === "defect" && !notBlocking(f)).length; s.notBlocking += got.findings.filter((f) => f.severity === "defect" && notBlocking(f)).length;
-      } else await fail(!r.ok && r.error.startsWith(REFUSED_PREFIX) ? `retry: ${r.error}` : "retry: no valid reply from the model");
+      } else if (!r.ok && r.lost) await fail("retry: the call ended without a reply", false, true);
+      else await fail(!r.ok && r.error.startsWith(REFUSED_PREFIX) ? `retry: ${r.error}` : "retry: no valid reply from the model");
     }
     params.onHandled?.(++handled);
-  })), poolRoom(db, () => [repo], (i) => [{ repo, number: cands[i]!.number }]));
+  })), poolRoom(db, () => [repo], (i) => [{ repo, number: calls[i]!.number }]));
   log(`premerge ${repo}: ${s.reviewed} reviewed, ${s.carried} carried, ${s.findings} findings (${s.defects} blocking defects, ${s.notBlocking} not blocking), ${s.failed.length} without an answer, ${s.off.length} off the path, ${s.moved.length} moved`);
   return s;
 }

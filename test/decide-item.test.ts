@@ -75,7 +75,7 @@ const rows: Row[] = [
   { name: "another type label is on the item: conflict, nothing added", facts: { labels: { existing: ["infra"] } }, expect: { state: "classified", actions: [] } },
   { name: "label match ignores case", facts: { labels: { existing: ["Bugfix"] } }, expect: { state: "classified", actions: [] } },
   { name: "the previous pass already added them", facts: { labels: { existing: [], labeledNote: "added: bugfix" } }, expect: { state: "classified", actions: [] } },
-  { name: "labelling approval is a fact: gates() applies it, not decideItem", facts: { labels: { existing: [] }, repoFacts: { labelsApproved: false } }, expect: { state: "classified", actions: ["label"] } },
+  { name: "the repo's switch is a fact for labels: gates() applies it, not decideItem", facts: { labels: { existing: [] }, repoOn: false }, expect: { state: "classified", actions: ["label"] } },
   { name: "a Backlog hold stops labelling", facts: { labels: { existing: [] }, held: "backlog" }, expect: { state: "held-backlog", actions: [] } },
   { name: "an unsettled item is not labelled", facts: { classification: { status: "waiting", label: null, jev: jev({ unsure: true }), haiku: { at: `${T}T09:00:00.000Z`, aloneCurrent: false } }, labels: { existing: [] } }, expect: { state: "waiting-haiku", actions: [] } },
 
@@ -85,7 +85,7 @@ const rows: Row[] = [
   { name: "a closed item without one has nothing due", facts: { open: false, embeddedHash: null }, expect: { state: "classified", actions: [] } },
   { name: "a Backlog hold stops the close", facts: { held: "backlog", close: close() }, expect: { state: "held-backlog", actions: [] } },
   { name: "a close applies outside the scope, also to an item whose workflow it ended", facts: { inScope: false, endedWorkflow: "closed", close: close() }, expect: { state: "classified", actions: ["act"] } },
-  { name: "comment approval is a fact: gates() applies it, not decideItem", facts: { repoFacts: { commentApproved: false }, close: close() }, expect: { state: "classified", actions: ["act"] } },
+  { name: "the repo's switch is a fact for a close: gates() applies it, not decideItem", facts: { repoOn: false, close: close() }, expect: { state: "classified", actions: ["act"] } },
 
   // ---- implement
   { name: "a settled bugfix issue nobody queued is left for a person", facts: {}, expect: { state: "classified", actions: [], wait: "an open request for a person to pick up", next: "Triage by a person" } },

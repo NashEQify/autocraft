@@ -9,7 +9,7 @@ import { connectDb } from "./helpers/raw-db.ts";
 
 test("warmPass queues only repos that are in scope and in the allowlist", async () => {
   const d = await connectDb(":memory:");
-  await d.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('other', 1), ('off', 0); INSERT INTO repos (name, visibility) VALUES ('app', 'public'), ('other', 'public'), ('off', 'public')");
+  await d.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('other', 1), ('off', 0); INSERT INTO repos (name, owner, visibility) VALUES ('app', 'storytold', 'public'), ('other', 'storytold', 'public'), ('off', 'storytold', 'public')");
   const warm = parseSettings({
     namespace: "craft-warm", image: "autocraft:test", toolchainImages: { "rust-stable": "rust-stable:test" }, warmWriter: true, crateMirror: "10.43.250.25",
     sccacheUrl: "http://cache.test:8080", cacheWriteUrl: "http://cache.test:8081", writerSecret: "writer", signingSecret: "signing",

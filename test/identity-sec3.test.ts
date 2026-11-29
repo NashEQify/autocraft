@@ -12,6 +12,7 @@ import { contributors, isWhitelisted, setOverride, tierKey, tiersOf } from "../s
 import { SCRATCH } from "./scratch.ts";
 import { T0, world, type World } from "./world-db.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 let current: World | null = null;
 afterEach(() => current?.close());
@@ -27,6 +28,7 @@ const issue = (number: number, login: string, id: number) => ({
 
 test("history and an allow count only for their own account, and the pipeline's own PR only at a head it pushed", async () => {
   const db = await fresh();
+  await putRepos(db, { name: "r" });
   const tier = async (login: string, id: number | null) => (await tiersOf(db, [{ login, id }])).get(tierKey({ login, id }));
   for (let i = 1; i <= 6; i++) await db.run(db.k.insertInto("items").values({ repo: "r", number: i, kind: "pr", state: "MERGED", title: "t", author: "old-dev", created_at: "2026-01-01T00:00:00Z", merged_at: "2026-01-02T00:00:00Z" }));
   // A new holder of the login writes an issue before the history is bound: no binding, and no tier for anyone while unbound.
@@ -66,6 +68,7 @@ test("history and an allow count only for their own account, and the pipeline's 
 
 test("the contributors list gives each author's repos and open count, and an override of a login with no PR only without a repo filter", async () => {
   const db = await fresh();
+  await putRepos(db, { name: "r" });
   const pr = (number: number, repo: string, author: string, state: string) => ({ repo, number, kind: "pr", state, title: "t", author, created_at: "2026-01-01T00:00:00Z" });
   await db.run(db.k.insertInto("items").values([pr(1, "b", "ann", "OPEN"), pr(2, "a", "ann", "OPEN"), pr(3, "a", "bob", "OPEN")]));
   await setOverride(db, "zed", "deny", null, "op");
@@ -77,6 +80,7 @@ test("the contributors list gives each author's repos and open count, and an ove
 
 test("removing or demoting an operator in any letter case ends their Discord link and their org setup links", async () => {
   const db = await fresh();
+  await putRepos(db, { name: "r" });
   await addLogin(db, "cli", "Owner", "operator", null);
   await addLogin(db, "cli", "Bob", "operator", null);
   await addLogin(db, "cli", "Ann", "operator", null);

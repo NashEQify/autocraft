@@ -9,6 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 import type { SnapshotStats } from "../src/itemtools/snapshot.ts";
 import { writeTestSnapshot } from "./test-db.ts";
 import { callTool, openDb } from "../src/itemtools/server/tools.ts";
@@ -29,7 +30,8 @@ before(async () => {
   mkdirSync(join(diffs, "photocraft"), { recursive: true });
   writeFileSync(join(diffs, "photocraft", "7-abc1234.diff"), "diff --git a/src/a.rs b/src/a.rs\n+let x = 1;\ndiff --git a/src/b.rs b/src/b.rs\n+let y = 2;\n");
   const src = await connectDb(join(dir, "mirror.db"));
-  for (const [name, vis] of [["photocraft", "public"], ["pdfcraft", "public"], ["secretcraft", "internal"]]) await src.prepare("INSERT INTO repos (name, visibility) VALUES (?,?)").run(name, vis);
+  // The tracked-repo seed of a new database already has rows for some of them.
+  await putRepos(src, [{ name: "photocraft", visibility: "public" }, { name: "pdfcraft", visibility: "public" }, { name: "secretcraft", visibility: "internal" }]);
   await src.prepare(`INSERT INTO items (repo, number, kind, state, title, body) VALUES ('secretcraft', 1, 'issue', 'OPEN', 'Internal plan', 'ligature roadmap')`).run();
   await src.prepare(`INSERT INTO comments (repo, number, id, kind, body) VALUES ('secretcraft', 1, 'sc1', 'comment', 'ligature internal')`).run();
   const item = src.prepare(`INSERT INTO items (repo, number, kind, state, title, body, author, author_association, labels, head_oid) VALUES (?,?,?,?,?,?,?,?,?,?)`);

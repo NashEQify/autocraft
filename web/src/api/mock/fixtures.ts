@@ -67,6 +67,8 @@ export const REPO_OPEN: [string, number][] = [
 export const REPOS = REPO_OPEN.map(([r]) => r);
 /** Repos owned by someone other than storytold. */
 export const MOCK_REPO_OWNERS: Record<string, string> = { "font-preview-service": "example-org" };
+/** Every mock repo's owner, as `/api/repos/owners` sends it. */
+export const mockOwnerOf = (repo: string): string => MOCK_REPO_OWNERS[repo] ?? "storytold";
 
 /** Signed-in user per mock role; pick one with `?as=` or the user menu. */
 export const MOCK_USERS: Record<"operator" | "maintainer" | "viewer", User> = {

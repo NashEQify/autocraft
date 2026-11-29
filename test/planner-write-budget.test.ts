@@ -2,13 +2,13 @@
 // job would label nothing. The stage says until when, and the planner wakes then.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { setApproval } from "../src/labels/approval.ts";
 import { detectAutopilot, LANES } from "../src/runner/autopilot.ts";
 import { world } from "./world-db.ts";
+import { setRepoSwitches } from "../src/data/control/index.ts";
 
 test("labels-apply waits while the repo's write budget is used up", async () => {
   const w = await (await (await world()).repo()).issue(1, { label: "bugfix" });
-  await setApproval(w.db, "op", "app", true);
+  await setRepoSwitches(w.db, [{ repo: "app", on: true }], "op");
   const lanes = LANES.filter((l) => l.name === "labels");
   assert.deepEqual((await detectAutopilot(w.db, { lanes })).proposals.map((p) => p.step), ["labels-apply"]);
 

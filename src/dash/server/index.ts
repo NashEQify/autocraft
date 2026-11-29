@@ -46,7 +46,9 @@ import { loadToken, pruneTokens, type McpCaller } from "../mcp/tokens.ts";
 import { sha256hex } from "./crypto.ts";
 import * as remote from "../../remote/calls.ts";
 import { sweepTakers } from "../../remote/takers.ts";
-import { stallNotices } from "../../core/runner-room.ts";
+import { sweepFixSessions } from "../../fixsession/workspace.ts";
+import { queuedStalls, stallNotices } from "../../core/runner-room.ts";
+import { loadView } from "../../remote/view.ts";
 import { withdrawGoneCalls } from "../../data/runners/index.ts";
 import { ClaimWaits, heldMsOf } from "../../remote/claim-wait.ts";
 import { scaled, TIME_SCALE } from "../../remote/time-scale.ts";
@@ -319,17 +321,26 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
 
   // Ended remote calls, finished check relays and the status of deleted tokens, once a minute; a busy database skips a round.
   // The same pass withdraws queued calls no Task Runner has been able to take for a while and marks repos without one (takers.ts), and
-  // tells the person whose work such a call is, once, in the item's chat (src/core/runner-room.ts stallNotices).
+  // tells the person whose work such a call is, at most once a day, in the item's chat (src/core/runner-room.ts stallNotices).
   const maintain = exclusive(async () => {
     try {
       await remote.pruneRemote(rdb);
       await sweepTakers(rdb, Date.now(), {
         stalled: async (v, calls) => { await stallNotices(rdb, v, calls).catch((e: Error) => { if (!isBusy(e)) console.log(`Task Runner notices failed: ${e.message}`); }); },
       });
+      // Queued work of started items that no Task Runner may take places no call, so the sweep does not see it: its people are told the same way.
+      const queued = await queuedStalls(rdb);
+      if (queued.length) await stallNotices(rdb, await loadView(rdb), queued).catch((e: Error) => { if (!isBusy(e)) console.log(`Task Runner notices failed: ${e.message}`); });
       // The live hub refreshes it only while a page is open.
       await refreshReadIdentity(rdb);
     } catch (e) {
       if (!isBusy(e)) console.log(`remote maintenance failed: ${(e as Error).message}`);
+    }
+    // Fix sessions whose PR closed, whose workflow a person ended, or that are idle or over their turns end with their workspaces.
+    try {
+      await sweepFixSessions(rdb, (line) => console.log(line));
+    } catch (e) {
+      if (!isBusy(e)) console.log(`fix session sweep failed: ${(e as Error).message}`);
     }
   });
   const maintenance = setInterval(() => void maintain.skip(), scaled(60_000));

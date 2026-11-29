@@ -5,8 +5,8 @@ import type { OwnPush } from "../src/core/evidence.ts";
 
 const wf = (o: Partial<WorkflowGate> = {}): WorkflowGate => ({ live: true, entry: "review", state: "running", startedBy: "starter", approvedBy: null, approvedAt: null, blocker: null, baseHead: "h1", leg: { state: "queued", head: "h1" }, ...o });
 const repo = { by: "op", at: "2026-01-01T00:00:00Z" };
-const merge = (workflow: WorkflowGate | null, head = "h1", repoApproval: typeof repo | null = null, pushes: OwnPush[] = []) => mayMerge({ repoApproval, workflow, ended: null, head, pushes });
-const push = (kind: Parameters<typeof mayPush>[0]["kind"], workflow: WorkflowGate | null, repoApproval: typeof repo | null = null, operatorFix = false) => mayPush({ kind, repoApproval, workflow, operatorFix, by: "asker" });
+const merge = (workflow: WorkflowGate | null, head = "h1", repoOn: typeof repo | null = null, pushes: OwnPush[] = []) => mayMerge({ repoOn, workflow, ended: null, head, pushes });
+const push = (kind: Parameters<typeof mayPush>[0]["kind"], workflow: WorkflowGate | null, repoOn: typeof repo | null = null, operatorFix = false) => mayPush({ kind, repoOn, workflow, operatorFix, by: "asker" });
 
 test("mayMerge with a live workflow", () => {
   assert.deepEqual(merge(wf({ approvedBy: "ann" })), { ok: true, as: "person", by: "ann" });
@@ -28,13 +28,13 @@ test("a started PR merges only through the leg that handed it over, and is appro
   const w = (leg: WorkflowGate["leg"]) => wf({ approvedBy: "ann", leg });
   for (const leg of [null, { state: "ci", head: "h1" }, { state: "queued", head: "h0" }]) {
     assert.equal(merge(w(leg), "h1", repo).ok, false);
-    assert.equal(mergeApproved({ repoApproval: null, workflow: w(leg), ended: null, head: "h1", pushes: [] }).ok, true);
+    assert.equal(mergeApproved({ repoOn: null, workflow: w(leg), ended: null, head: "h1", pushes: [] }).ok, true);
   }
 });
 
-test("what a person stopped, put in the backlog, closed or ended with an answer does not merge on the repo's approval", () => {
+test("what a person stopped, put in the backlog, closed or ended with an answer does not merge on the repo's switch", () => {
   for (const [ended, ok] of [["stopped", false], ["backlog", false], ["closed", false], ["done", false], [null, true]] as const) {
-    assert.equal(mayMerge({ repoApproval: repo, workflow: null, ended, head: "h1", pushes: [] }).ok, ok, String(ended));
+    assert.equal(mayMerge({ repoOn: repo, workflow: null, ended, head: "h1", pushes: [] }).ok, ok, String(ended));
   }
 });
 

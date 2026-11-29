@@ -2,12 +2,14 @@
 
 import type { Refusal, WaitCode } from "./codes.ts";
 
-/** A repo step approval (control StepApproval). */
+/** Who switched a repo on, and when (control SwitchedOn). */
 export type MayApproval = { by: string; at: string };
 /** A live workflow as src/core/may.ts reads it (its WorkflowGate). */
 export type MayWorkflow = {
   live: boolean; entry: "review" | "fix-up" | "implement" | "merge"; state: string; startedBy: string; approvedBy: string | null; approvedAt: string | null;
   blocker: string | null; baseHead: string | null; accepted?: readonly string[]; leg: { state: string; head: string | null } | null;
+  /** The PR's workflow waits for its author's push (src/workflow/types.ts authorAsk). */
+  waitsForAuthor?: true;
 };
 
 /** Why an outside author's item waits for model work: over the author's daily budget, or created in a surge. */
@@ -17,7 +19,7 @@ export type OutsideHoldInfo = { reason: "limit" | "surge"; author: string; kind:
 export const QUEUE_STATES = [
   "ready", "decision-answered-merge", "refused", "waiting-ci", "waiting-premerge", "ci-failed", "conflict",
   "needs-fix-up", "waiting-verify", "verify-failed", "verify-error", "needs-decision", "merged", "held-backlog",
-  "batch-checking", "in-batch", "batch-failed", "ci-approval", "changes-requested", "waiting-main-ci",
+  "batch-checking", "in-batch", "batch-failed", "ci-approval", "changes-requested",
 ] as const;
 export type QueueState = (typeof QUEUE_STATES)[number];
 
@@ -67,6 +69,8 @@ export type StandingFact = { login: string; standing: "yes" | "no" | "unknown"; 
 
 /** Where a head's unsent ask comments leave the next ask (src/core/rules.ts unsentAsk); absent when it is due. */
 export type UnsentAsk = { until: number } | "final";
+/** A fix-up's retry rows at a head (src/data/changes RetryWait): its retry backoff, the infrastructure hold (both end at `at`), or the infrastructure stop. */
+export type RetryWait = { kind: "retry" | "hold"; at: number; why: string } | { kind: "stop"; at?: undefined; why: string };
 export type LintFact = { step: "fixup" | "cifix" | "conflict"; source: "review" | "premerge" | "operator"; ended: boolean };
 
 /** Who a wait is on: a person at the repo (an operator or maintainer to approve or answer), the PR's contributor, or the system (CI, a sync, a model step, a timer). */
@@ -108,6 +112,8 @@ export type WorkflowFact = {
   startedAt: string;
   /** False on an implementation PR, which carries the workflow of its issue. */
   own: boolean;
+  /** When its person last went on with it (src/data/workflow/types.ts WorkflowFact); the merge approval's tries count from here. */
+  since?: string;
   /** The lower-case titles of the parts a person dropped from its plan, but the pre-merge review's findings; absent when none. */
   dropped?: string[];
   /**
@@ -115,6 +121,8 @@ export type WorkflowFact = {
    * and only while the head is the one they were dropped at or follows it through our own pushes (an accepted push of the author ends them).
    */
   overruled?: string[];
+  /** As on src/data/workflow/types.ts WorkflowFact: the PR's workflow waits for its author, asked by the review (`auto`) or a person. */
+  authorAsk?: "auto" | "person";
 };
 
 /** The state of an item's latest workflow when none is live (src/workflow/types.ts WorkflowState). Each means hands off (done: an open PR whose workflow ended with an answer that runs nothing): not even the auto path takes the item up again until someone starts it. */
@@ -166,6 +174,8 @@ export type PrFacts = {
   refreshAt?: number;
   /** The global pipeline switch. decide() ignores it; gates() applies it to the pipeline's own writes. */
   pipelineOn: boolean;
+  /** The repo's switch: while it is off gates() refuses the automatic work of an item nobody started (decide.ts REPO_OFF); a started item's work goes on. */
+  repoOn: boolean;
   /** The push stages that stopped themselves on this item's repo (circuit breaker), by stage name (fixup, cifix, implement, merge): the reason. gates() refuses their writes. */
   tripped?: Partial<Record<"fixup" | "cifix" | "implement" | "merge", string>>;
   /** A push of ours made the required checks at this head go red: CI fix works on it ahead of other work, even before a review of this head. */
@@ -230,11 +240,10 @@ export type PrFacts = {
   /** The score of its live workflow (weight, then age), else the rank score; null when unranked. Lanes order by it, highest first, then by number. */
   score: number | null;
   repoFacts: {
-    commentApproved: boolean; ciApproved: boolean;
     /** The repo has no CI at all. */
     noCi: boolean;
-    /** The default branch's CI is red. */
-    mainRed: boolean;
+    /** While the repo's next batch waits out the publish backoff (src/merge/batch-store.ts publishBackoffMs): when it ends (ms). */
+    batchBackoffUntil?: number;
     /** The repo's `implement` build feature is on (src/build/features.ts): the switch of an implementation PR's revisions and of the end of its attempt. */
     implementOn: boolean;
   };
@@ -248,27 +257,54 @@ export type PrFacts = {
   checksHere: boolean;
   /** At the reviewed head: the checks say open and not a draft. */
   checksOpen: boolean;
-  /** CI at the reviewed head with optional checks applied; "pending" while approved runs have not finished; "unknown" when the checks are of another head. */
+  /**
+   * CI at the reviewed head with optional checks applied, and failing checks that fail only where a red main fails (vsMain); "pending"
+   * while approved runs have not finished or that comparison is to be made; "unknown" when the checks are of another head.
+   */
   ci: string;
+  /**
+   * The reviewed head's CI against a red default branch (src/mainci/no-new.ts): `passing`, the failing checks that fail only where main
+   * fails and so let CI pass; `comparing` while that comparison is to be made (at once, or after `at` when a log is read again). Null otherwise.
+   */
+  vsMain: { passing: string[] } | { comparing: true; at: number | null } | null;
   mergeable: string;
   /** The mergeable state has read as unknown since `since`, and was read again `rereads` times (src/merge/mergeable.ts); null when it is known. */
   unknown: { since: string; reads: number; rereads: number; stuck: boolean } | null;
   /** Workflow runs waiting for approval at the head the checks describe (for an integration PR: at the batch tip). */
   runs: {
     waiting: number; reread: boolean; crossRepo: boolean; approvable: number;
-    /** Why the pipeline does not approve them: the repo's CI approval is off, approving failed twice, or they are not runs it approves (not a fork's pull_request); null when it will. */
-    blocked: "off" | "failed" | "unsupported" | null;
+    /** Why the pipeline does not approve them: the repo is Off, GitHub refused AutoCraft the permission, approving failed twice, or they are not runs it approves (not a fork's pull_request); null when it will. */
+    blocked: "off" | "denied" | "failed" | "unsupported" | null;
   } | null;
+  /** The head is the one a person last started, approved, answered or commanded the workflow at, or our own pushes on top of it (src/data/workflow/types.ts WorkflowFact.personHead). */
+  personSawHead?: boolean;
 
   /** The latest merge attempt at the reviewed head. */
-  lastMerge: { outcome: string; reason: string | null; ci: string | null; mergeable: string | null; /** Refused tries at this head. */ refusals?: number } | null;
+  lastMerge: { outcome: string; reason: string | null; ci: string | null; mergeable: string | null; /** Refused tries at this head. */ refusals?: number; /** When the last try was made. */ at?: string } | null;
   /** Runs were approved after that attempt. */
   runsApprovedAfterMerge: boolean;
+  /** That attempt was refused because the PR is behind a default branch that requires up-to-date branches (BEHIND_REFUSAL). */
+  behind: boolean;
+  /** That attempt was refused because the PR's green CI ran on a default branch that changed since in what the PR touches (STALE_CI_REFUSAL). */
+  staleCi: boolean;
+  /** Our merges of the base branch in a row that made the reviewed head (src/data/changes baseMergesTo). */
+  baseUpdates: number;
+  /**
+   * Our base merge made the head, and CI at it has not reported, or still runs, past the repo's bound (src/core/rules.ts ciReportBound):
+   * the repo's update line moves past the PR (decide.ts lineHolds), which waits for CI on its own. `since` is the push's time.
+   */
+  ciUnreported?: { head: string; since: string };
   /** The merge was approved after the failed or errored verification of the head: that approval stands over it. */
   verifyOverride: boolean;
-  verification: { state: string; kind: string | null; summary: string | null; note: string | null; inconclusive: boolean } | null;
+  /** `retryAt`: an errored verification that AutoCraft runs again then (ms; src/core/rules.ts verifyRetryAt); absent once its runs again are used up, and when a person's approval went past the error (verifyOverride). */
+  verification: { state: string; kind: string | null; summary: string | null; note: string | null; inconclusive: boolean; retryAt?: number } | null;
   /** Why Verify cannot build the repo (private, not Rust without CI), or null. */
   verifyUnavailable: string | null;
+  /**
+   * The head has no verification, and only our merges of the base branch that left the PR's own diff unchanged lead to it from `from`, whose
+   * verification passed or found CI enough: that result is recorded at the head with no new run (src/verify/carry.ts). Null otherwise.
+   */
+  verifyCarry: { from: string; state: "passed" | "ci-enough"; kind: string | null; summary: string | null } | null;
 
   /** The merge leg of a workflow approved for merge (an approver, or a merge entry) is in the merge queue at the reviewed head: a hand-over. */
   handOver: boolean;
@@ -280,12 +316,14 @@ export type PrFacts = {
   screenshots?: { summary: string | null };
 
   /** The pre-merge review row at the reviewed head. */
-  premerge: { /** The head the row reviewed: the reviewed (queue) head. */ head?: string; at: string; tries: number; hasFindings: boolean; /** The review left a claim of the description unverified. */ unsure: boolean; /** The defects that stop the merge: on a PR approved for merge only the blocking ones. */ defects: number; /** On a PR approved for merge, its defects that do not stop it: filed as follow-ups. */ followUps: number; /** Every defect names a safe path (its fix's, or its own file), so a fix-up can apply them. */ fixesSafe: boolean; minor: number; error: string | null } | null;
+  premerge: { /** The head the row reviewed: the reviewed (queue) head. */ head?: string; at: string; tries: number; /** Calls in a row since the last try that ended without a reply: they use no try. */ lost?: number; hasFindings: boolean; /** The review left a claim of the description unverified. */ unsure: boolean; /** The defects that stop the merge: on a PR approved for merge only the blocking ones. */ defects: number; /** On a PR approved for merge, its defects that do not stop it: filed as follow-ups. */ followUps: number; /** Every defect names a safe path (its fix's, or its own file), so a fix-up can apply them. */ fixesSafe: boolean; minor: number; error: string | null } | null;
   /** The follow-up issue of a PR approved for merge (premerge_followups, review_followups): the heads whose pre-merge (`heads`) and review (`reviewHeads`) follow-ups were filed or tried, and the newest issue they went to. */
   followUps?: { heads: string[]; reviewHeads: string[]; issue: number | null; /** Heads whose filing sent nothing and waits for its retry (src/core/rules.ts unsentAsk), the earliest at `at` (ms). */ retry?: { heads: string[]; reviewHeads: string[]; at: number } };
   premergeFixUsed: boolean;
   /** That round's patch is being pushed, or was pushed and the mirror still shows the head it was made on. */
   premergeFixRunning?: boolean;
+  /** The pre-merge review's fix-up at the head failed for a reason of AutoCraft's own or the infrastructure's: it runs again at `at` (`infra`: or once a workspace gets ready). */
+  premergeRetry?: RetryWait;
   /** Owner statements (owner_statements) that the Opus review or the pre-merge review at the reviewed head says the PR goes against; any keeps the PR off the merge rule. */
   /** Reasons from the PR's diff that keep it off the merge rule (README, brand files, third-party links); read from the diff cache at the reviewed head, null when the diff is not cached. */
   sensitive: string[] | null;
@@ -301,25 +339,32 @@ export type PrFacts = {
   /** Heads the PR was pushed from by AutoCraft, newest first, starting with the reviewed head. */
   pushChain: string[];
   /** For a conflicting open PR: what fix-up does and the base branch. */
-  conflict: { bucket: string; base: string; /** The base branch name is one fix-up may merge. */ baseOk: boolean; /** When a capped bucket ends, or an ask-retry bucket's comment is due again (ms). */ until?: number; } | null;
-  /** On a PR approved for merge: our pushes that changed its own diff since its person approved it or last went on with it (core/evidence.ts diffPushesSince). */
-  ownPushes?: number;
+  conflict: { bucket: string; base: string; /** The base branch name is one fix-up may merge. */ baseOk: boolean; /** When a capped bucket ends, an ask-retry bucket's comment or a retry bucket's merge is due again (ms). */ until?: number; /** What stopped or holds our merge of the base at the head (src/data/changes conflictStopOf). */ stop?: string; } | null;
   /** Member of a merge batch that is checking or open, at any head. */
   inActiveBatch: boolean;
+  /** Its active batch is one the default branch outran (batchOutrun, src/core/rules.ts): the repo's merges no longer wait for it. */
+  batchOutrun?: boolean;
+  /** The changed paths at the head, on a PR with a live workflow whose files were read; absent otherwise (src/core/decide.ts overlapHolds). */
+  files?: readonly string[];
+  /** Failed tries at combining this head with the PRs it overlaps in a batch (src/merge/overlap.ts); absent when none failed. */
+  overlapFailed?: { failures: number; reason: string | null };
   /** Fix-up of a take-fix review at the current head: its usable fixes, the tries used (since the merge approval on a PR approved for merge) and the final rows recorded at the head (fixups.state, no source). */
-  fixup: { fixes: number; attempts: number; recorded: string[]; /** Ask comments at the head that never reached GitHub: the next one is due at `until` (ms), or the asks are final. */ unsent?: UnsentAsk } | null;
+  fixup: { fixes: number; attempts: number; recorded: string[]; /** Ask comments at the head that never reached GitHub: the next one is due at `until` (ms), or the asks are final. */ unsent?: UnsentAsk; /** The reason of the latest hold row at the head (src/data/changes FixupAtHead). */ held?: string; /** A failure of AutoCraft's own or GitHub's at the head: the fix-up runs again at `at`. */ retry?: { at: number; why: string }; /** The head's infrastructure hold (INFRA_HOLD), while it lasts: the fix-up runs again at `at` or once a workspace gets ready. */ infra?: { at: number; why: string }; /** The head's infrastructure stop (INFRA_STOP). */ infraStop?: string } | null;
   /**
    * An operator's fix-up (src/preapproval): `fix` is the queued one for the current head with the tries the PR's operator fix-ups used;
    * `hold` is true while a pre-approved merge waits for its fix-up, review or CI (or an operator fix-up request is still worked), so nothing merges meanwhile.
    * `premerge` is true when the PR's pre-approved merge waits for the pre-merge review of this head.
+   * `ciWait` is true when that merge waits for CI at this head that the stored checks do not settle (none read at the head, or pending):
+   * only a read of the checks moves it on.
    */
-  operator?: { fix: { attempts: number } | null; hold: boolean; premerge: boolean };
+  operator?: { fix: { attempts: number; /** As premergeRetry, for the person's fix-up at the head. */ retry?: RetryWait } | null; hold: boolean; premerge: boolean; ciWait?: boolean };
   /** Stored model patches at the reviewed head whose lint task is queued, oldest first: `ended` once the task has a final state. A CI fix's source is `review`. */
   lint: LintFact[];
   /** CI fix state at the reviewed head, loaded while CI fails. */
   cifix: {
     /** ci_fixes states at the head, oldest first. */
-    states: string[]; tries: number; rerunAt: string | null; infraRuns: number[] | null;
+    /** `rerunAt`: the head's latest rerun of failed jobs; `reruns`: how many it had (absent: none); `rerunRuns`: the runs it covered; `infraRuns`: the runs of a transient failure read since, due a rerun. */
+    states: string[]; tries: number; rerunAt: string | null; reruns?: number; rerunRuns?: number[] | null; infraRuns: number[] | null;
     formattingTask: number | null; formatterEnded: boolean;
     totalPushes: number; totalTries: number;
     /** The reason of the head's skipped CI fix (nothing to fix), or null. */
@@ -332,8 +377,10 @@ export type PrFacts = {
     lastTry: string | null;
     /** A patch was posted as a comment at the head (an `asked` row that is not the plain ask to the contributor). */
     askedPatch: boolean;
-    /** Reads of the head's failure log that found none to read yet, and when the next read is due (ms) while it waits. */
-    unreads: number; readAgainAt?: number;
+    /** Reads of the head's failure log that found none to read yet, the first one's time, and when the next read is due (ms) while it waits. */
+    unreads: number; unreadSince: string | null; readAgainAt?: number;
+    /** A `retry` row's backoff at the head, and the head's infrastructure hold (src/data/changes CifixFacts). */
+    retry?: { at: number; why: string }; infraHold?: { at: number; why: string }; infraStop?: string;
     /** A required check at the head has not finished yet: its run's log cannot be read and its failed jobs cannot be rerun before it ends. */
     running: boolean;
     /** The required checks that fail at the head. */
@@ -343,6 +390,12 @@ export type PrFacts = {
   postmerge: { mergedAt: string; head: string | null; why: LandedWhy | null; since: string; review: { at: string; error: string | null } | null } | null;
   /** The batch the reviewed head is in. */
   batch: "batch-checking" | "in-batch" | "batch-failed" | null;
+  /**
+   * The batch of the reviewed head failed on CI with only this PR in it, and no hand-over came after: the PR fails on the default branch as it
+   * was then. `reason`: the batch's summary; `count`: the batches it failed alone in that its person had not seen when they last went on with
+   * it (this one included).
+   */
+  failedAlone?: { reason: string; count: number; /** The failed batch at the head and when it failed (its row's `updated_at`). */ batch: number; at: string } | null;
   /** The PR is one AutoCraft opened to fix main CI. */
   mainFix: boolean;
   /**
@@ -352,6 +405,8 @@ export type PrFacts = {
    */
   implementation?: {
     issue: number; state: string; revisedHeads: string[];
+    /** A revision AutoCraft goes on with itself after a stop of its own (src/implement/start-retry.ts): the retry's number, and when (ms) it is due. */
+    ownRetry?: { n: number; dueAt: number };
     /** Who the issue's live implement workflow runs for (src/workflow/work.ts settlerOf); null while none is live. */
     queuedBy: string | null;
     /** Whether queuedBy counts on the repo (data/access standing). */
@@ -366,11 +421,11 @@ export type PrFacts = {
   /** The note when live review reads failed several times in a row. */
   gateFailureNote: string | null;
   /**
-   * What the merge and push approval checks (src/core/may.ts) read: the repo's merge and push approvals, the live workflow's
+   * What the merge and push approval checks (src/core/may.ts) read: who switched the repo on (null while it is off), the live workflow's
    * approval inputs, how the latest workflow ended when none is live, and every push we made to the PR. The only place the facts
-   * hold the repo's merge and push approvals, so no rule can read them past a person's approval.
+   * hold the switch as an approval of merges and pushes, so no rule can read it past a person's approval.
    */
-  may: { repoMerge: MayApproval | null; repoPush: MayApproval | null; workflow: MayWorkflow | null; ended: EndedWorkflow | null; pushes: { from: string; to: string }[]; /** The head is a commit we pushed to a branch of our own, or our later pushes on top of one. */ ownHead: boolean; /** Who asked for the queued fix-up of the current head. */ fixupBy: string | null };
+  may: { repoOn: MayApproval | null; workflow: MayWorkflow | null; ended: EndedWorkflow | null; pushes: { from: string; to: string }[]; /** The head is a commit we pushed to a branch of our own, or our later pushes on top of one. */ ownHead: boolean; /** Who asked for the queued fix-up of the current head. */ fixupBy: string | null };
   /** For a PR outside the pipeline's scope (no other review facts are loaded): what its stored rows say, enough for the Work page to name the step it waits on. */
   outside?: { review: string | null; verify: string | null; ci: string | null };
 };
@@ -379,6 +434,8 @@ export type PrFacts = {
 export type PassFacts = {
   /** The earliest time the instance's diff re-read pace and the rate-limit pause allow the next re-read (ms). */
   rereadPaceAt: number;
+  /** PRs (`repo#number`) whose own fix-up lane jobs wait out a failure backoff: their branch update takes no place in the merge line (decide.ts lineHolds). The planner's pass only. */
+  laneBackoff?: ReadonlySet<string>;
 };
 
 // ---- facts and plans of an item's triage steps (issues and PRs) -----------------------------------------------------
@@ -416,12 +473,12 @@ export type ItemFacts = {
   /** The global pipeline switch. decideItem ignores it; gates() applies it to the pipeline's own writes. */
   pipelineOn: boolean;
   /** As on PrFacts. */
+  repoOn: boolean;
+  /** As on PrFacts. */
   tripped?: Partial<Record<"fixup" | "cifix" | "implement" | "merge", string>>;
   /** A live implementation of the issue (src/implement/types.ts LIVE_STATES), or the item is our own fix PR. */
   inFlight?: boolean;
   assignment: AssignFacts;
-  /** The repo's approvals for the writes below (decideItem does not apply them: gates() does). */
-  repoFacts: { labelsApproved: boolean; commentApproved: boolean };
   /** As on PrFacts. */
   workflow?: WorkflowFact | null;
   /** As on PrFacts. */
@@ -468,7 +525,11 @@ export type ItemFacts = {
   };
 
   /** A person's close of the item that the Act step carries out now (a `workflow_actions` row in `pending`), as that person. */
-  close: { id: number; by: string; weight: number; at: string } | null;
+  close: {
+    id: number; by: string; weight: number; at: string; /** A comment to the PR's author that the review asked for, which acts for the person the work acts for. */ auto?: true;
+    /** The row failed `failures` tries in a row (not GitHub-wide failures): it is tried again at `at` (ms), alone, while the step serves the repo's other rows. `ask`: an author ask. */
+    retry?: { at: number; failures: number; ask: boolean };
+  } | null;
 
   /** The open PR of an issue: one that closes or addresses it (`closes`), which holds it, else a person's PR that mentions it by number; null when there is none. */
   openPr: { number: number; closes: boolean } | null;
@@ -511,6 +572,8 @@ export type ItemFacts = {
       prOpen: boolean;
       /** AutoCraft starts the attempt's plan again itself after its workspace did not start (src/implement/start-retry.ts): the failures in a row, and when (ms) the next start is due. */
       startRetry?: { failures: number; dueAt: number };
+      /** AutoCraft goes on with the attempt itself after a stop of its own (src/implement/start-retry.ts): the retry's number, and when (ms) it is due. */
+      ownRetry?: { n: number; dueAt: number };
     } | null;
     /** Live implementations in the repo other than this issue's. */
     liveInRepo: number;

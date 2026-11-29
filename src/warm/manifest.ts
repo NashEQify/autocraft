@@ -6,7 +6,7 @@
 // manifest names every blob's sha256, so whatever is fetched is checked before it is kept.
 import { createHash, createPrivateKey, createPublicKey, sign, verify, type KeyObject } from "node:crypto";
 import { execFile } from "node:child_process";
-import { chmodSync, copyFileSync, createReadStream, createWriteStream, linkSync, lstatSync, mkdirSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, constants, copyFileSync, createReadStream, createWriteStream, linkSync, lstatSync, mkdirSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { chmod, lutimes } from "node:fs/promises";
 import { isAbsolute, join, posix } from "node:path";
 import { Transform } from "node:stream";
@@ -388,7 +388,8 @@ export function verifyLatest(l: Latest, keys: KeyObject[]): boolean {
 /** Returns a blob's compressed bytes. The caller caps how much it reads; apply checks size and hash after decompressing. */
 export type BlobSource = (sha256: string, size: number) => Promise<AsyncIterable<Uint8Array>>;
 /** `uid` and `gid` are the owner the agent wrote the previous tree as (default: this process's). */
-export type Previous = { manifest: Manifest; roots: Partial<Roots>; uid?: number; gid?: number };
+/** `copy`: take files from the previous tree as copies (a reflink where the file system has one), never as hard links. */
+export type Previous = { manifest: Manifest; roots: Partial<Roots>; uid?: number; gid?: number; copy?: boolean };
 
 /**
  * Whether a file of the previous tree is still as the agent left it: owned by the agent's uid and gid and not writable
@@ -400,8 +401,8 @@ export function reusableFile(st: { mode: bigint; uid: bigint; gid: bigint }, uid
   return (st.mode & 0o022n) === 0n && Number(st.uid) === uid && Number(st.gid) === gid;
 }
 
-/** `resumed`: files kept from an interrupted apply (ApplyOptions.resume). */
-export type ApplyStats = { files: number; dirs: number; symlinks: number; linked: number; copied: number; fetched: number; fetchedBytes: number; bytes: number; resumed: number };
+/** `resumed`: files kept from an interrupted apply (ApplyOptions.resume); `cloned`: files copied from a `copy` previous tree. */
+export type ApplyStats = { files: number; dirs: number; symlinks: number; linked: number; copied: number; cloned: number; fetched: number; fetchedBytes: number; bytes: number; resumed: number };
 
 /**
  * `pace` is awaited before each chunk of file content is written (fetched or copied, not hard-linked) with its size in
@@ -477,7 +478,7 @@ export async function applyManifest(full: Manifest, roots: Partial<Roots>, fetch
   const readable = (e: Entry): Entry => (e.type === "file" ? { ...e, mode: readableFileMode(e.mode) } : e.type === "dir" ? { ...e, mode: readableDirMode(e.mode) } : e);
   const m = { ...full, entries: full.entries.filter((e) => roots[rootOf(e.path)] !== undefined && !isCargoLock(e.path)).map(readable) };
   const abs = (rs: Partial<Roots>, p: string) => join(rs[rootOf(p)]!, p.slice(p.indexOf("/") + 1));
-  const stats: ApplyStats = { files: 0, dirs: 0, symlinks: 0, linked: 0, copied: 0, fetched: 0, fetchedBytes: 0, bytes: 0, resumed: 0 };
+  const stats: ApplyStats = { files: 0, dirs: 0, symlinks: 0, linked: 0, copied: 0, cloned: 0, fetched: 0, fetchedBytes: 0, bytes: 0, resumed: 0 };
   opts.onStats?.(stats);
   const prev = new Map<string, { abs: string; mtimeNs: bigint }[]>();
   if (opts.previous) {
@@ -519,7 +520,10 @@ export async function applyManifest(full: Manifest, roots: Partial<Roots>, fetch
   const groups = new Map<string, FileEntry[]>();
   for (const e of m.entries) if (e.type === "file") groups.get(e.sha256)?.push(e) ?? groups.set(e.sha256, [e]);
   const times: { abs: string; ns: bigint }[] = [];
-  /** Links `dest` to a previous file with the same content and mode whose mtime, on disk too, is near the entry's. */
+  /**
+   * Links `dest` to a previous file with the same content and mode whose mtime, on disk too, is near the entry's, or with
+   * `previous.copy` copies it (its own inode; the caller sets mode and mtime).
+   */
   const linkFromPrev = (e: FileEntry, dest: string): boolean => {
     for (const c of prev.get(`${e.sha256}:${e.mode}`) ?? []) {
       if (!near(c.mtimeNs, e.mtimeNs)) continue;
@@ -527,6 +531,10 @@ export async function applyManifest(full: Manifest, roots: Partial<Roots>, fetch
         const st = lstatSync(c.abs, { bigint: true });
         if (!st.isFile() || Number(st.size) !== e.size || !near(st.mtimeNs, e.mtimeNs) || readableFileMode(Number(st.mode & 0o777n)) !== e.mode) continue;
         if (!reusableFile(st, opts.previous!.uid ?? process.getuid!(), opts.previous!.gid ?? process.getgid!())) continue;
+        if (opts.previous!.copy) {
+          copyFileSync(c.abs, dest, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+          return true;
+        }
         // The shared inode may predate the normalization: make it readable for both versions.
         if ((Number(st.mode & 0o777n) & 0o444) !== 0o444) chmodSync(c.abs, e.mode);
         linkSync(c.abs, dest);
@@ -557,17 +565,21 @@ export async function applyManifest(full: Manifest, roots: Partial<Roots>, fetch
         stats.copied++;
         continue;
       }
-      if (linkFromPrev(e, dest)) {
+      const fromPrev = linkFromPrev(e, dest);
+      if (fromPrev && !opts.previous!.copy) {
         stats.linked++;
         local ??= e;
         continue;
       }
-      if (local && local.mode === e.mode && local.mtimeNs === e.mtimeNs) {
+      if (!fromPrev && local && local.mode === e.mode && local.mtimeNs === e.mtimeNs) {
         linkSync(abs(roots, local.path), dest);
         stats.copied++;
         continue;
       }
-      if (local) {
+      if (fromPrev) {
+        stats.cloned++;
+        local ??= e;
+      } else if (local) {
         await opts.pace?.(e.size);
         copyFileSync(abs(roots, local.path), dest);
         stats.copied++;

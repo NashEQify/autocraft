@@ -11,7 +11,7 @@
 // workspace crate rebuilds.
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, lutimesSync, linkSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, constants, copyFileSync, existsSync, lstatSync, lutimesSync, linkSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { slugOf } from "../owners.ts";
 import { CHANGED_FILE, COPY_MARK_FILE } from "../build/warm-mount.ts";
@@ -191,6 +191,25 @@ export function setExtMtimes(work: string): number {
   // After the files, so nothing changes a directory's mtime again; cargo's rerun-if-changed on a directory counts directory mtimes.
   for (const d of walkDirs(ext)) lutimesSync(join(ext, d), OLD_MTIME_SEC, OLD_MTIME_SEC);
   return files.length;
+}
+
+/**
+ * Whether `file` (in the node's warm store) reflinks into `dir` (the task's volume): one clone of a small file, removed at once.
+ * Null when there is nothing to probe with or the probe cannot write. The runner picks memory or the volume for warm targets by it
+ * (src/data/build/build-state.ts loadWarmReflink).
+ */
+export function probeReflink(file: string, dir: string): boolean | null {
+  const to = join(dir, `.warm-reflink-probe-${process.pid}`);
+  try {
+    if (!lstatSync(file, { throwIfNoEntry: false })?.isFile() || !isDir(dir)) return null;
+    copyFileSync(file, to, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE_FORCE);
+    return true;
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    return code === "EXDEV" || code === "EOPNOTSUPP" || code === "ENOTSUP" || code === "ENOSYS" || code === "EINVAL" ? false : null;
+  } finally {
+    rmSync(to, { force: true });
+  }
 }
 
 /** The summary of a failed cp: files the pod's uid cannot read get their own wording and count, so an operator sees why. */
@@ -455,7 +474,9 @@ export async function copyTree(from: string, to: string, opts: { journal?: strin
     if (rootMade) renameSync(root, to);
     for (const l of links) linkSync(join(to, l.first), join(to, l.path));
     // After everything is created in them: a later entry would change a dir's mtime, and a read-only dir is filled first.
-    await pool([...(rootFresh ? [""] : []), ...made.map((m) => m.rel)], COPY_PARALLEL, (r) => attrs(r ? join(from, r) : from, r ? join(to, r) : to));
+    // A root that existed may be a mount point the pod's user does not own (a memory-backed volume): its mode and times stay.
+    const ownRoot = rootMade || (rootFresh && lstatSync(to).uid === process.getuid!());
+    await pool([...(ownRoot ? [""] : []), ...made.map((m) => m.rel)], COPY_PARALLEL, (r) => attrs(r ? join(from, r) : from, r ? join(to, r) : to));
   } catch (e) {
     try {
       for (const p of added) removeTree(p);

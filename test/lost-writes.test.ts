@@ -11,6 +11,7 @@ import { Client, Transient } from "../src/mirror.ts";
 import { SCRATCH } from "./scratch.ts";
 import { failsBegin } from "./helpers/fails-begin.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { ownersOnly, putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "lost-writes-"));
@@ -32,6 +33,7 @@ function comments() {
 
 test("an ask at a new head is posted after the same ask at an earlier head lost its answer; at the same head it is found", async () => {
   const db = await connectDb(join(dir, "head.db"));
+  await putRepos(db, { name: "app" });
   const gh = comments();
   const ask = (head: string) => ghAskComment({ db, login: "conflict" }, gh.exec, "conflict-comment", { scope: "pr", action: { kind: "conflict", bucket: "ask" }, repo: "app", number: 3, head, as: "app" } as unknown as Guarded<"conflict">, note, "merge main", { head });
   gh.next = "lose";
@@ -43,6 +45,7 @@ test("an ask at a new head is posted after the same ask at an earlier head lost 
 
 test("a comment recorded as another write's is not taken for the one whose answer was lost", async () => {
   const db = await connectDb(join(dir, "taken.db"));
+  await putRepos(db, { name: "app" });
   const gh = comments();
   const g = { scope: "item", action: { kind: "act" }, repo: "app", number: 3, as: "app" } as unknown as GuardedItem;
   const reply = (comment: number) => ghComment({ db, login: "op" }, g, gh.exec, "github-command-reply", { repo: "app", number: 3, pr: true }, note, "Done.", { comment });
@@ -61,6 +64,7 @@ test("a comment recorded as another write's is not taken for the one whose answe
 });
 
 test("a lost issue is found by its title or body under our own name, reading no further than the time of the try", async () => {
+  ownersOnly({ app: "storytold" });
   const day = (d: number) => new Date(Date.UTC(2026, 0, d)).toISOString();
   const issue = (number: number, title: string, body: string, by: string, at: string) => ({ number, url: `https://github.com/storytold/app/issues/${number}`, title, body, by, at, pr: false });
   let pages = 0;
@@ -80,8 +84,10 @@ test("a create whose audit row could not be finished may have made the issue; on
   const create = async (exec: Parameters<typeof createIssue>[2], db: Awaited<ReturnType<typeof connectDb>>) =>
     await createIssue({ db, login: "x" }, g, exec, { repo: "app", target: "app#3", title: "t", body: "b" }, note).then(() => null, (e: IssueError) => ({ clear: e.clear, later: e.later }));
   const gone = await connectDb(join(dir, "gone.db"));
+  await putRepos(gone, { name: "app" });
   assert.deepEqual(await create(async () => { await gone.close(); return { code: 0, stdout: "https://github.com/storytold/app/issues/4\n", stderr: "" }; }, gone), { clear: false, later: false });
   const db = await connectDb(join(dir, "limit.db"));
+  await putRepos(db, { name: "app" });
   assert.deepEqual(await create(async () => ({ code: 1, stdout: "", stderr: "GraphQL: API rate limit already exceeded for user ID 1." }), db), { clear: true, later: true });
 });
 
@@ -91,6 +97,7 @@ test("a create that failed before its request sent nothing, unless an earlier tr
   const create = async (db: Awaited<ReturnType<typeof connectDb>>, exec: Parameters<typeof createIssue>[2] = async () => { creates++; return { code: 1, stdout: "", stderr: "timeout" }; }) =>
     await createIssue({ db, login: "x" }, g, exec, { repo: "app", target: "app#3", title: "t", body: "b" }, note).then(() => null, (e: IssueError) => [e.clear, e.later, e.unsent, e.unsettled]);
   const db = await connectDb(join(dir, "before.db"));
+  await putRepos(db, { name: "app" });
   assert.deepEqual([await create(failsBegin(db)), creates], [[true, true, true, false], 0]);
   assert.deepEqual([await create(db), creates], [[false, false, false, false], 1], "this request went out");
   assert.deepEqual([await create(db, async () => { throw new Error("no network"); }), creates], [[false, false, false, true], 1], "GitHub cannot be read for the lost try");

@@ -254,6 +254,8 @@ export type TaskBundle = {
   /** Wall-clock limit for the whole harness run: the call's own, or the lease's when cut to the claim's login room. */
   timeoutSeconds: number;
   maxTurns: number | null;
+  /** The task budget of a call retried after it used every turn (src/remote/turn-limit.ts), in place of its prompt's; the `claude` hints carry it as they would the prompt's. */
+  taskBudget?: number;
   /** The text sent on stdin. */
   stdin: string;
   /** The system prompt for a call without a sandbox; null when the harness's own system prompt is kept. */
@@ -319,6 +321,7 @@ export const toolContent = (r: { text: string; images?: readonly { data: string;
 export type Release = {
   /** Why the helper gives the lease back, shown on the call. */ reason: string;
   /** Setting up the call's files or slot failed on the helper (a fetch, git, disk): the same login may take the call again after SETUP_RETRY_MS instead of RELEASE_SKIP_MS (src/remote/calls.ts). */ setup?: boolean;
+  /** The helper process is stopping (a signal, a restart): the call goes back with no skip of its login, so any of that login's runners may take it again at once; helpers from 1.5.5. */ stopped?: boolean;
 };
 
 /** The machine a Task Runner runs on, as Node's `os.hostname()`, `process.platform` and `process.arch` give it. */

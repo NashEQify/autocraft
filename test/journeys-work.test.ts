@@ -1,5 +1,6 @@
 // Journeys: a PR or issue goes through the real planner pass, the real executors and the real guard, with GitHub and the
 // models faked (test/world-db.ts). Each test asserts outcomes: rows in the database and the writes that reached GitHub.
+import { setRepoSwitches } from "../src/data/control/index.ts";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { describe, test } from "node:test";
@@ -197,10 +198,10 @@ describe("CI fix journey", () => {
   });
 });
 
-describe("a repo with no step approvals", () => {
-  /** No approvals; `mira` and the operator may act. The Task Runner takes every call. */
+describe("a repo whose automatic work is off", () => {
+  /** The repo is off; `mira` and the operator may act. The Task Runner takes every call. */
   const unapproved = async (): Promise<World> => {
-    const w = keep(await (await (await world()).repo(["merge", "push", "comment", "ci", "fixissue"])).acting("mira", OPERATOR));
+    const w = keep(await (await (await world()).repo(false)).acting("mira", OPERATOR));
     await reportingTaskRunner(w.db);
     return w;
   };
@@ -220,15 +221,15 @@ describe("a repo with no step approvals", () => {
 
   test("a merge a person started runs as them; a PR nobody started is left alone, also when the same job works the repo", async () => {
     const w = await unapproved();
-    // #1 nobody started: ready by the rule. #2 is started.
+    // #1 nobody started: out of scope, though ready by the rule were the repo on. #2 is started.
     for (const n of [1, 2]) await (await (await (await w.pr(n)).review(n)).verified(n)).premerge(n, "clean");
-    assert.equal((await w.prPlan(1)).state, "ready");
+    assert.equal((await w.prPlan(1)).state, "out-of-scope");
     assert.deepEqual(await jobs(w, "merge"), []);
     await say(w, "merge", 2);
     assert.deepEqual(await actions(w, 2), ["merge"]);
     assert.deepEqual(await jobs(w, "merge"), ["merge"]);
     const lane: LaneDeps = { vault: { userToken: async () => ({ ok: true, access: "token" }) }, permission: async () => "write" };
-    const s = await runSingles(w.db, { repo: "app", by: "pipeline" }, quiet, { ...w.gh.mergeDeps(), lane }, async () => ({ ok: true, text: DIFF }));
+    const s = await runSingles(w.db, { repo: "app", by: "pipeline" }, quiet, { ...w.gh.mergeDeps(), lane });
     assert.deepEqual(s?.merged, ["app#2"]);
     assert.deepEqual(w.gh.writesOf("merge").map((x) => x.number), [2]);
     assert.deepEqual(await jobs(w, "merge"), []);
@@ -237,7 +238,7 @@ describe("a repo with no step approvals", () => {
   test("the checks of a merge a person started are read again while its CI runs; a PR nobody started is not polled", async () => {
     const w = await unapproved();
     await (await w.pr(1, { ci: "pending" })).review(1);
-    assert.equal((await w.prPlan(1)).state, "waiting-ci");
+    assert.equal((await w.prPlan(1)).state, "out-of-scope");
     assert.deepEqual(await jobs(w, "merge"), []);
     await say(w, "merge", 1);
     assert.equal((await w.prPlan(1)).state, "waiting-ci");
@@ -280,7 +281,7 @@ describe("a repo with no step approvals", () => {
     await (await w.pr(1, { ci: "failure" })).review(1);
     await (await w.pr(2, { head: git.head, ci: "failure" })).review(2);
     assert.deepEqual(await jobs(w, "cifix"), []);
-    assert.deepEqual([(await w.prPlan(1)).wait, (await w.prPlan(1)).waitKind], ["push approval for the repo", "person"]);
+    assert.deepEqual([(await w.prPlan(1)).wait, (await w.prPlan(1)).waitKind], ["a maintainer to start it, or automatic work to be switched on for the repo", "person"]);
     await say(w, "merge", 2);
     assert.deepEqual(await actions(w, 2), ["cifix:work"]);
     assert.deepEqual(await jobs(w, "cifix"), ["cifix"]);
@@ -319,7 +320,7 @@ describe("a repo with no step approvals", () => {
     await checkRequest(w.db, found[0]!.step, found[0]!.params);
     const grant = async (n: number) => await guardItem(w.db, { repo: "app", number: n }, { kind: "implement", bucket: "plan" }, "pipeline");
     assert.ok(!("refused" in await grant(5)));
-    assert.match((await grant(4) as { refused: string }).refused, /issue is not queued/);
+    assert.match((await grant(4) as { refused: string }).refused, /outside the pipeline's scope/);
     const repoGrant = async (n: number) => await guardRepo(w.db, "app", "fix-issue", "pipeline", undefined, { members: [await implementMay(w.db, "app", n)] });
     assert.ok(!("refused" in await repoGrant(5)));
     assert.ok("refused" in await repoGrant(4));
@@ -353,13 +354,15 @@ describe("a repo with no step approvals", () => {
 
   test("a repo whose fix-up selection fails leaves the lane to the others", async () => {
     const w = await unapproved();
+    // PR 2 has no workflow of its own, so its fix-up request is in scope only where automatic work is on.
+    await setRepoSwitches(w.db, [{ repo: "app", on: true }], OPERATOR);
     await w.db.run(w.db.k.insertInto("tracked_repos").values({ name: "bad", added_by: OPERATOR, added_at: T1, pipeline: 1 }));
     await (await w.pr(2)).review(2, { verdict: "take-fix" });
     await w.fixup(2, false);
     const ctx = await planCtx(w.db);
     assert.deepEqual(await actions(w, 2), ["fixup:fix:operator"]);
     const good = ctx.plans!.prs.find((p) => p.facts.number === 2)!;
-    ctx.plans!.prs.push({ facts: { ...good.facts, repo: "bad", review: null, may: { ...good.facts.may!, repoPush: { by: OPERATOR, at: T1 } } }, plan: { ...good.plan, repo: "bad", actions: [{ kind: "fixup", head: good.plan.head, params: { bucket: "fix", source: "review" } }] } });
+    ctx.plans!.prs.push({ facts: { ...good.facts, repo: "bad", review: null, may: { ...good.facts.may!, repoOn: { by: OPERATOR, at: T1 } } }, plan: { ...good.plan, repo: "bad", actions: [{ kind: "fixup", head: good.plan.head, params: { bucket: "fix", source: "review" } }] } });
     ctx.tracked = ["bad", "app"];
     assert.deepEqual((await LANES.find((l) => l.name === "fixup")!.detect(w.db, ctx)).map((c) => c.params.repo), ["app"]);
     assert.match(ctx.notes!.fixup ?? "", /bad/);

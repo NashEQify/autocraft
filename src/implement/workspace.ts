@@ -5,7 +5,7 @@
 import type { Db } from "../db/index.ts";
 import { addSession, patchSessions } from "../data/build/index.ts";
 import { loadRepos } from "../data/mirror/index.ts";
-import { finishRun } from "../agents/runs.ts";
+import { finishCallRun } from "../agents/runs.ts";
 import { assertFence } from "../db/fence.ts";
 import { listEnvs } from "../build/envs.ts";
 import { guardedApi, inClusterApi } from "../build/kube-api.ts";
@@ -48,9 +48,12 @@ export async function mainHeadOf(db: Db, repo: string): Promise<string | null> {
   }
 }
 
-/** The kubernetes environment implementations run in: the one enabled kubernetes environment that is no warm producer. */
+/**
+ * The kubernetes environment implementations and PR fix sessions run in: the one enabled kubernetes environment that is neither a
+ * warm producer nor confidential (contributor code never runs where private security fixes do).
+ */
 export async function implementEnv(db: Db): Promise<string> {
-  const k = (await listEnvs(db)).filter((e) => e.kind === "kubernetes" && e.enabled && !e.settings?.warmWriter);
+  const k = (await listEnvs(db)).filter((e) => e.kind === "kubernetes" && e.enabled && !e.confidential && !e.settings?.warmWriter);
   if (k.length !== 1) throw new WorkspaceUnavailable(k.length ? `${k.length} kubernetes environments are enabled; implementations need exactly one` : "no kubernetes environment is enabled");
   return k[0]!.id;
 }
@@ -128,11 +131,8 @@ export async function runBoundCall(ctx: StepContext, r: BoundCall): Promise<Call
     await end("failed", `the model call ended: ${(e as Error).message}`);
     throw e;
   }
+  await finishCallRun(db, outcome);
   if (outcome.state === "done") {
-    if (outcome.runId !== null) {
-      const u = outcome.usage;
-      await finishRun(db, outcome.runId, { state: "done", tokens: { input: u.input, output: u.output, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite }, costUsd: outcome.costUsd, summary: outcome.turns !== null ? `answered in ${outcome.turns} turns` : "answered", output: outcome.text });
-    }
     await end("done", `done${outcome.turns !== null ? ` in ${outcome.turns} turns` : ""}${outcome.costUsd !== null ? `, $${outcome.costUsd.toFixed(2)}` : ""}`);
   } else if (outcome.state === "failed") {
     await end("failed", `failed: ${cleanOutput(Buffer.from(outcome.error)).replace(/\s+/g, " ").slice(0, 200)}`);

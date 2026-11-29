@@ -5,7 +5,7 @@ import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import { MAX_RESUMES, MAX_TOTAL_RESUMES } from "../../runner/resuming.ts";
 import { drainJobItems } from "./items.ts";
-import { nowIso } from "./sql.ts";
+import { nowIso, numberOf } from "./sql.ts";
 import type { JobFlags, JobPatch, JobPulse, JobResult, PulseRow } from "./types.ts";
 
 const PIPELINE_USER = "pipeline";
@@ -24,6 +24,49 @@ export async function markCancelQueued(db: Db, where: { ids?: number[]; pipeline
     .returning(["id", "resumes", "step"]));
 }
 
+/**
+ * Ends queued jobs that never started (`resumes` 0), each with its reason as the summary; a job that started or resumed meanwhile is
+ * untouched. One statement per 500 rows.
+ */
+export const markEndedUnstarted = (db: Db, rows: { id: number; reason: string }[], by: string): Promise<{ id: number; step: string }[]> => endQueued(db, rows, by, true);
+
+/**
+ * Ends queued jobs whatever their `resumes`, like markEndedUnstarted; a job that started meanwhile is untouched. The caller drops the
+ * remote calls an earlier run of a resumed one left (runner/lifecycle.ts dropJobCalls).
+ */
+export const markEndedQueued = (db: Db, rows: { id: number; reason: string }[], by: string): Promise<{ id: number; step: string }[]> => endQueued(db, rows, by, false);
+
+async function endQueued(db: Db, rows: { id: number; reason: string }[], by: string, unstarted: boolean): Promise<{ id: number; step: string }[]> {
+  if (!rows.length) return [];
+  const q = queryDb(db);
+  const t = nowIso();
+  const out: { id: number; step: string }[] = [];
+  for (const part of kx.batches(rows)) {
+    out.push(...await q.all(q.k.updateTable("jobs").set({ state: "cancelled", ended_at: t, cancel_requested_at: t, cancel_requested_by: by, summary: kx.caseOf("id", part.map((r) => [r.id, r.reason] as const)) })
+      .where(kx.inList(q, "id", part.map((r) => r.id), "bigint")).where("state", "=", "queued").$if(unstarted, (b) => b.where("resumes", "=", 0))
+      .returning(["id", "step"])));
+  }
+  return out;
+}
+
+/** The LIKE pattern of the summary of a job `by` ended before it ran because its item has no work of its step due (src/runner/autopilot.ts). */
+export const NOT_DUE_END_LIKE = "Ended before it % no longer due";
+
+/**
+ * Whether `by` already ended a job older than `before` of `step` for the item, at `head` when one is given, because its item had no
+ * work of the step due: the planner ends such a job once per step, item and head, and leaves a later one queued.
+ */
+export async function endedNotDueBefore(db: Db, w: { step: string; repo: string; number: number; head: string | null; before: number }, by: string): Promise<boolean> {
+  const q = queryDb(db);
+  const head = w.head;
+  const row = await q.get(q.k.selectFrom("jobs").select("id")
+    .where("step", "=", w.step).where("repo", "=", w.repo).where((eb) => eb(numberOf(db), "=", w.number)).where("id", "<", w.before)
+    .where("state", "=", "cancelled").where("cancel_requested_by", "=", by).where("summary", "like", `${NOT_DUE_END_LIKE}%`)
+    .$if(head !== null, (b) => b.where((eb) => eb(kx.jsonText(db, "params", "$.head"), "=", head!)))
+    .limit(1));
+  return !!row;
+}
+
 /** The running branch; `coalesce` keeps the first requester. */
 export async function markCancelRequested(db: Db, ids: number[], by: string): Promise<number> {
   if (!ids.length) return 0;
@@ -34,9 +77,17 @@ export async function markCancelRequested(db: Db, ids: number[], by: string): Pr
     .where(kx.inList(db, "id", ids, "bigint")).where("state", "=", "running"))).changes;
 }
 
+/** The job in the enclosing `jobs` statement only waits for a Task Runner: it has a queued remote call and none leased (running). */
+const waitingForTaker = (eb: kx.AnyEb) => {
+  const t = kx.schemaEb(eb);
+  const calls = (state: string[]) => t.selectFrom("main.remote_calls as rc").select(eb.lit(1).as("one")).where("rc.job_id", "=", kx.ref<number>("jobs.id")).where("rc.state", "in", state);
+  return eb.and([eb.exists(calls(["queued"])), eb.not(eb.exists(calls(["leased"])))]);
+};
+
 /**
  * The guarded update of `resumeJob` over many ids: a running job without a cancel request, resumed fewer than
- * MAX_TOTAL_RESUMES times (a crash resume fewer than MAX_RESUMES), not a command-line run and not stopped at its deadline
+ * MAX_TOTAL_RESUMES times (a graceful resume of a job that only waits for a Task Runner to take a queued call is not
+ * limited; a crash resume fewer than MAX_RESUMES), not a command-line run and not stopped at its deadline
  * goes back to the queue. Ids missing from the result did not resume.
  */
 export async function markResumed(db: Db, rows: { id: number; kind: "graceful" | "crash" }[]): Promise<{ id: number; resumes: number; crash_resumes: number; log_path: string | null }[]> {
@@ -44,7 +95,8 @@ export async function markResumed(db: Db, rows: { id: number; kind: "graceful" |
   const q = queryDb(db);
   const one = async (ids: number[], crash: boolean) => await q.all(q.k.updateTable("jobs")
     .set((eb) => ({ state: "queued", resumes: eb("resumes", "+", 1), crash_resumes: crash ? eb("crash_resumes", "+", 1) : eb.ref("crash_resumes"), started_at: null, ended_at: null, pid: null, progress: null, error: null }))
-    .where(kx.inList(db, "id", ids, "bigint")).where("state", "=", "running").where("cancel_requested_at", "is", null).where("resumes", "<", MAX_TOTAL_RESUMES)
+    .where(kx.inList(db, "id", ids, "bigint")).where("state", "=", "running").where("cancel_requested_at", "is", null)
+    .where((eb) => crash ? eb("resumes", "<", MAX_TOTAL_RESUMES) : eb.or([eb("resumes", "<", MAX_TOTAL_RESUMES), waitingForTaker(eb)]))
     .$if(crash, (b) => b.where("crash_resumes", "<", MAX_RESUMES)).where("requested_by", "<>", "cli")
     .where((eb) => eb.or([eb("error", "is", null), eb.and([eb.not(kx.like(db, "error", eb.val("stopped: ran past %"))), eb.not(kx.like(db, "error", eb.val("stopped: no progress for %")))])]))
     .returning(["id", "resumes", "crash_resumes", "log_path"]));

@@ -9,6 +9,7 @@ import { publicStats, publicStatus } from "../src/public/status.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { cols } from "../src/db/kx.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "discord-links-"));
@@ -45,7 +46,7 @@ describe("link codes", () => {
 describe("public status", async () => {
   const item = (repo: string, number: number, title: string, url: string) => db.run(db.k.insertInto("items").values({ repo, number, kind: "pr", state: "OPEN", title, url, created_at: "2026-11-01T00:00:00Z", labels: "[]" }));
   const plan = (repo: string, number: number, state: string, view: string) => db.run(db.k.insertInto("item_plans").values({ repo, number, kind: "pr", state, actions: "[]", reasons: "[]", view, planned_at: "x" }));
-  await db.run(db.k.insertInto("repos").values([{ name: "openrepo", visibility: "PUBLIC" }, { name: "secret", visibility: "PRIVATE" }]));
+  await putRepos(db, [{ name: "openrepo", visibility: "PUBLIC" }, { name: "secret", visibility: "PRIVATE" }]);
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "openrepo" }, { name: "secret" }]));
   const queued = JSON.stringify({ gh: "OPEN", queue: {} });
   await item("openrepo", 1, "First", "https://github.com/o/openrepo/pull/1");

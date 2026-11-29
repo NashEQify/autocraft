@@ -5,7 +5,7 @@
 // while Jev is unavailable (src/agents/jev.ts). The reach is
 // recomputed from the mirror's reach signals on every pass, without a model.
 import { takersFirst } from "../agents/call.ts";
-import { keptIsCurrent, runTiered } from "../agents/step.ts";
+import { keptWaitsForHaiku, runTiered } from "../agents/step.ts";
 import { PRIORITY, type JevImpact } from "../agents/steps.ts";
 import { type Item, refOf } from "../classify/parse.ts";
 import { fillEmbedHashes } from "../itemhash.ts";
@@ -29,21 +29,22 @@ async function dueItems(db: Db, by: By): Promise<Due[]> {
   return (await itemsOf(db, planned.map((p) => p.facts))).map(({ classHash: _, ...item }, i) => ({ ...item, hash: planned[i]!.facts.embedHash }));
 }
 
-/** The last answer of `waitsForHaiku` per item: it holds while the item's text and the kept Jev answer stay the same. */
+/** The last answer of `waitsForHaiku` per item: it holds while the item's text and the kept Jev answer (request hash and answer) stay the same. */
 const waitMemo = new Map<string, { text: string; kept: string; waits: boolean }>();
 
 /**
- * The items (refs) due for rating whose Jev answer at their current text is kept because Haiku, which decides them, had no Task Runner: a pass
+ * The items (refs) due for rating whose unsure Jev answer at their current text is kept because Haiku, which decides them, had no Task Runner: a pass
  * without one rates none of them, whether Jev may be called or not.
  */
 export async function waitsForHaiku(db: Db, due: readonly PlannedItem[]): Promise<Set<string>> {
   const byRef = new Map(due.map((p) => [`${p.facts.repo}#${p.facts.number}`, p.facts]));
   const kept = await loadUnsure(db, PRIORITY.jev.id, [...byRef.keys()]);
-  const known = (ref: string): boolean => { const m = waitMemo.get(ref); return !!m && m.text === byRef.get(ref)!.embedHash && m.kept === kept.get(ref)!.hash; };
+  const keyOf = (ref: string): string => { const k = kept.get(ref)!; return `${k.hash} ${k.answer}`; };
+  const known = (ref: string): boolean => { const m = waitMemo.get(ref); return !!m && m.text === byRef.get(ref)!.embedHash && m.kept === keyOf(ref); };
   const unread = [...kept.keys()].filter((ref) => !known(ref)).map((ref) => byRef.get(ref)!);
   for (const { classHash: _, ...item } of await itemsOf(db, unread)) {
-    const ref = refOf(item), hash = kept.get(ref)!.hash;
-    waitMemo.set(ref, { text: byRef.get(ref)!.embedHash, kept: hash, waits: await keptIsCurrent(db, PRIORITY, item, hash, undefined) });
+    const ref = refOf(item);
+    waitMemo.set(ref, { text: byRef.get(ref)!.embedHash, kept: keyOf(ref), waits: await keptWaitsForHaiku(db, PRIORITY, item, kept.get(ref)!, undefined) });
   }
   for (const ref of waitMemo.keys()) if (!kept.has(ref)) waitMemo.delete(ref);
   return new Set([...kept.keys()].filter((ref) => waitMemo.get(ref)!.waits));

@@ -3,7 +3,7 @@
 // an edit. The line comes from the public status layer (src/public/status.ts), so it never carries hold reasons or review
 // text; a security fix gets the same line as any PR. Places in the queue past QUEUE_EXACT show as one bucket, so a merge
 // or a new batch edits only the PRs near the front. Writes go through src/github/write.ts as bulk writes (half the pacing
-// budget), under the repo's PR status switch (src/prstatus/approval.ts) and the step's daily limit. The comment of an item a person
+// budget), in a repo whose switch is on and under the step's daily limit. The comment of an item a person
 // started or approved needs no switch: their start is its approval (src/core/gates.ts showsWorkFor), under the app identity. No timer: the planner
 // queues the step when a PR's line differs from the one posted; a PR whose writes keep failing waits out a backoff.
 //
@@ -14,7 +14,7 @@
 // before anyone started it has no steps, and its comment says so once nobody holds it any more.
 import { commentStatuses, type PublicStatus, type PublicStep } from "../public/status.ts";
 import { guardRepo } from "../core/guard.ts";
-import type { By } from "../core/gates.ts";
+import { personStartedWorkflow, type By } from "../core/gates.ts";
 import { ghComment, ghEditComment, WritePacedError, type Writer } from "../github/write.ts";
 import { mentionName, shownMention } from "../github/slugs.ts";
 import { appSlug, githubIdentity, ownLoginTest, plainLogin } from "../github/identity.ts";
@@ -33,7 +33,7 @@ import { loadStatusExtras, loadStatusInputs } from "../data/views/prStatus.ts";
 import { attributionLines, currentStep, listText, queueLine, recommendationLine, stateLine, stepLines, workflowSteps, type Progress } from "../workflow/status.ts";
 import { openQuestion } from "../workflow/asked.ts";
 import { heldWork, type ItemWorkflow, type PlanPart } from "../workflow/types.ts";
-import { legWaits } from "../workflow/waits.ts";
+import { legWaits, queued } from "../workflow/waits.ts";
 import { answerHow, givenUp, PING_TRIES, pingable, pingBody, pingDue, PRODUCED_MS, type Ping } from "./ping.ts";
 
 export const ACTOR = "pr-status";
@@ -167,18 +167,27 @@ const isWorkflowText = (line: string | null | undefined): boolean => !!line?.inc
 export const WAIT_FLIP_MS = 60 * 60_000;
 
 /**
- * Whether two comment texts differ only in their head line flipping between "Running: <step>" and "Waiting for a Task Runner": a
- * step that waits for a Task Runner is claimable for a moment each time the runner reports, which flips the line without any change
- * an editor of the comment needs to see. A head line that names a person's Task Runner, which comments already on GitHub may carry,
- * is never such a flip, so the next edit takes the name out.
+ * Whether two comment texts differ only in their head line flipping between "Running: <step>" and "Waiting for a Task Runner" or
+ * "Queued: <step>…" (src/workflow/waits.ts queued): a step that waits for a Task Runner is claimable for a moment each time the runner
+ * reports, and each job of the item starts from the queue, which flips the line without any change an editor of the comment needs to
+ * see. A head line that names a person's Task Runner, which comments already on GitHub may carry, is never such a flip, so the next
+ * edit takes the name out.
  */
 export function onlyWaitFlip(prev: string, line: string): boolean {
   const split = (s: string): [string, string] => { const i = s.indexOf("\n\n"); return i < 0 ? [s, ""] : [s.slice(0, i), s.slice(i)]; };
   const [a, rest] = split(prev), [b, rest2] = split(line);
   const running = (h: string) => h.startsWith("**Running: ");
-  const waiting = (h: string) => h === `**${t("Waiting for a Task Runner")}**`;
+  const waiting = (h: string) => h === `**${t("Waiting for a Task Runner")}**` || h.startsWith(`**${queued("")}`);
   return rest === rest2 && a !== b && ((running(a) && waiting(b)) || (waiting(a) && running(b)));
 }
+
+/** A comment text with its place in the merge line replaced by a fixed mark: the place moves with every PR that enters or leaves the line. */
+export const withoutPosition = (s: string): string => s.replace(/#\d+ in line|next in line|\d+ or more (?:PRs|items) ahead/gi, "<place>");
+
+/** How long a posted place in line stays unedited while only the place changes. */
+export const POSITION_STALE_MS = 60 * 60_000;
+/** Whether the text says its item is next in the merge line. */
+export const isNext = (s: string): boolean => /next in line|#1 in line/i.test(s);
 
 const parseSteps = (s: string): HistoryStep[] => {
   try {
@@ -198,9 +207,9 @@ const retryAt = (failures: number, now: number): string =>
 
 /**
  * The PRs of each of `repos` whose comment is due: an open PR in the pipeline's scope past triage with no comment yet, or a PR
- * whose posted line differs from its line now. Out of scope (the repo's Pipeline off, a person ended the item) a posted
+ * whose posted line differs from its line now. Out of scope (the repo off, a person ended the item) a posted
  * comment still gets its Merged or Closed edit, and that of an item whose hold left nothing to go on with says it is not held any more. Batch PRs get none; a PR waiting out a failure backoff is left out; a member
- * of a batch whose PR has not opened yet keeps its line. `approved`: the repos with the PR status switch on (all of `repos` when absent);
+ * of a batch whose PR has not opened yet keeps its line. `approved`: the repos that are on (all of `repos` when absent);
  * in the others only the items a person started or approved get their comment, under the app identity.
  */
 export async function statusDueIn(db: Db, repos: readonly string[], now: number = Date.now(), approved?: ReadonlySet<string>): Promise<Map<string, Due[]>> {
@@ -257,7 +266,8 @@ export async function statusDueIn(db: Db, repos: readonly string[], now: number 
     const first = facts.workflow ? !ended : !NO_FIRST_POST.has(status.step);
     const by = commander(w);
     const flip = prev?.line != null && prev.line !== line && onlyWaitFlip(prev.line, line) && Date.parse(prev.updated_at) > now - WAIT_FLIP_MS;
-    const edit = !flip && (prev?.line != null ? prev.line !== line : first);
+    // A change of the place in line alone edits only when the item becomes next in line or the last edit is over an hour old; an edit for another reason carries the current place.
+    const edit = !flip && (prev?.line != null ? (prev.line !== line && (withoutPosition(prev.line) !== withoutPosition(line) || (isNext(line) && !isNext(prev.line)) || Date.parse(prev.updated_at) <= now - POSITION_STALE_MS)) : first);
     // A question shown in the comment pings its asked people once; on an implementation's PR, not again after its issue (ping.ts).
     const wf = facts.workflow && !ended && !facts.workflow.quiet && facts.workflow.implementation === undefined ? facts.workflow.wf : null;
     const ping = wf ? pingDue(wf, [prev?.pinged, wf.number !== n ? prevOf.get(`${repo}#${wf.number}`)?.pinged : null]) : null;
@@ -269,6 +279,12 @@ export async function statusDueIn(db: Db, repos: readonly string[], now: number 
 }
 
 export const statusDue = async (db: Db, repo: string, now: number = Date.now(), approved?: ReadonlySet<string>): Promise<Due[]> => (await statusDueIn(db, [repo], now, approved)).get(repo) ?? [];
+
+/** Whether the due comment is of an item a person started or approved: under the step's daily limit these are written first. */
+export const personStarted = (d: Pick<Due, "facts">): boolean => !!d.facts.workflow && personStartedWorkflow(d.facts.workflow.wf);
+
+/** The due comments in the order a job writes them: those of items a person started or approved first, each group in its own order. */
+export const statusOrder = (due: readonly Due[]): Due[] => [...due.filter(personStarted), ...due.filter((d) => !personStarted(d))];
 
 /** The earliest end of a failure backoff of each repo's comments after `now`. */
 export async function statusRetriesAt(db: Db, repos: readonly string[], now: number = Date.now()): Promise<Map<string, number>> {
@@ -351,7 +367,7 @@ export async function runPrStatus(db: Db, p: PrStatusParams): Promise<PrStatusRe
     const base = (p.base === undefined ? envVar("BASE_URL") ?? null : p.base)?.replace(/\/+$/, "") || null;
     const me = await writerLogin(db), ours = await ownLoginTest(db, p.repo), slug = shownMention(appSlug(), await mentionName(db));
     const said = await loadLatestSaid(db, [...new Set(due.flatMap((d) => (d.ping ? [d.ping.workflowId] : [])))]);
-    for (const d of due.slice(0, Math.max(0, p.limit))) {
+    for (const d of statusOrder(due).slice(0, Math.max(0, p.limit))) {
       const ref = `${p.repo}#${d.number}`, at = now().toISOString();
       const issue = d.facts.status.kind === "issue";
       const history = withStep(d.prev ? parseSteps(d.prev.steps) : [], WORDS[d.facts.status.step], at);

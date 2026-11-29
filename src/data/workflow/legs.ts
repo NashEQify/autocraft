@@ -15,8 +15,26 @@ import { goOnAt, LIVE_STATES, saidAt } from "./fragments.ts";
 import type { Entry, FixupRequest, FixupRequestMove, LegContext, LegMove, LegMoved, LegPass, NewFixupRequest, NewLeg, Preapproval, RefKey, WorkflowState } from "./types.ts";
 
 const ACTIVE_LEGS = ["fixup", "review", "ci", "queued"];
+/** The `reason_params` keys of a parked leg: the state it was parked from, and its `updated_at` then. */
+export const PARKED_FROM = "parkedFrom";
+export const PARKED_AT = "parkedAt";
+/** The `reason_params` key of a leg a blocker cancelled for good: the approval no longer applies, so nothing resumes it. */
+export const LEG_FINAL = "final";
+
+/**
+ * A parked leg as it stood when it was parked, for the planner's facts (data/workflow/rows.ts): its state and time then. Null for a leg that
+ * is not parked, or one parked without them.
+ */
+export function asParkedFrom<T extends Pick<Preapproval, "state" | "updated_at" | "reason_params">>(l: T): T | null {
+  if (l.state !== "parked" || !l.reason_params) return null;
+  let p: Record<string, unknown>;
+  try { p = JSON.parse(l.reason_params) as Record<string, unknown>; } catch { return null; }
+  const from = p[PARKED_FROM], at = p[PARKED_AT];
+  return typeof from === "string" && ACTIVE_LEGS.includes(from) && typeof at === "string" ? { ...l, state: from as Preapproval["state"], updated_at: at } : null;
+}
+
 /** A leg in one of these states no longer works its request. */
-const LEG_ENDS = ["cancelled", "failed", "merged"];
+const LEG_ENDS = ["cancelled", "failed", "merged", "parked"];
 const ACTOR = "pipeline";
 
 const refKey = (repo: string, number: number): RefKey => `${repo}#${number}`;
@@ -182,6 +200,46 @@ export async function addLegs(db: Db, rows: NewLeg[]): Promise<Map<string, numbe
   });
 }
 
+/** Cancels the parked legs of the PRs (their approval ended with the work: a person ended it, or the PR closed or merged). Audited as `preapproval`. */
+export async function endParkedLegs(db: Db, refs: { repo: string; number: number }[], by: string, reason: string, code: NonNullable<LegMove["code"]>): Promise<number> {
+  if (!refs.length) return 0;
+  const legs = [...(await loadLegs(db, refs)).values()].flat().filter((l) => l.state === "parked");
+  return (await moveLegs(db, legs.map((l) => ({ id: l.id, from: "parked", to: "cancelled", reason, code, by, via: "workflow" })))).length;
+}
+
+/** Cancels the parked legs of the workflows (an issue's implementation PRs among them), as endParkedLegs does for PRs. */
+export async function endParkedWorkflowLegs(db: Db, workflowIds: number[], by: string, reason: string, code: NonNullable<LegMove["code"]>): Promise<number> {
+  if (!workflowIds.length) return 0;
+  const q = queryDb(db);
+  const rows = await q.all((q.k as any).selectFrom("main.preapprovals").select(["id"]).where("state", "=", "parked").where(kx.inList(db, "workflow_id", workflowIds, "bigint"))) as { id: number }[];
+  return (await moveLegs(db, rows.map((r) => ({ id: num(r.id), from: "parked", to: "cancelled", reason, code, by, via: "workflow" })))).length;
+}
+
+/**
+ * Resumes a merge leg that stopped while its workflow went on (parked at a blocker, or ended by a stop of its own or an author's push that the
+ * workflow got past): the same row starts over in `review` at `head`, as a new leg would (addLegs), with the approval it was given. Applies only
+ * while the leg is still in `from` and the PR has no other active leg (the partial unique index). Audits the move as `preapproval`. True when it moved.
+ */
+export async function resumeLeg(db: Db, r: { id: number; repo: string; number: number; workflowId: number; from: string; head: string; fromHead: string; by: string; via: string; /** A fix-up request the leg waits for: it goes on in `fixup`, with no head until the push, as a fix-up's new leg would (addFixupRequests). */ fixId?: number }): Promise<boolean> {
+  const q = queryDb(db);
+  const k = q.k as any;
+  const now = new Date().toISOString();
+  return await db.write(async () => {
+    const busy = await q.get(k.selectFrom("main.preapprovals").select("id").where("repo", "=", r.repo).where("number", "=", r.number).where("state", "in", ACTIVE_LEGS));
+    if (busy) return false;
+    // Only while its workflow is still live: one that ended meanwhile takes its leg with it.
+    const live = await q.get(k.selectFrom("main.item_workflows").select("id").where("id", "=", r.workflowId).where("state", "in", LIVE_STATES));
+    if (!live) return false;
+    const fix = r.fixId !== undefined, state = fix ? "fixup" : "review";
+    const got = await q.all(k.updateTable("main.preapprovals").set({ state, head: fix ? null : r.head, from_head: r.fromHead, fix_id: r.fixId ?? null, by: r.by, reason: null, reason_code: null, reason_params: null, updated_at: now })
+      .where("id", "=", r.id).where("state", "=", r.from).returning(["id"])) as { id: number }[];
+    if (!got.length) return false;
+    if (fix) await q.run(k.updateTable("main.operator_fixups").set({ preapproval_id: r.id }).where("id", "=", r.fixId));
+    await addAudit(db, [{ login: r.by, action: "preapproval", target: refKey(r.repo, r.number), at: now, details: { id: r.id, from: r.from, state, head: fix ? r.fromHead : r.head, ...(fix ? {} : { queued: "merge-queue" }), resumed: true, via: r.via } }]);
+    return true;
+  });
+}
+
 /**
  * Batched compare-and-set update: each move applies only while the leg is still in `from`. A head the move does not give leaves the leg's head
  * as it is. Linked requests of legs that ended (cancelled, failed, merged) end with them. Audits each move as `preapproval` in the same
@@ -288,6 +346,24 @@ export async function moveFixupRequests(db: Db, rows: FixupRequestMove[]): Promi
 }
 
 /** Compare-and-set update where `state = 'queued'`: ends the requests and audits each as `operator-fixup` with its reason. Returns the ids ended. */
+/** The fix-up requests asked for at the PR's head after `since`, in any state, oldest first. */
+export async function fixupRequestsAt(db: Db, repo: string, number: number, head: string, since: string): Promise<number[]> {
+  const q = queryDb(db);
+  const k = q.k as any;
+  const rows = await q.all(k.selectFrom("main.operator_fixups").select("id").where("repo", "=", repo).where("number", "=", number).where("from_head", "=", head).where("at", ">", since).orderBy("id")) as { id: number | string }[];
+  return rows.map((r) => Number(r.id));
+}
+
+/** Links the merge leg to the fix-up request that takes the place of its earlier one. */
+export async function relinkLegFix(db: Db, legId: number, fixId: number): Promise<void> {
+  const q = queryDb(db);
+  const k = q.k as any;
+  await db.write(async () => {
+    await q.run(k.updateTable("main.preapprovals").set({ fix_id: fixId }).where("id", "=", legId));
+    await q.run(k.updateTable("main.operator_fixups").set({ preapproval_id: legId }).where("id", "=", fixId));
+  });
+}
+
 export async function endFixupRequests(db: Db, rows: { id: number; reason: string }[]): Promise<number[]> {
   if (rows.length === 0) return [];
   const q = queryDb(db);

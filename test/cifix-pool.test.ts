@@ -6,7 +6,6 @@ import { after, test } from "node:test";
 import { spawnSync } from "node:child_process";
 import { setCallContext } from "../src/agents/call.ts";
 import { runCifix, type CifixDeps } from "../src/cifix/index.ts";
-import { setPushApproval } from "../src/fixup/approval.ts";
 import { exec, type Exec } from "../src/fixup/git.ts";
 import type { Querier } from "../src/mirror.ts";
 import { take } from "../src/runner/leases.ts";
@@ -16,6 +15,8 @@ import { reportingTaskRunner } from "./fake-runner.ts";
 import { SCRATCH } from "./scratch.ts";
 import { insertWorkflow } from "../src/workflow/store.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
+import { setRepoSwitches } from "../src/data/control/index.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "cifix-pool-"));
@@ -56,7 +57,8 @@ async function setup(calls = 2) {
     await acting(db, ["op"]);
   }
   await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: T0, pipeline: 1 }));
-  await setPushApproval(db, "op", "app", true);
+  await putRepos(db, { name: "app" });
+  await setRepoSwitches(db, [{ repo: "app", on: true }], "op");
   await reportingTaskRunner(db);
   const querier: Querier = validating({
     spent: 0, remaining: 5000,

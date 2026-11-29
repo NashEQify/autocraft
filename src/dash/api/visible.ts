@@ -1,5 +1,5 @@
 import type { HiddenRepos } from "../../hidden-sql.ts";
-import { DEFAULT_OWNER, ownerOf } from "../../owners.ts";
+import { knownOwner } from "../../owners.ts";
 import { HttpError } from "../server/util.ts";
 import type { Req, User } from "../types.ts";
 import { securityRepo } from "../../security/rules.ts";
@@ -50,10 +50,10 @@ export async function allVisibleRepos(db: Db, req: Req): Promise<string[]> {
   return p;
 }
 
-/** Owner of each visible repo that is not storytold's; the web app builds GitHub links from it. */
+/** Owner of each visible repo with a known owner; the web app builds GitHub links from it. */
 export async function repoOwners(db: Db, req: Req): Promise<Record<string, string>> {
   const out: Record<string, string> = {};
-  for (const r of await allVisibleRepos(db, req)) if (ownerOf(r) !== DEFAULT_OWNER) out[r] = ownerOf(r);
+  for (const r of await allVisibleRepos(db, req)) { const o = knownOwner(r); if (o) out[r] = o; }
   return out;
 }
 

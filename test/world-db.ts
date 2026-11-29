@@ -14,13 +14,9 @@ import { loadPlanSet, type PlanSet } from "../src/core/plan-set.ts";
 import { diffCacheDir, recordDiffFacts } from "../src/review/diff.ts";
 import { savePermissions } from "../src/data/access/index.ts";
 import type { ActDeps } from "../src/act/index.ts";
-import { setCommentApproval } from "../src/act/approval.ts";
-import { setFixIssueApproval } from "../src/implement/approval.ts";
-import { setPushApproval } from "../src/fixup/approval.ts";
-import { setMergeApproval } from "../src/merge/approval.ts";
+import { setRepoSwitches } from "../src/data/control/index.ts";
 import { listWorkflows, startWorkflows } from "../src/data/workflow/index.ts";
 import { checkFixup } from "../src/preapproval/index.ts";
-import { setCiApproval } from "../src/merge/ci-approval.ts";
 import type { BatchDeps } from "../src/merge/batch.ts";
 import type { CommandResult, MergeDeps } from "../src/merge/index.ts";
 import type { Querier } from "../src/mirror.ts";
@@ -29,6 +25,7 @@ import type { PremergeFinding } from "../src/premerge/types.ts";
 import { validating } from "./gql.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 export const T0 = "2026-01-01T00:00:00Z";
 export const T1 = "2026-01-02T00:00:00Z";
@@ -40,7 +37,7 @@ export const CHECK = "gate / test";
 
 /** What reached GitHub. `head` is the head the write was for, where the write names one. */
 export type Write = { kind: "merge" | "assign" | "comment" | "close" | "pr" | "push"; number: number; head?: string; detail?: string };
-type Live = { head: string; state: string; draft?: boolean; mergeable: string; ci: string; authors: string[]; assignees: string[] };
+type Live = { head: string; state: string; draft?: boolean; mergeable: string; /** GitHub's merge state status, when the test sets one. */ mergeState?: string; ci: string; authors: string[]; assignees: string[] };
 
 /**
  * Runs `passes` in turn, up to `most` rounds, until each has run and written nothing since the last write: a pass reads the
@@ -74,6 +71,8 @@ export type IssueOpts = { label?: string; flags?: string[]; title?: string; body
 
 export async function world() {
   const db: Db = await connectDb(join(tmpdir("world"), "t.db"));
+  // The world's repo "app" is known under its owner from the start; repo() tracks it.
+  await putRepos(db, { name: "app", visibility: "public", default_branch: "main" });
   process.env.AUTOCRAFT_ARTIFACT_DIR = tmpdir("artifacts");
   const restore: (() => void)[] = [];
   const live = new Map<number, Live>();
@@ -112,7 +111,7 @@ export async function world() {
         const l = live.get(x)!;
         const done = l.ci !== "pending";
         return [`pr${x}`, {
-          number: x, state: l.state, isDraft: l.draft ?? false, headRefOid: l.head, mergeable: l.mergeable, maintainerCanModify: true,
+          number: x, state: l.state, isDraft: l.draft ?? false, headRefOid: l.head, mergeable: l.mergeable, mergeStateStatus: l.mergeState ?? null, maintainerCanModify: true,
           commits: { nodes: [{ commit: { oid: l.head, statusCheckRollup: { contexts: { nodes: [{ __typename: "CheckRun", name: CHECK, status: done ? "COMPLETED" : "IN_PROGRESS", conclusion: done ? l.ci.toUpperCase() : null }] } } } }] },
         }];
       })) };
@@ -138,17 +137,21 @@ export async function world() {
         await savePermissions(d, [{ login, repo, permission: "write", checkedAt: new Date().toISOString() }]);
         return { kind: "ok", permission: "write" };
       } }),
-      /** Deps of the batch stage over a fake git: a batch branch is "pushed", its PR is #900 and merges with the merge command. */
-      batchDeps: (o: { ci?: () => string } = {}): BatchDeps => {
+      /**
+       * Deps of the batch stage over a fake git: a batch branch is "pushed", its PR is #900 and merges with the merge command. `cars`:
+       * each batch PR gets a number of its own from #900 up, at the tip it was opened with and CI `cars.ci`.
+       */
+      batchDeps: (o: { ci?: () => string; cars?: { ci: Live["ci"] } } = {}): BatchDeps => {
         const MAIN = "a".repeat(40);
-        let commits = 0, tip = "none";
-        live.set(900, { head: "none", state: "OPEN", mergeable: "MERGEABLE", ci: "success", authors: ["bot"], assignees: [] });
+        let commits = 0, tip = "none", next = 900;
+        const carTips = new Map<string, string>();
+        if (!o.cars) live.set(900, { head: "none", state: "OPEN", mergeable: "MERGEABLE", ci: "success", authors: ["bot"], assignees: [] });
         const ok = (stdout = "") => ({ code: 0, stdout, stderr: "" });
         return {
           querier, root: tmpdir("batch"), mergeCommand: "safe-merge", now: () => new Date(T1), mainHead: async () => MAIN,
           run: async (cmd, args) => {
             const r = await runMergeCommand(cmd, args);
-            if (r.code === 0 && args[1] === "900") live.get(900)!.state = "MERGED";
+            if (r.code === 0 && Number(args[1]) >= 900 && live.has(Number(args[1]))) live.get(Number(args[1]))!.state = "MERGED";
             return r;
           },
           exec: async (cmd, args, opts) => {
@@ -159,16 +162,31 @@ export async function world() {
               if (a[0] === "fetch") return ok();
               if (a[0] === "rev-parse") return ok((a[1] === "refs/batch/main" ? MAIN : await headOf(Number(a[1]!.split("pr-")[1]))) + "\n");
               if (a[0] === "merge-tree") return ok(`tree-${a.at(-1)}\n`);
-              if (a[0] === "commit-tree") { tip = `${"b".repeat(39)}${++commits}`; live.get(900)!.head = tip; return ok(`${tip}\n`); }
+              if (a[0] === "commit-tree") { tip = `${"b".repeat(39)}${++commits}`; if (!o.cars) live.get(900)!.head = tip; return ok(`${tip}\n`); }
               if (a[0] === "diff") return ok("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n");
-              if (a[0] === "push") { writes.push({ kind: "push", number: 900, head: tip }); return ok(); }
+              if (a[0] === "push") {
+                // `<sha>:refs/heads/<branch>`: the branch's tip, for the PR opened from it.
+                const spec = a.find((x) => x.includes(":refs/heads/"));
+                if (spec) carTips.set(spec.split(":refs/heads/")[1]!, spec.split(":")[0]!);
+                writes.push({ kind: "push", number: 900, head: tip });
+                return ok();
+              }
+              if (a[0] === "update-ref" || a[0] === "cat-file") return ok();
+              if (a[0] === "for-each-ref") return ok("");
             }
             if (cmd === "gh") {
               if (a[0] === "api" && a[1] === "user") return ok(JSON.stringify({ login: "bot", id: 7, node_id: "N7" }));
               if (a[0] === "api") return ok("storytold/app\n");
               if (a[0] === "pr" && a[1] === "list") return ok("");
+              if (a[0] === "pr" && a[1] === "create" && o.cars) {
+                const n = next++;
+                const head = a[a.indexOf("--head") + 1]!.split(":")[1]!;
+                live.set(n, { head: carTips.get(head) ?? tip, state: "OPEN", mergeable: "MERGEABLE", ci: o.cars.ci, authors: ["bot"], assignees: [] });
+                writes.push({ kind: "pr", number: n, head: live.get(n)!.head, detail: opts?.input });
+                return ok(`https://github.com/storytold/app/pull/${n}\n`);
+              }
               if (a[0] === "pr" && a[1] === "create") { writes.push({ kind: "pr", number: 900, head: tip, detail: opts?.input }); return ok("https://github.com/storytold/app/pull/900\n"); }
-              if (a[0] === "pr" && a[1] === "close") return ok();
+              if (a[0] === "pr" && a[1] === "close") { if (o.cars && live.has(Number(a[2]))) { live.get(Number(a[2]))!.state = "CLOSED"; writes.push({ kind: "close", number: Number(a[2]) }); } return ok(); }
             }
             throw new Error(`unexpected ${cmd} ${a.join(" ")}`);
           },
@@ -177,19 +195,12 @@ export async function world() {
     },
 
     // ---- tracked repo, operators, switch ----
-    /** The tracked repo "app" with the pipeline on for it, an operator, and the repo approvals (all on unless named in `off`). */
-    async repo(off: ("merge" | "push" | "comment" | "ci" | "fixissue")[] = []) {
-      await db.prepare("INSERT OR IGNORE INTO tracked_repos (name, added_by, added_at, pipeline) VALUES ('app', ?, ?, 1)").run(OPERATOR, T0);
-      await db.prepare("UPDATE tracked_repos SET pipeline = 1 WHERE name = 'app'").run();
-      await db.prepare("INSERT OR IGNORE INTO repos (name, visibility, default_branch) VALUES ('app', 'public', 'main')").run();
+    /** The tracked repo "app" with its switch `on` (on unless false), an operator, and the global pipeline switch on. */
+    async repo(on = true) {
+      await db.prepare("INSERT OR IGNORE INTO tracked_repos (name, added_by, added_at, pipeline) VALUES ('app', ?, ?, 0)").run(OPERATOR, T0);
       await db.prepare("INSERT OR IGNORE INTO access (login, role) VALUES (?, 'operator')").run(OPERATOR);
       await db.prepare("INSERT OR IGNORE INTO whitelist_overrides (login, status, by, at, github_id) VALUES ('regular', 'allow', ?, ?, ?)").run(OPERATOR, T0, REGULAR_ID);
-      const on = (k: string) => !off.includes(k as never);
-      await setMergeApproval(db, OPERATOR, "app", on("merge"));
-      await setPushApproval(db, OPERATOR, "app", on("push"));
-      await setCommentApproval(db, OPERATOR, "app", on("comment"));
-      await setCiApproval(db, OPERATOR, "app", on("ci"));
-      await setFixIssueApproval(db, OPERATOR, "app", on("fixissue"));
+      await setRepoSwitches(db, [{ repo: "app", on }], OPERATOR);
       return await w.pipeline(true);
     },
     /** The app identity, and the people who may act on the repo: write permission on it, read just now. */
@@ -240,8 +251,8 @@ export async function world() {
     /** Sync saw a push: the PR has a new head, with green checks at it. */
     async synced(n: number, head: string) {
       await db.prepare("UPDATE items SET head_oid = ? WHERE repo = 'app' AND number = ?").run(head, n);
-      await db.prepare("UPDATE pr_checks SET head_oid = ?, overall = 'success', mergeable = 'MERGEABLE', fetched_at = ? WHERE repo = 'app' AND number = ?").run(head, T1, n);
-      live.get(n)!.head = head;
+      await db.prepare("UPDATE pr_checks SET head_oid = ?, overall = 'success', mergeable = 'MERGEABLE', merge_state = NULL, fetched_at = ? WHERE repo = 'app' AND number = ?").run(head, T1, n);
+      Object.assign(live.get(n)!, { head, mergeState: undefined });
       return w;
     },
     /** An open issue with its classification. */

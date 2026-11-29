@@ -7,10 +7,11 @@ import { onSettingsWrite } from "../../db/handle.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "./audit.ts";
-import { loadStepApprovals } from "./approvals.ts";
 import { loadStageLimits } from "./limits.ts";
 import { loadTrackedRepos } from "./repos.ts";
 import { loadTrips } from "./trips.ts";
+import { DEFAULT_OPTIONAL_CHECKS } from "../../core/rules.ts";
+import { FIX_SESSION_SWITCHES, type FixSessionSwitch } from "../fixsession/types.ts";
 import type { Config, ControlSnapshot, LiveConfig, RepoConfig, SettingDef, SettingKey, SettingPatch, SettingRow, SettingType } from "./types.ts";
 
 // ---- the registry ------------------------------------------------------------------------------------------------------
@@ -26,10 +27,6 @@ const intIn = (raw: string | undefined, min: number, max: number, dflt: number):
   const n = Number(raw);
   return Number.isInteger(n) && n >= min && n <= max ? n : dflt;
 };
-const posInt = (raw: string | undefined, dflt: number): number => {
-  const n = Number(raw);
-  return raw !== undefined && Number.isInteger(n) && n > 0 ? n : dflt;
-};
 const jsonOf = (raw: string | undefined): unknown => {
   if (raw === undefined) return undefined;
   try { return JSON.parse(raw) as unknown; } catch { return undefined; }
@@ -39,10 +36,11 @@ const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is
 /** GitHub's login rules: letters, digits and single hyphens, not starting or ending with one, at most 39 characters. */
 const MENTION = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9]))*$/;
 const REPO_LIST_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+export type FixSessionsSetting = { steps: FixSessionSwitch[]; repos: string[] | null };
 const stepParallelText = (raw: string | undefined): string => {
   if (raw === "none") return raw;
   const n = Number(raw);
-  return Number.isInteger(n) && n >= 1 && n <= 1000 ? String(n) : "1";
+  return Number.isInteger(n) && n >= 1 && n <= 1000 ? String(n) : "none";
 };
 
 /** Instance-scope keys by the property of `config(db)` that reads them. A key read two ways (the pipeline switch) has an entry per way. */
@@ -54,15 +52,17 @@ export const SETTINGS = {
   pipelineWrites: reg("pipeline_enabled", "bool", false, { live: true, owner: "jobs" }, (r) => r === "1" || r === "drain"),
   pipelineChangedBy: reg<string | null>("pipeline_changed_by", "text", null, { live: true, owner: "jobs" }, (r) => r ?? null),
   pipelineChangedAt: reg<string | null>("pipeline_changed_at", "text", null, { live: true, owner: "jobs" }, (r) => r ?? null),
-  /** Repos at once per step: a whole number from 1 to 1000, or "none", as stored and shown. */
-  stepParallelSetting: reg("step_parallel", "text", "1", { live: true, owner: "jobs" }, stepParallelText),
+  /** Repos at once per step: a whole number from 1 to 1000, or "none" (the default), as stored and shown. */
+  stepParallelSetting: reg("step_parallel", "text", "none", { live: true, owner: "jobs" }, stepParallelText),
   /** The same as a number (Infinity for "none"). */
-  stepParallel: reg("step_parallel", "int", 1, { live: true, owner: "jobs" }, (r) => { const s = stepParallelText(r); return s === "none" ? Infinity : Number(s); }),
+  stepParallel: reg("step_parallel", "int", Infinity, { live: true, owner: "jobs" }, (r) => { const s = stepParallelText(r); return s === "none" ? Infinity : Number(s); }),
   jevParallel: reg("jev_parallel", "int", 4, { live: true, owner: "inference" }, (r) => intIn(r, 1, 100, 4)),
 
   pipelineLogin: reg<string | null>("pipeline_login", "text", null, { owner: "github" }, (r) => r ?? null),
   githubIdentity: reg<"app" | "box">("github_identity", "text", "box", { owner: "github" }, (r) => (r === "app" ? "app" : "box")),
   /** The name people type to address the app (no `@`); null when unset or not a valid login. */
+  /** The instance's own org (src/owners.ts homeOwner): set with `repos home-owner`. */
+  homeOwner: reg<string | null>("home_owner", "text", null, { owner: "github", shown: false }, (r) => r ?? null),
   githubMentionName: reg<string | null>("github_mention_name", "text", null, { owner: "github" }, (r) => { const v = r?.trim(); return v && v.length <= 39 && MENTION.test(v) ? v : null; }),
   appSlugs: reg<string[]>("app_slugs", "json", [], { owner: "github" }, (r) => strings(jsonOf(r))),
 
@@ -71,8 +71,6 @@ export const SETTINGS = {
   outsidePrsPerDay: reg("outside_prs_per_day", "int", 5, { owner: "intake" }, (r) => intIn(r, 0, Infinity, 5)),
   outsideIssuesPerDay: reg("outside_issues_per_day", "int", 5, { owner: "intake" }, (r) => intIn(r, 0, Infinity, 5)),
   outsideSurgePerHour: reg("outside_surge_per_hour", "int", 30, { owner: "intake" }, (r) => intIn(r, 0, Infinity, 30)),
-  singleMergeMax: reg("single_merge_max", "int", 3, { owner: "merge" }, (r) => intIn(r, 0, 100, 3)),
-  blockerOutsidePurposeMin: reg("blocker_outside_purpose_min", "int", 20, { owner: "workflow" }, (r) => posInt(r, 20)),
   reviewMinIntervalMinutes: reg("review_min_interval_minutes", "int", 120, { owner: "review" }, (r) => intIn(r, 0, 7 * 24 * 60, 120)),
   warmMinIntervalMinutes: reg("warm_min_interval_minutes", "int", 15, { owner: "build" }, (r) => intIn(r, 0, 24 * 60, 15)),
   warmRepos: reg<string[]>("warm_repos", "json", [], { owner: "build" }, (r) => strings(jsonOf(r ?? "[]")).sort()),
@@ -85,6 +83,8 @@ export const SETTINGS = {
   postmergeSince: reg("postmerge_since", "text", "9999", { owner: "review" }, (r) => r ?? "9999"),
   /** Merges outside the pipeline's scope (the repo's switch is off and the work on the item ended with the merge) are reviewed from this time on. */
   postmergeUnscopedSince: reg("postmerge_unscoped_since", "text", "9999", { owner: "review" }, (r) => r ?? "9999"),
+  /** Whether AutoCraft starts implementing the follow-up issues of regressions and off-purpose defects (src/postmerge/fix-followups.ts): anything but "off" is on. */
+  postmergeFollowupImplement: reg("postmerge_followup_implement", "bool", true, { owner: "review" }, (r) => r !== "off"),
   discordIssueDailyUsd: reg("discord_issue_daily_usd", "float", 2, { owner: "discord" }, (r) => { const v = Number(r); return Number.isFinite(v) && v >= 0 ? v : 2; }),
   discordSignalDailyUsd: reg("discord_signal_daily_usd", "float", 1, { owner: "discord" }, (r) => { const v = Number(r); return Number.isFinite(v) && v >= 0 ? v : 1; }),
   /** The raw reaction emoji; the Discord module checks it and applies its default. */
@@ -101,13 +101,21 @@ export const SETTINGS = {
   planShadow: reg<"on" | "off">("plan_shadow", "text", "off", { owner: "planner" }, (r) => (r === "on" ? "on" : "off")),
   /** The tracked repo the hourly self-evaluation reads and files its issues on (src/eval); null: the evaluation is off. */
   evalRepo: reg<string | null>("eval_repo", "text", null, { owner: "eval" }, (r) => { const v = r?.trim(); return v && REPO_LIST_NAME.test(v) ? v : null; }),
+  /** The fix steps that work in fix sessions (src/fixsession), with `review` for the Opus reviews that run in workspaces of their own, and the repos they do it in (null: every repo). */
+  fixSessions: reg<FixSessionsSetting>("fix_sessions", "json", { steps: [], repos: null }, { owner: "fixup" }, (r) => {
+    const v = jsonOf(r) as { steps?: unknown; repos?: unknown } | undefined;
+    if (!v || typeof v !== "object") return { steps: [], repos: null };
+    const steps = FIX_SESSION_SWITCHES.filter((s) => strings(v.steps).includes(s));
+    const repos = Array.isArray(v.repos) ? [...new Set(strings(v.repos).filter((n) => REPO_LIST_NAME.test(n)))].sort() : null;
+    return { steps, repos };
+  }),
   /** The instance-wide build feature switch (`build_feature:scan-tests`). */
   scanTestsEnabled: reg("build_feature:scan-tests", "bool", false, { owner: "build", shown: false }, (r) => r === "on"),
 };
 
 /** Repo-scope keys: the stored key is `<name>:<repo>` (`build_feature:<feature>:<repo>`). */
 export const REPO_SETTINGS = {
-  optionalChecks: reg<string[]>("optional_checks", "json", [], { owner: "review", scope: "repo" }, (r) => strings(jsonOf(r)).filter((x) => x !== "")),
+  optionalChecks: reg<string[]>("optional_checks", "json", [...DEFAULT_OPTIONAL_CHECKS], { owner: "review", scope: "repo" }, (r) => strings(jsonOf(r)).filter((x) => x !== "")),
   prBuildsScope: reg<"all" | "outside">("pr_builds_scope", "text", "outside", { owner: "build", scope: "repo", shown: false }, (r) => (r === "all" ? "all" : "outside")),
   batchSize: reg("batch_size", "int", 20, { owner: "merge", scope: "repo" }, (r) => intIn(r, 1, 50, 20)),
   testRepo: reg("test_repo", "bool", false, { owner: "control", scope: "repo" }, (r) => r !== undefined),
@@ -355,11 +363,10 @@ export async function readConfig(db: Db, keys: readonly string[]): Promise<Confi
   return map ? makeConfig((k) => map.get(k) ?? undefined) : await freshConfig(db, keys);
 }
 
-/** All settings rows, tracked repos, step approvals, active trips and limits. */
+/** All settings rows, tracked repos with their switches, active trips and limits. */
 export async function loadControl(db: Db): Promise<ControlSnapshot> {
-  // Approvals of untracked repos come along too (their rows survive untracking); callers look them up by tracked name.
-  const [settings, tracked, trips, limits, approvals] = await db.together(() => Promise.all([readSettingsSnapshot(db), loadTrackedRepos(db), loadTrips(db, { active: true }), loadStageLimits(db), loadStepApprovals(db, "all")]));
-  return { settings, tracked, approvals, trips, limits };
+  const [settings, tracked, trips, limits] = await db.together(() => Promise.all([readSettingsSnapshot(db), loadTrackedRepos(db), loadTrips(db, { active: true }), loadStageLimits(db)]));
+  return { settings, tracked, trips, limits };
 }
 
 /** Bypasses the snapshot, for the checks that guard a GitHub write; `keys` are stored keys (repo keys as `<name>:<repo>`). */

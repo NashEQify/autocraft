@@ -1,24 +1,26 @@
 // The Items browser's search grammar, shared by the server (src/data/views/items-browse.ts), the web page and its mock.
 // A query is words and qualifiers, GitHub style: `is:pr is:open label:bug sort:updated crash`. A qualifier is `key:value`, a
 // comma list of values matches any of them, a leading `-` negates it, and `"quoted text"` keeps spaces in a value or a phrase.
-// Words that are no qualifier are the full-text search; `#123` matches the number. Qualifiers this file does not know are
-// returned in `unknown`, so the page can say they were not applied.
+// Words that are no qualifier are the full-text search; `#123` matches the number. `items:craft-libs/3217,designcraft/12` lists
+// items by `[owner/]repo/number`: exactly those items, and none for a repo that is not tracked. Qualifiers this file does not know
+// are returned in `unknown`, so the page can say they were not applied.
+import type { StepName } from "../workflow/status.ts";
 
 export type QueryKey =
-  | "type" | "state" | "label" | "priority" | "area" | "author" | "repo" | "kind" | "size" | "discord" | "has" | "ci" | "review" | "autocraft" | "flag";
+  | "type" | "state" | "label" | "priority" | "area" | "author" | "repo" | "kind" | "size" | "discord" | "has" | "ci" | "review" | "autocraft" | "step" | "flag" | "items";
 
 /** One qualifier: all its values are alternatives; `not` negates the whole term. Values are normalised (see VALUES). */
 export type QueryTerm = { key: QueryKey; values: string[]; not: boolean };
 export type SortKey = "updated" | "created" | "comments" | "priority" | "discord";
-export type ItemQuery = { terms: QueryTerm[]; text: string; numbers: number[]; sort: { by: SortKey; asc: boolean }; unknown: string[] };
+export type ItemQuery = { terms: QueryTerm[]; text: string; numbers: number[]; sort: { by: SortKey; asc: boolean; given?: boolean }; unknown: string[] };
 
 export const SORTS: readonly SortKey[] = ["updated", "created", "comments", "priority", "discord"];
 export const DEFAULT_SORT: SortKey = "updated";
 
-/** `is:` flags beyond type and state. `outside`: the author is not an owner, member or collaborator; `mine`: I started, approved, held or answered it. */
-export const FLAGS = ["draft", "outside", "mine", "asked", "approved", "duplicate", "security", "stuck", "outside-held"] as const;
+/** `is:` flags beyond type and state. `draft`: an open draft pull request; `ready`: an open pull request that is not a draft (`draft:true` and `draft:false` are the same terms); `outside`: the author is not an owner, member or collaborator; `mine`: I started, approved, held or answered it; `stuck` and `stale`: the liveness check's verdicts (src/liveness.ts). */
+export const FLAGS = ["draft", "ready", "outside", "mine", "asked", "approved", "duplicate", "security", "stuck", "stale", "outside-held"] as const;
 /** Flags only operators and maintainers may filter by. */
-export const STAFF_FLAGS: readonly string[] = ["security", "stuck"];
+export const STAFF_FLAGS: readonly string[] = ["security", "stuck", "stale"];
 /** Qualifiers only operators and maintainers may filter by: a review verdict says something about a quiet security pull request. */
 export const STAFF_KEYS: readonly QueryKey[] = ["review"];
 
@@ -39,13 +41,59 @@ export const KINDS: Record<string, string> = {
   bug: "bugfix", perf: "performance", feature: "missing feature", extra: "small extra", plugin: "plugin candidate", infra: "infra",
 };
 export const KIND_NAMES: Record<string, string> = Object.fromEntries(Object.entries(KINDS).map(([k, v]) => [v, k]));
-export const AUTOCRAFT_STATES = ["running", "waiting", "stopped", "held", "backlog", "done", "none"] as const;
+/** `author`: the work waits for the item's author (a PR's push, an issue reporter's answer). */
+export const AUTOCRAFT_STATES = ["running", "waiting", "author", "stopped", "held", "backlog", "done", "none"] as const;
+/**
+ * `step:` values: the step a live workflow is at, by a short name, and the step as the workflow stores it (src/workflow/status.ts
+ * StepName). `recommend` is an item back with its recommendation.
+ */
+export const STEPS = {
+  implement: "implement", review: "review", "fix-up": "fix-up", "review-again": "review again", update: "update from main", "fix-ci": "fix CI and conflicts",
+  batch: "batch", merge: "merge", recommend: "recommend", "new-commits": "review new commits",
+} as const satisfies Record<string, StepName>;
+export type StepValue = keyof typeof STEPS;
+/** The `step:` value of a stored step name; null for a name it does not know. */
+export const stepValueOf = (name: string | null): StepValue | null =>
+  (Object.keys(STEPS) as StepValue[]).find((k) => STEPS[k] === name) ?? null;
 export const PRIORITIES = ["P0", "P1", "P2", "P3", "P4"] as const;
 export const SIZES = ["S", "M", "L", "XL"] as const;
 export const CI_STATES = ["green", "red", "pending"] as const;
 
 const MAX_VALUES = 20;
+/** Items one `items:` term lists: as many as one command takes. */
+export const MAX_ITEMS = 100;
 const MAX_TOKENS = 40;
+const OWNER_PART = "[A-Za-z0-9][A-Za-z0-9-]{0,38}";
+const ITEM_VALUE = new RegExp(`^(?:(${OWNER_PART})/)?([A-Za-z0-9._-]{1,100})[/#](\\d{1,9})$`);
+
+/** An `items:` value as its parts: `owner/repo/12`, `repo/12` (owner null), or the same with `#`; null for anything else. */
+export function itemOfValue(v: string): { owner: string | null; repo: string; number: number } | null {
+  const m = ITEM_VALUE.exec(v.trim());
+  const number = m ? Number(m[3]) : 0;
+  return m && number > 0 ? { owner: m[1] ?? null, repo: m[2]!, number } : null;
+}
+
+/** The longest query the parser reads. */
+export const QUERY_MAX = 4000;
+
+/**
+ * The `items:` term of these items (`repo` may carry its owner, `owner/repo`): at most MAX_ITEMS of them and no longer than a
+ * query can be. An owner that is the repo's own (`ownerOf`) is left out, so the term stays short.
+ */
+export function itemsTerm(items: readonly { repo: string; number: number }[], ownerOf?: (repo: string) => string | null): string {
+  const out: string[] = [];
+  let length = "items:".length;
+  for (const i of items.slice(0, MAX_ITEMS)) {
+    const slash = i.repo.lastIndexOf("/");
+    const name = i.repo.slice(slash + 1);
+    const own = slash > 0 && ownerOf && ownerOf(name)?.toLowerCase() === i.repo.slice(0, slash).toLowerCase();
+    const v = `${own ? name : i.repo}/${i.number}`;
+    if (length + v.length + 1 > QUERY_MAX) break;
+    out.push(v);
+    length += v.length + 1;
+  }
+  return `items:${out.join(",")}`;
+}
 
 /** Validates and normalises one value of `key`; null when it is not a value of that key. */
 function value(key: QueryKey, raw: string): string | null {
@@ -66,8 +114,13 @@ function value(key: QueryKey, raw: string): string | null {
     case "ci": return (CI_STATES as readonly string[]).includes(lower) ? lower : lower === "success" ? "green" : lower === "failure" ? "red" : null;
     case "review": return lower === "clean" ? lower : null;
     case "autocraft": return (AUTOCRAFT_STATES as readonly string[]).includes(lower) ? lower : null;
+    case "step": return Object.hasOwn(STEPS, lower) ? lower : lower === "fixup" ? "fix-up" : null;
     case "flag": return (FLAGS as readonly string[]).includes(lower) ? lower : null;
     case "area": return lower === "none" ? "none" : v;
+    case "items": {
+      const i = itemOfValue(v);
+      return i ? `${i.owner ? `${i.owner}/` : ""}${i.repo}/${i.number}` : null;
+    }
     default: return v;
   }
 }
@@ -76,7 +129,7 @@ function value(key: QueryKey, raw: string): string | null {
 export function tokens(q: string): string[] {
   const out: string[] = [];
   const re = /-?(?:[A-Za-z-]+:)?"[^"]*"?|\S+/g;
-  const s = q.slice(0, 1000);
+  const s = q.slice(0, QUERY_MAX);
   for (let m = re.exec(s); m && out.length < MAX_TOKENS; m = re.exec(s)) out.push(m[0]);
   return out;
 }
@@ -93,7 +146,7 @@ function isTerm(v: string): { key: QueryKey; value: string } | null {
 
 const ALIASES: Record<string, QueryKey> = {
   type: "type", state: "state", label: "label", priority: "priority", area: "area", author: "author", repo: "repo", kind: "kind", size: "size",
-  discord: "discord", has: "has", ci: "ci", review: "review", autocraft: "autocraft",
+  discord: "discord", has: "has", ci: "ci", review: "review", autocraft: "autocraft", step: "step", items: "items",
 };
 
 export function parseItemQuery(q: string): ItemQuery {
@@ -117,10 +170,10 @@ export function parseItemQuery(q: string): ItemQuery {
     }
     const name = body.slice(0, colon).toLowerCase();
     const raw = unquote(body.slice(colon + 1));
-    const parts = raw.split(",").map((s) => s.trim()).filter(Boolean).slice(0, MAX_VALUES);
+    const parts = raw.split(",").map((s) => s.trim()).filter(Boolean).slice(0, name === "items" ? MAX_ITEMS : MAX_VALUES);
     if (name === "sort" && !not) {
       const m = /^([a-z]+)(-asc|-desc)?$/.exec(raw.toLowerCase());
-      if (m && (SORTS as readonly string[]).includes(m[1]!)) sort = { by: m[1] as SortKey, asc: m[2] === "-asc" };
+      if (m && (SORTS as readonly string[]).includes(m[1]!)) sort = { by: m[1] as SortKey, asc: m[2] === "-asc", given: true };
       else unknown.push(tok);
       continue;
     }
@@ -133,6 +186,12 @@ export function parseItemQuery(q: string): ItemQuery {
       terms.push({ key: got[0]!.key, values: got.map((g) => g!.value), not });
       continue;
     }
+    if (name === "draft") {
+      const v = raw.toLowerCase();
+      if (v === "true" || v === "false") terms.push({ key: "flag", values: [v === "true" ? "draft" : "ready"], not });
+      else unknown.push(tok);
+      continue;
+    }
     if (name === "no") {
       const vs = parts.map((p) => value("has", p));
       if (!vs.length || vs.some((v) => !v)) unknown.push(tok);
@@ -140,6 +199,15 @@ export function parseItemQuery(q: string): ItemQuery {
       continue;
     }
     const key = ALIASES[name];
+    if (key === "items") {
+      // A pasted list keeps the items that read; only the others are not applied.
+      const good = parts.map((p) => value("items", p));
+      const bad = parts.filter((_, i) => good[i] === null);
+      const vs = [...new Set(good.filter((v): v is string => v !== null))];
+      if (vs.length) terms.push({ key, values: vs, not });
+      if (bad.length || !vs.length) unknown.push(`${not ? "-" : ""}items:${(bad.length ? bad : parts).join(",")}`);
+      continue;
+    }
     const vs = key ? parts.map((p) => value(key, p)) : [];
     if (!key || !vs.length || vs.some((v) => v === null)) {
       unknown.push(tok);
@@ -204,21 +272,30 @@ export function withFlag(q: string, flag: string, on: boolean): string {
 
 export type Preset = { id: string; label: string; query: string };
 
-/** The page's views: each sets the whole query. The first is the page's default. Labels are English keys for t(). */
-export const PRESETS: readonly Preset[] = [
-  { id: "open", label: "Open", query: "is:open" },
-  { id: "new", label: "New, no labels", query: "is:open no:label sort:created" },
-  { id: "hot", label: "Most discussed", query: "is:open sort:comments" },
-  { id: "discord", label: "On Discord", query: "is:open discord:mentioned sort:discord" },
-  { id: "bugs", label: "Bugs to fix", query: "is:issue is:open kind:bug priority:P0,P1 no:pr sort:priority" },
-  { id: "ready", label: "Ready to merge", query: "is:pr is:open ci:green review:clean is:approved" },
-  { id: "running", label: "AutoCraft working", query: "is:open autocraft:running" },
-  { id: "waiting", label: "Waiting on a person", query: "is:open autocraft:waiting" },
-  { id: "outside", label: "Outside contributors waiting", query: "is:open is:outside no:response sort:created-asc" },
-  { id: "duplicates", label: "Duplicates", query: "is:open is:duplicate" },
-  { id: "mine", label: "Mine", query: "is:mine" },
+/** The Items page's quick views: staff pick between them, viewers see none. Labels are English keys for t(). */
+export const QUICK_VIEWS: readonly Preset[] = [
+  { id: "needs", label: "Needs you", query: "is:open is:asked" },
+  { id: "mine", label: "Mine", query: "is:open is:mine" },
+  { id: "all", label: "All", query: "is:open" },
 ];
-export const DEFAULT_QUERY = PRESETS[0]!.query;
+
+/** Common searches in the Filters panel: each sets the whole query. */
+export const COMMON_SEARCHES: readonly Preset[] = [
+  { id: "new", label: "New", query: "is:open no:label sort:created" },
+  { id: "hot", label: "Hot", query: "is:open sort:comments" },
+  { id: "discord", label: "Discord", query: "is:open discord:mentioned sort:discord" },
+  { id: "bugs", label: "Bugs", query: "is:issue is:open kind:bug priority:P0,P1 no:pr sort:priority" },
+  { id: "ready", label: "Ready", query: "is:pr is:open ci:green review:clean is:approved" },
+  { id: "running", label: "Working", query: "is:open autocraft:running" },
+  { id: "waiting", label: "Waiting", query: "is:open autocraft:waiting" },
+  { id: "duplicates", label: "Duplicates", query: "is:open is:duplicate" },
+];
+
+/** Every named query, with the counts the browse API reports by id. */
+export const PRESETS: readonly Preset[] = [...QUICK_VIEWS, ...COMMON_SEARCHES];
+/** The page's query for staff; viewers start at `VIEWER_QUERY`. */
+export const DEFAULT_QUERY = QUICK_VIEWS[0]!.query;
+export const VIEWER_QUERY = "is:open";
 
 /** The preset whose query is `q`, word for word apart from spacing. */
 export function presetOf(q: string): Preset | null {

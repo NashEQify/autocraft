@@ -9,6 +9,7 @@ import { prepareOpusInput, type OpusDeps } from "../src/review/opus.ts";
 import { conflictBucket } from "../src/fixup/conflict-state.ts";
 import { startWorkflows } from "../src/data/workflow/index.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 const carriedReview = async (db: Db, c: { repo: string; number: number; head_oid: string }, stale?: Set<string>) => (await carriedReviews(db, [c], stale)).get(`${c.repo}#${c.number}`) ?? null;
 
@@ -64,6 +65,7 @@ test("a third merge of the base into one unapproved PR in a UTC day waits for th
 
 test("the review after our resolution reads the changed and dropped PR hunks, and a head with no recorded delta is reviewed in full", async () => {
   const db = await connectDb(join(tmpdir("conflict-delta"), "t.db"));
+  await putRepos(db, { name: "app" });
   const at = "2026-11-04T10:00:00.000Z";
   await db.run(db.k.insertInto("opus_reviews").values({ repo: "app", number: 1, head_oid: "E", at, model: "opus", mode: "full", verdict: "take", sure: 1, reason: "r", seen_at: at }));
   const before = `${diff("x", "let kept = 1;")}diff --git a/src/b.rs b/src/b.rs\n--- a/src/b.rs\n+++ b/src/b.rs\n@@ -1 +1 @@\n-old\n+dropped line\n`;

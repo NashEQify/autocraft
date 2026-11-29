@@ -24,6 +24,7 @@ import { SCRATCH } from "./scratch.ts";
 import { writeTestSnapshot } from "./test-db.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { startWorkerServer } from "../src/build/worker-api.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "remote-tools-"));
@@ -48,7 +49,7 @@ describe("per-lease tools of remote calls", async () => {
     allocation.pollMs = 10;
     referenceOptions.embedder = fake;
     const now = new Date().toISOString();
-    await db.run(db.k.insertInto("repos").values({ name: "photocraft", owner: "storytold", visibility: "public" }));
+    await putRepos(db, { name: "photocraft", owner: "storytold", visibility: "public" });
     await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: 7, kind: "issue", state: "OPEN", title: "Wave filter crashes", body: "b", author: "alice", created_at: now, updated_at: now }));
     await writeTestSnapshot(dbFile);
     const ref = join(dir, "reference", "photocraft");

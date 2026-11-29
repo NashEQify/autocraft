@@ -13,7 +13,7 @@ process.env.AUTOCRAFT_EXTRA_STEPS = fileURLToPath(new URL("./runner-steps.ts", i
 const { connect } = await import("../src/db.ts");
 const { enqueue, getJob } = await import("../src/runner/jobs.ts");
 const { noRunnerFor, noRunnerForTask, setStepParallel } = await import("../src/runner/concurrency.ts");
-const { applyProposals, detectAutopilot, laneCandidates, reservedByJobs } = await import("../src/runner/autopilot.ts");
+const { applyProposals, detectAutopilot, laneCandidates, reservedByJobs, setEnabled } = await import("../src/runner/autopilot.ts");
 const { legWait } = await import("../src/workflow/waits.ts");
 const { liveWorkflow } = await import("../src/workflow/store.ts");
 const { SNAPSHOT_CACHE_MS } = await import("../src/data/runners/snapshot-cache.ts");
@@ -32,6 +32,8 @@ test("a Task Runner that takes only deckcraft: deckcraft is planned, photocraft 
   await storeStatus(db, token, "olga", parseStatus({ slots: 1, busy: 0, readiness: "ready", harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 } }));
   await setUserRepos(db, "olga", ["deckcraft"]);
   await setStepParallel(db, 1, "test");
+  // On, so the planner's own deckcraft job waits for nothing.
+  await setEnabled(db, true, "test");
 
   const lane = (repos: string[]) => [{ name: "model", steps: ["test-model"], perRepo: true, detect: async () => repos.map((repo) => ({ step: "test-model", params: { repo } })) }];
   const both = await detectAutopilot(db, { lanes: lane(["photocraft", "deckcraft"]) });
@@ -92,7 +94,7 @@ test("a lane job starts only while a call about one of its due items has a Task 
   assert.deepEqual(hers.proposals.map((p) => p.params.number ?? null), [1], "her item's own job, and no regular job for the other");
 });
 
-test("a started item whose next model step no Task Runner can take says so, naming its owner's runner while only that one takes it", async () => {
+test("a started item whose next model step no Task Runner can take says so, naming its owner's runner and its last report, and reads Running only while a job of it runs", async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "planner-taker-wait-")), "t.db"));
   await db.prepare("INSERT INTO settings (key, value) VALUES ('github_identity', 'app') ON CONFLICT (key) DO UPDATE SET value = 'app'").run();
   await db.prepare("INSERT INTO access (login, role) VALUES ('mira', 'maintainer'), ('olga', 'operator')").run();
@@ -102,16 +104,24 @@ test("a started item whose next model step no Task Runner can take says so, nami
   let at = Date.now();
   // Each read past the window the runner snapshot is kept for, so a new report shows.
   const line = async () => await legWait(db, wf, (at += 2 * SNAPSHOT_CACHE_MS));
-  assert.equal(await line(), "Waiting for the fix-up: no Task Runner can take it");
+  assert.equal(await line(), "No Task Runner may take this: mira has no Task Runner; no Task Runner that opted in to app is ready");
   const report = async (login: string, readiness: string) => {
     const token = (await createToken(db, login, "runner", { kind: "runner" })).row.id;
     await storeStatus(db, token, login, parseStatus({ slots: 1, busy: 0, readiness, harness: "claude", models: { top: "opus", small: "haiku" }, reserve: { fiveHour: 0, weekly: 0 } }), at + 2 * SNAPSHOT_CACHE_MS);
+    return at + 2 * SNAPSHOT_CACHE_MS;
   };
-  await report("mira", "quota-held");
+  const reported = await report("mira", "quota-held");
   assert.equal(await line(), "Waiting for mira's Task Runner (usage limit)");
-  // Another runner that takes the repo and task takes the call while hers is held for its usage limit.
+  // Another runner that takes the repo and task takes the call while hers is held for its usage limit: the fix-up is queued, not running.
   await report("olga", "ready");
-  assert.equal(await line(), null);
+  assert.match((await line())!, /^Queued: the fix-up/);
+  await db.prepare("INSERT INTO jobs (step, params, requested_by, requested_at, state, started_at, repo) VALUES ('fixup', '{\"repo\":\"app\",\"number\":5}', 'pipeline', ?, 'running', ?, 'app')").run(T, T);
+  assert.equal(await line(), null, "a running job of the item leaves the line at Running");
+  await db.prepare("DELETE FROM jobs").run();
+  // A day later both runners are silent: the line names hers and when it last reported, until one of them reports again.
+  at += 86_400_000;
+  const last = new Date(reported).toISOString();
+  assert.equal(await line(), `No Task Runner may take this: mira's Task Runner last reported ${last.slice(0, 10)} ${last.slice(11, 16)} UTC; no Task Runner that opted in to app is ready`);
 });
 
 test("a pool job whose only unit no Task Runner takes waits for the takers, not for its other input", async () => {
@@ -186,7 +196,7 @@ test("a Verify job of a repo is proposed only while a call about one of the PRs 
 
     await setUserRepos(db, "olga", ["deckcraft", "app"]);
     const found = await detectAutopilot(db, { lanes });
-    assert.deepEqual(found.proposals.map((p) => [p.step, p.params.repo]), [["verify", "app"]]);
-    assert.equal((await applyProposals(db, found.proposals, { lanes })).length, 1, "the job is queued");
+    assert.deepEqual(found.proposals.map((p) => [p.step, p.params.repo, p.params.number]).sort(), [["verify", "app", 1], ["verify", "app", 2]], "one job per PR it would plan");
+    assert.equal((await applyProposals(db, found.proposals, { lanes })).length, 2, "the jobs are queued");
   } finally { w.close(); }
 });

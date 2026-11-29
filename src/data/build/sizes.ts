@@ -19,6 +19,7 @@ import type {
 } from "./types.ts";
 import { WARM_STEP } from "./types.ts";
 import { warmBytesKey, warmKeyOfRepo, warmRebuildKey } from "./warm-key.ts";
+import { loadWarmReflink } from "./build-state.ts";
 
 /** Measured builds the history size needs, and how far back it looks. */
 export const AUTO_MIN_BUILDS = 3;
@@ -42,8 +43,12 @@ const isTarget = (v: string | null | undefined): v is WarmTarget => TARGETS.incl
 const roundUp = (bytes: number): number => Math.ceil(bytes / MiB) * MiB;
 const larger = (a: StepMemory, b: StepMemory): StepMemory => ({ requestBytes: Math.max(a.requestBytes, b.requestBytes), limitBytes: Math.max(a.limitBytes, b.limitBytes) });
 
-/** The automatic warm target for a published version of `bytes`. */
-export const autoWarmTarget = (bytes: number | null): WarmTarget => (!bytes ? "none" : warmTmpfsBytes(bytes) <= AUTO_TMPFS_MAX_BYTES ? "tmpfs" : "pvc");
+/**
+ * The automatic warm target for a published version of `bytes`: on the task's volume where the nodes reflink (loadWarmReflink:
+ * the copy writes no data and charges no memory), else in memory while its memory-backed target is small.
+ */
+export const autoWarmTarget = (bytes: number | null, reflink: boolean): WarmTarget =>
+  (!bytes ? "none" : reflink || warmTmpfsBytes(bytes) > AUTO_TMPFS_MAX_BYTES ? "pvc" : "tmpfs");
 
 const historyCache = new WeakMap<Db, Map<string, { at: number; v: RepoSizing["history"] }>>();
 const forget = (db: Db, repos: string[]): void => { for (const r of repos) historyCache.get(db)?.delete(r); };
@@ -108,7 +113,7 @@ export async function loadSizings(db: Db, repos: string[] | "all"): Promise<Map<
   const stale = names.filter((r) => !cache.has(r) || now - cache.get(r)!.at >= HISTORY_TTL_MS);
   const since = new Date(now - AUTO_DAYS * 86400_000).toISOString();
   const keys = names.map(warmKeyOfRepo);
-  const [sizes, hist, bytes] = await db.together(() => Promise.all([
+  const [sizes, hist, bytes, reflink] = await db.together(() => Promise.all([
     rows ? Promise.resolve(rows) : q.all(k.selectFrom("main.build_sizes").select(kx.cols("build_sizes")).where(kx.inList(db, "repo", names))),
     stale.length ? q.all(k.selectFrom(k.selectFrom("main.build_tasks as t")
       .select((eb) => ["t.repo", "t.results", "t.plan", eb.fn.agg<number>("row_number").over((o) => o.partitionBy("t.repo").orderBy("t.ended_at", "desc").orderBy("t.id", "desc")).as("rn")])
@@ -119,6 +124,7 @@ export async function loadSizings(db: Db, repos: string[] | "all"): Promise<Map<
         w.and([w("t.number", "is", null), w("t.patch", "is", null), w("t.head_sha", "in", mainHeadsOf(w, "t.repo").clearSelect().select("mh.head_sha") as any)]),
       ])).as("h")).select(["h.repo", "h.results", "h.plan"]).where("h.rn", "<=", AUTO_BUILDS * 3).orderBy("h.repo").orderBy("h.rn")) : Promise.resolve([]),
     q.all(k.selectFrom("main.build_state").select(["key", "value"]).where(kx.inList(db, "key", keys.map(warmBytesKey)))),
+    loadWarmReflink(db),
   ]));
   const byRepo = new Map<string, { results: string; plan: string }[]>();
   for (const r of hist) (byRepo.get(r.repo) ?? byRepo.set(r.repo, []).get(r.repo)!).push(r);
@@ -135,12 +141,12 @@ export async function loadSizings(db: Db, repos: string[] | "all"): Promise<Map<
       : [null, "environment"];
     const n = sizeOf.get(warmKeyOfRepo(repo));
     const b = n !== undefined && Number.isSafeInteger(n) && n > 0 ? n : null;
-    const auto = autoWarmTarget(b);
+    const auto = autoWarmTarget(b, reflink);
     const set = row?.warm_target;
     out.set(repo, {
       repo, memory, memorySource, history,
       warmTarget: isTarget(set) ? set : auto, warmSource: (isTarget(set) ? "operator" : "auto") satisfies WarmSource, autoWarmTarget: auto, warmBytes: b,
-      updatedAt: row?.updated_at ?? null, reason: row?.reason ?? null,
+      reflink, updatedAt: row?.updated_at ?? null, reason: row?.reason ?? null,
     });
   }
   return out;

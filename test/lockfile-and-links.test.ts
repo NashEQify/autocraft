@@ -1,7 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spliceSections } from "../src/fixup/patch.ts";
-import { ownerOf } from "../src/owners.ts";
 import { reviewBody, stripLinks } from "../src/review/post-template.ts";
 
 const conflicted = (a: string[], b: string[]) => `top\n<<<<<<< ours\n${a.join("\n")}\n=======\n${b.join("\n")}\n>>>>>>> theirs\nbottom\n`;
@@ -27,8 +26,8 @@ test("posted review text keeps links to the repo's own owner and drops the rest"
   assert.ok(!body.includes("example.com") && body.includes("(link removed)"));
 });
 
-test("a bare tracked repo name keeps links to its owner's github.com paths", () => {
-  const url = `https://github.com/${ownerOf("somerepo")}/somerepo/pull/3`;
-  assert.equal(stripLinks(url, ownerOf("somerepo")), url);
+test("a tracked repo's name keeps links to its owner's github.com paths, not to a path under its own name", () => {
+  const url = "https://github.com/acme/somerepo/pull/3";
+  assert.equal(stripLinks(url, "acme"), url);
   assert.equal(stripLinks(url, "somerepo"), "(link removed)");
 });

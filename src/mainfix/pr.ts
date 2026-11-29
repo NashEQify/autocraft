@@ -1,9 +1,13 @@
 // The fix PR of a red default branch: for each `needs-fix` row of an approved repo whose head is still red, one attempt
 // (per repo, head and check): skip when main is green again or an open PR already covers the failure, otherwise the CI fix
-// patch path writes a patch against the head commit (Sonnet, Opus check, validators). A patch that changes Rust files is
+// patch path writes a patch against the head commit (Sonnet, Opus check, validators), or, with `main-fix` in the fix_sessions
+// setting, the repo's main-fix session edits the tree of a workspace at the head and AutoCraft reads its change back as a diff
+// (the CI fix's gates, the Opus check). A patch that changes Rust files is
 // stored on the rows (state `linting`) with its lint task and the step ends; a later run collects the result: formatting is
 // folded in, findings go back to the model (at most LINT_MAX_ROUNDS lint rounds). The clean commit is pushed to the
 // pipeline account's fork on `autocraft/main-ci-<check>-<sha7>` and a PR is opened against the default branch.
+// A check whose patch could not be made and whose failure is only in test code, which a CI fix may not change, gets the red
+// streak's issue instead (testCodeFailure).
 // The log, the files and other PRs are untrusted data; nothing from them is run here.
 import { ownPrSelect } from "../github/adopt.ts";
 import { leaseItem } from "../runner/leases.ts";
@@ -11,10 +15,21 @@ import { CLI_BY, type By } from "../core/gates.ts";
 import { guardRepo } from "../core/guard.ts";
 import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { errorFiles, patchFromFailure, type CifixDeps } from "../cifix/index.ts";
+import { cifixFiles, errorFiles, guardApplied, logText, opusCheck, patchFromFailure, type CifixDeps } from "../cifix/index.ts";
+import { inCheckWorkspace } from "../fixsession/check.ts";
+import { CIFIX_SESSION_RULES, type CifixGate } from "../fixsession/gates.ts";
+import type { MainFixTurn } from "../fixsession/messages.ts";
+import { parkStepPod } from "../fixsession/park.ts";
+import { loadTurns, type FixSession } from "../fixsession/store.ts";
+import { fixSessionsOn } from "../fixsession/switch.ts";
+import { lintParent, prStep, runStep, type StepEnv, type StepOutcome } from "../fixsession/turn.ts";
+import { openSession, WorkspaceUnavailable } from "../fixsession/workspace.ts";
+import { CHECK_PATCH_CAP } from "../patchcheck/types.ts";
+import { isTestLine } from "../cifix/guard.ts";
+import { testLocations } from "../core/failure-locations.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { readFailure } from "../cifix/logs.ts";
-import type { CifixPr } from "../cifix/types.ts";
+import type { CiFailure, CifixPr } from "../cifix/types.ts";
 import { forkOf } from "../github/fork.ts";
 import { outsideShown } from "../fixup/excerpt.ts";
 import { Git, type Exec } from "../fixup/git.ts";
@@ -45,13 +60,16 @@ export const PR_ACTOR = "main-fix";
 /** Open PRs read for overlap with the failure. */
 const MAX_PRS = 30;
 
-/** What the fix PR step needs beyond the reading and sorting deps. */
-export type FixPrDeps = Pick<CifixDeps, "ask" | "check" | "root"> & {
+/** What the fix PR step needs beyond the reading and sorting deps; `session`: the workspace and model calls of a fix in a fix session. */
+export type FixPrDeps = Pick<CifixDeps, "ask" | "check" | "root" | "session"> & {
   /** Host directory with a read-only checkout of the head commit for the sandboxed model calls, or null to ask without tools. */
   checkout?: (repo: string, branch: string, sha: string) => Promise<string | null>;
 };
 
 const PATCH_MODEL = CLAUDE_PROMPTS["cifix.patch"].models[0]!;
+const SESSION_MODEL = CLAUDE_PROMPTS["fix.session"].models[0]!;
+/** The number of a repo's main-fix session: the default branch, not a PR. */
+const MAIN_FIX_ITEM = 0;
 
 /** Whether the repo has stored patches to collect: the lint task of one ended, or its head is not the current one. `lintingHeads` are the repo's `linting` rows (`loadMainFixDue`). */
 export async function lintReadyIn(db: Db, lintingHeads: { headSha: string; lintTask: number | null }[], current: string): Promise<boolean> {
@@ -70,6 +88,11 @@ type Ctx = {
   setState: (r: FixRow, state: string, reason: string | null, at: string, extra?: Partial<FixRow>) => Promise<FixRow>;
   /** The head as the polls show it now. */
   current: () => Promise<Head | null>;
+  /**
+   * Records that the head's failure log could not be read (`why`; `permanent`: no later read can find it), which times the next
+   * attempt, or with null that it was read. Returns why the rows end instead, or null while they wait.
+   */
+  unread?: (head: string, why: string | null, permanent: boolean) => Promise<string | null>;
 };
 
 /** The commit message: a subject and one line per changed file. */
@@ -118,14 +141,36 @@ async function coveringPr(c: Ctx, checks: string[], files: string[], since: stri
   return null;
 }
 
-type Outcome = "opened" | "skipped" | "failed" | "waiting" | "linting";
+/** The places of one check read to judge it test-only; a log naming more is not judged. */
+const TEST_PLACES = 50;
+
+/**
+ * The failing test of one check when every place its log names (compile errors and panics, testLocations) is test code at
+ * `head` (isTestLine): "test X fails at file:line". Null when the log names no place or more than TEST_PLACES, one is not
+ * test code or a file cannot be read.
+ */
+export async function testCodeFailure(git: Git, head: string, check: CiFailure["checks"][number]): Promise<string | null> {
+  const { places, capped } = testLocations(check.steps.map((s) => s.tail).join("\n"), TEST_PLACES);
+  if (!places.length || capped) return null;
+  for (const p of places) {
+    const f = await git.file(head, p.file);
+    if (!f.ok || !isTestLine(p.file, f.content, p.line)) return null;
+  }
+  const first = places.find((p) => p.test) ?? places[0]!;
+  return `${first.test ? `test ${first.test} fails` : "test code fails"} at ${first.file}:${first.line}${places.length > 1 ? ` (and ${places.length - 1} more)` : ""}`;
+}
+
+type Outcome = "opened" | "skipped" | "failed" | "waiting" | "linting" | "issue";
 
 /**
  * One attempt for the rows of one head: one patch and one PR for all of them. The rows are `needs-fix` (a new patch) or
  * `linting` (a stored patch whose lint task is collected). Each row ends in nothing-to-do, pr-opened or fix-failed, goes to
- * linting with a stored patch, or stays as it is while the head is still running or the lint task is.
+ * linting with a stored patch, goes to issue-opening when no patch was made and its check fails only in test code
+ * (testCodeFailure), or stays as it is while the head is still running or the lint task is.
  */
-async function attempt(c: Ctx, rows: FixRow[], count: () => void, ledger: SessionLedger): Promise<Outcome> {
+/** `session`: the fix session environment when the fix is made in the repo's main-fix session; absent: the patch path. */
+async function attempt(c: Ctx, rows: FixRow[], count: () => void, ledger: SessionLedger, session: StepEnv | undefined): Promise<Outcome> {
+  const sessions = session !== undefined;
   const at = (): string => c.now().toISOString();
   const head = rows[0]!.headSha;
   const set = async (list: FixRow[], state: "nothing-to-do" | "fix-failed", reason: string): Promise<"skipped" | "failed"> => {
@@ -142,9 +187,13 @@ async function attempt(c: Ctx, rows: FixRow[], count: () => void, ledger: Sessio
     if (!now || now.state !== "red") return await done("nothing-to-do", "main is green again");
     if (now.headSha !== head) return await done("nothing-to-do", "main moved to a newer head");
     const reading = await readFailure(c.gh, c.repo, head, await optionalChecks(c.db, c.repo));
+    // A log GitHub does not serve yet: the rows wait, and the head's unread row says when they are tried again.
+    if (reading.kind === "unread") {
+      const end = await c.unread?.(head, reading.why, reading.permanent);
+      return end ? await done("fix-failed", end) : "waiting";
+    }
+    await c.unread?.(head, null, false);
     if (reading.kind === "skip") return await done("nothing-to-do", reading.why);
-    // A log GitHub does not serve yet (the run goes on): the row waits, as for a running check.
-    if (reading.kind === "unread") return "waiting";
     const failing = new Map(reading.failure.checks.map((x) => [x.name, x]));
     for (const r of rows.filter((x) => !failing.has(x.check))) await set([r], "nothing-to-do", "the check no longer fails at this head");
     const live = rows.filter((r) => failing.has(r.check));
@@ -155,13 +204,34 @@ async function attempt(c: Ctx, rows: FixRow[], count: () => void, ledger: Sessio
     if (covered !== null) return await set(live, "nothing-to-do", `an open PR already covers it: #${covered}`);
 
     const stored = live[0]!.state === "linting";
-    const w = stored ? { patch: live[0]!.patch ?? "", files: JSON.parse(live[0]!.files ?? "[]") as string[], task: live[0]!.lintTask, round: live[0]!.lintRound ?? 1, state: live[0]!.lintState, session: live[0]!.session } : null;
+    const w = stored ? { patch: live[0]!.patch ?? "", files: JSON.parse(live[0]!.files ?? "[]") as string[], task: live[0]!.lintTask, round: live[0]!.lintRound ?? 1, state: live[0]!.lintState, session: live[0]!.session, sessionTurn: live[0]!.sessionTurn ?? null } : null;
     const res = w ? await readLint(c.db, w.task ?? -1) : null;
     if (res?.kind === "pending") return "waiting";
-    if (!stored) count();
+    // A fix in a fix session counts once it did not wait for its workspace (fromSession).
+    if (!stored && !sessions) count();
     const git = new Git(c.exec, c.fix.root, c.repo);
     mkdirSync(c.fix.root, { recursive: true });
     if (!(await git.fetchBranch(ownerOf(c.repo), c.repo, now.branch, head))) return await set(live, "fix-failed", "the head commit is no longer in the repository");
+    /**
+     * No patch could be made (`reason`). A check whose failure is only in test code is a person's to fix: its rows go to
+     * issue-opening and the red streak's issue (openInfraIssues) names the test. The other rows are fix-failed.
+     */
+    const noPatch = async (reason: string): Promise<"issue" | "failed"> => {
+      const how = /\btest/.test(reason) ? "the only fix found changes the test" : "no fix outside the test was found";
+      const failed: FixRow[] = [];
+      let issues = 0;
+      for (const r of live) {
+        const found = await testCodeFailure(git, head, failing.get(r.check)!);
+        if (!found) { failed.push(r); continue; }
+        const why = scrubReason(oneLine(`${found}; ${how}, and a CI fix may not change tests`), c.fix.root);
+        // A stored patch of a lint round is dropped with the row's move.
+        await c.setState(r, "issue-opening", why, at(), { patch: null, files: null, lintTask: null, lintRound: null, lintState: null, session: null, sessionTurn: null });
+        c.log(`  ${c.repo}: ${r.check}: ${why}; opening an issue`);
+        issues++;
+      }
+      if (failed.length) await set(failed, "fix-failed", reason);
+      return issues ? "issue" : "failed";
+    };
     const ref = `${c.repo}@${head.slice(0, 8)}`;
     const names = live.map((r) => r.check);
     const title = prTitle(names);
@@ -170,17 +240,23 @@ async function attempt(c: Ctx, rows: FixRow[], count: () => void, ledger: Sessio
       try { return await git.applyToTree(head, patch, join(scratch, "index"), exact); }
       finally { rmSync(scratch, { recursive: true, force: true }); }
     };
-    const store = async (patch: string, files: string[], task: number, state: "pending" | "requeued", round: number, session: string | null): Promise<void> => {
-      for (const r of live) await c.setState(r, "linting", null, at(), { patch, files: JSON.stringify(files), lintTask: task, lintRound: round, lintState: state, session });
+    const store = async (patch: string, files: string[], task: number, state: "pending" | "requeued", round: number, session: string | null, sessionTurn: number | null = null): Promise<void> => {
+      for (const r of live) await c.setState(r, "linting", null, at(), { patch, files: JSON.stringify(files), lintTask: task, lintRound: round, lintState: state, session, sessionTurn });
     };
 
-    type Made = { ok: true; patch: string; files: string[]; changed: number; shown: CifixPr["files"]; model: string; applied: Awaited<ReturnType<typeof treeOf>> } | { ok: false; reason: string };
+    /**
+     * `sessionTurn`: the fix session turn that wrote the change. `wait`: the fix session cannot work now; nothing is recorded or counted.
+     * `moved`: the session's tree left the head while its change was read; uncounted, and the rows end (movedTree).
+     */
+    type Made = { ok: true; patch: string; files: string[]; changed: number; shown: CifixPr["files"]; model: string; applied: Awaited<ReturnType<typeof treeOf>>; sessionTurn?: number } | { ok: false; reason: string; wait?: true; moved?: true };
+    const culpritQuiet = async (): Promise<boolean> => !!now.culpritPr && (await loadQuiet(c.db, [`${c.repo}#${now.culpritPr}`])).size > 0;
+    const runId = `main-fix-${c.repo}-${at().replace(/[-:]/g, "").slice(0, 15)}`;
+    const reviewReason = `The default branch fails the check${names.length > 1 ? "s" : ""} ${names.join(", ")} at this head. The patch must make ${names.length > 1 ? "them" : "it"} pass without changing what the code is meant to do.`;
     /** A model patch (with the earlier patch and its findings after a lint round), applied and checked. */
     const generate = async (previous: { patch: string; findings: string[] } | null, round: number, ses: SessionAsk = {}): Promise<Made> => {
       const made = await patchFromFailure(c.db, c.fix, {
-        git, ref, title, repo: c.repo, number: 0, base: head, ...(now.culpritPr && (await loadQuiet(c.db, [`${c.repo}#${now.culpritPr}`])).size > 0 ? { quiet: true } : {}), head, round, failure: { head, checks }, diffText: "", ...(previous ? { previous } : {}), session: ses,
-        runId: `main-fix-${c.repo}-${at().replace(/[-:]/g, "").slice(0, 15)}`, actor: PR_ACTOR, at,
-        reviewReason: `The default branch fails the check${names.length > 1 ? "s" : ""} ${names.join(", ")} at this head. The patch must make ${names.length > 1 ? "them" : "it"} pass without changing what the code is meant to do.`,
+        git, ref, title, repo: c.repo, number: MAIN_FIX_ITEM, base: head, ...(await culpritQuiet() ? { quiet: true } : {}), head, round, failure: { head, checks }, diffText: "", ...(previous ? { previous } : {}), session: ses,
+        runId, actor: PR_ACTOR, at, reviewReason,
         checkout: async () => c.fix.checkout?.(c.repo, now.branch, head),
       });
       ledger.hold(ses.kept);
@@ -196,13 +272,81 @@ async function attempt(c: Ctx, rows: FixRow[], count: () => void, ledger: Sessio
       return { ok: true, patch: v.patch, files: v.files, changed: v.changed, shown, model: made.model, applied: tree };
     };
 
+    /**
+     * The fix in the repo's main-fix session: the session edits the tree of its workspace at the head (the failure as its task, or
+     * with `lint` the lint findings on its stored change), and the diff that passes the CI fix's gates (the files the log names, no
+     * test, no new file, the guard, no line cap) is applied and checked by Opus as a patch is. A workspace that is not ready is a wait:
+     * the job does not wait for it, and the lane runs again when the workspace moves (fixWorkspaceReading).
+     */
+    const fromSession = async (round: number, lint?: { patch: string; findings: string[]; sessionTurn: number | null }): Promise<Made> => {
+      const wait = (reason: string): Made => ({ ok: false, reason, wait: true });
+      const env: StepEnv = { ...session!, pollReady: false };
+      const scripts = await buildScriptsAt(git, head);
+      const failure = { head, checks };
+      const allowed = cifixFiles(failure, "", scripts);
+      if (!allowed.length) return { ok: false, reason: "the failure names no file a CI fix may edit" };
+      const quiet = await culpritQuiet();
+      const turn: MainFixTurn = { ref, title, head, ...(quiet && { quiet }), step: "main-fix", failure: logText(failure), allowed };
+      const gate: CifixGate = {
+        step: "cifix", allowed, scripts, quiet,
+        guard: async (patch) => await guardApplied(git, c.fix.root, head, patch, []),
+      };
+      const opened = await openSession(c.db, "mainfix", c.repo, MAIN_FIX_ITEM, { head });
+      if ("refused" in opened) return wait("the default branch's fix session was refused");
+      const base = prStep(c.db, turn, () => gate, lint ? { lint: { findings: lint.findings, patch: lint.patch, parentId: await lintParent(c.db, opened.session, lint.sessionTurn) } } : {});
+      // A new red head is a new task on a clean tree, not a branch someone moved; the calls name no item (Fix red main's own routing).
+      const spec = { ...base, items: [], message: () => base.message({ moved: null }) };
+      let out: StepOutcome;
+      try {
+        out = await runStep(env, opened.session, spec);
+      } catch (e) {
+        if (e instanceof WorkspaceUnavailable) return wait(e.message);
+        throw e;
+      }
+      c.log(`  ${c.repo}: fix session ${out.session.id}: ${out.turns.length} turns, ${out.kind}`);
+      if (out.kind === "wait") return wait(out.reason);
+      // The change was read from a tree seeded from another commit than the head (another attempt reseeded it): it is not used, the
+      // round is not counted, and the rows end so that the model is not run again on this head.
+      if (out.kind === "ok" && out.baseSha !== head) return { ok: false, reason: `the fix session's tree moved to ${out.baseSha.slice(0, 8) || "no commit"} while the change at ${head.slice(0, 8)} was read`, moved: true };
+      count();
+      switch (out.kind) {
+        case "ended":
+        case "failed": return { ok: false, reason: out.reason };
+        case "report": return { ok: false, reason: out.report.status === "blocked" ? `blocked: ${out.report.blocked_reason ?? out.report.summary}` : "no cause it can fix" };
+        case "empty": return { ok: false, reason: "the session reported a fix and changed nothing" };
+        case "refused": return { ok: false, reason: out.problems.join("; ") };
+        case "ok": {
+          const tree = await treeOf(out.gate.patch);
+          if (!tree.ok) return { ok: false, reason: tree.reason };
+          // The change is checked in the session's workspace, whole; inline, with the cap, when the workspace cannot be had.
+          const request = { ref, title, repo: c.repo, number: MAIN_FIX_ITEM, head, round, failure, reviewReason, runId, actor: PR_ACTOR, at };
+          const patch = out.gate.patch;
+          const refusal = await inCheckWorkspace(env, { kind: "mainfix", repo: c.repo, number: MAIN_FIX_ITEM }, { head, diff: out.diff }, async (place) => {
+            if (!("why" in place)) return await opusCheck(c.db, c.fix, request, "", undefined, patch, place);
+            if (patch.length > CHECK_PATCH_CAP) return `the change is over the ${CHECK_PATCH_CAP} character limit for the check, which runs inline because ${place.why}`;
+            c.log(`  ${c.repo}: inline patch check: ${place.why}`);
+            const checkout = (await c.fix.checkout?.(c.repo, now.branch, head)) ?? undefined;
+            return await opusCheck(c.db, c.fix, request, "", checkout, patch);
+          });
+          if (refusal !== null) return { ok: false, reason: refusal.replace(/^rejected: /, "") };
+          return { ok: true, patch: out.gate.patch, files: out.gate.files, changed: out.gate.changed, shown: [], model: SESSION_MODEL, applied: tree, sessionTurn: out.turnId };
+        }
+      }
+    };
+
+    /** A change read off a moved tree: nothing to do when main moved on meanwhile, else the head's fix ends as failed with the reason. */
+    const movedTree = async (reason: string): Promise<"skipped" | "failed"> => {
+      const again = await c.current();
+      return !again || again.state !== "red" || again.headSha !== head ? await done("nothing-to-do", "main changed while the fix was made") : await done("fix-failed", reason);
+    };
+
     let patch: string, patchFiles: string[], changed: number, shown: CifixPr["files"] = [], model = PATCH_MODEL;
     let applied: Awaited<ReturnType<typeof treeOf>>;
     if (w && res) {
       if (res.kind === "infra-failed") {
         const again = w.state === "requeued" ? null : await queueLintFor(c.db, { step: "mainfix", repo: c.repo, number: null, head, base: head, patch: w.patch });
         if (again === null) return await set(live, "fix-failed", `lint: ${res.reason}`);
-        await store(w.patch, w.files, again, "requeued", w.round, w.session);
+        await store(w.patch, w.files, again, "requeued", w.round, w.session, w.sessionTurn);
         c.log(`  ${c.repo}: lint task failed (${res.reason}); queued again as task ${again}`);
         return "linting";
       }
@@ -214,23 +358,34 @@ async function attempt(c: Ctx, rows: FixRow[], count: () => void, ledger: Sessio
         const scripts = await buildScriptsAt(git, head);
         const fold = await foldFormat(git, head, w.patch, res.formatDiff ?? "", c.fix.root);
         if (!fold.ok) return await set(live, "fix-failed", fold.reason);
-        const v = validatePatch(w.patch, w.files, (x) => editable(x, scripts));
+        // A change a fix session made is git's own diff with no line cap; the patch path's keeps the default rules.
+        const v = validatePatch(w.patch, w.files, (x) => editable(x, scripts), w.sessionTurn !== null ? CIFIX_SESSION_RULES : undefined);
         if (!v.ok) return await set(live, "fix-failed", v.reason);
         applied = await treeOf(fold.patch);
         ({ patch, patchFiles, changed } = { patch: fold.patch, patchFiles: v.files, changed: v.changed });
       } else {
         const findings = res.kind === "result" ? res.findings : [];
         if (verdict?.action === "fail") return await set(live, "fix-failed", `${findingsWord(findings)} remain after ${w.round} rounds: ${oneLine(verdict.first.message)}`);
-        count();
         const texts = verdict?.action === "ask" ? verdict.texts : [];
-        const ses = sessionAsk(w.session, "", texts, new Date(at()));
-        const made = await generate({ patch: w.patch, findings: texts }, w.round + 1, ses);
-        dropSessions(w.session, ses.kept ? { "": ses.kept } : {});
-        if (!made.ok) return await set(live, "fix-failed", made.reason);
+        let ses: SessionAsk = {};
+        let made: Made;
+        if (sessions) {
+          // A change the patch path stored goes on in the fix session; its kept model session is not used again.
+          dropSessions(w.session);
+          made = await fromSession(w.round + 1, { patch: w.patch, findings: texts, sessionTurn: w.sessionTurn });
+          if (!made.ok && made.wait) { c.log(`  ${c.repo}: waiting: ${scrubReason(oneLine(made.reason), c.fix.root)}`); return "waiting"; }
+          if (!made.ok && made.moved) return await movedTree(made.reason);
+        } else {
+          count();
+          ses = sessionAsk(w.session, "", texts, new Date(at()));
+          made = await generate({ patch: w.patch, findings: texts }, w.round + 1, ses);
+          dropSessions(w.session, ses.kept ? { "": ses.kept } : {});
+        }
+        if (!made.ok) return await noPatch(made.reason);
         ({ patch, files: patchFiles, changed, shown, model, applied } = made);
         const task = await queueLintFor(c.db, { step: "mainfix", repo: c.repo, number: null, head, base: head, patch });
         if (task === null) { /* the new patch changes no Rust file: nothing to lint */ } else {
-          await store(patch, patchFiles, task, "pending", w.round + 1, ses.kept ? storeSessions({ "": ses.kept }, new Date(at())) : null);
+          await store(patch, patchFiles, task, "pending", w.round + 1, ses.kept ? storeSessions({ "": ses.kept }, new Date(at())) : null, made.sessionTurn ?? null);
           if (ses.kept) ledger.stored({ "": ses.kept });
           c.log(`  ${c.repo}: patch stored; lint task ${task} queued (round ${w.round + 1})`);
           return "linting";
@@ -238,13 +393,15 @@ async function attempt(c: Ctx, rows: FixRow[], count: () => void, ledger: Sessio
       }
     } else {
       const ses: SessionAsk = {};
-      const made = await generate(null, 1, ses);
-      if (!made.ok) return await set(live, "fix-failed", made.reason);
+      const made = sessions ? await fromSession(1) : await generate(null, 1, ses);
+      if (!made.ok && made.wait) { c.log(`  ${c.repo}: waiting: ${scrubReason(oneLine(made.reason), c.fix.root)}`); return "waiting"; }
+      if (!made.ok && made.moved) return await movedTree(made.reason);
+      if (!made.ok) return await noPatch(made.reason);
       ({ patch, files: patchFiles, changed, shown, model, applied } = made);
       // Like every model patch, this one is linted before it is pushed; the collect step on a later run folds in the formatting or sends findings back.
       const task = await queueLintFor(c.db, { step: "mainfix", repo: c.repo, number: null, head, base: head, patch });
       if (task !== null) {
-        await store(patch, patchFiles, task, "pending", 1, ses.kept ? storeSessions({ "": ses.kept }, new Date(at())) : null);
+        await store(patch, patchFiles, task, "pending", 1, ses.kept ? storeSessions({ "": ses.kept }, new Date(at())) : null, made.sessionTurn ?? null);
         if (ses.kept) ledger.stored({ "": ses.kept });
         c.log(`  ${c.repo}: patch stored; lint task ${task} queued (round 1)`);
         return "linting";
@@ -258,7 +415,7 @@ async function attempt(c: Ctx, rows: FixRow[], count: () => void, ledger: Sessio
     const commit = await git.commit(applied.tree, head, commitMessage(title, patchFiles), { name: author.name, email: author.email });
     const changes = await git.rawChanges(head, commit);
     const touched = changes.map((x) => x[3]!).sort().join("\n");
-    if (changes.some((x) => x[2] !== "M" || x[0] !== x[1] || (x[0] !== "100644" && x[0] !== "100755")) || touched !== [...files].sort().join("\n"))
+    if (changes.some((x) => x[2] !== "M" || x[0] !== x[1] || (x[0] !== "100644" && x[0] !== "100755")) || touched !== [...patchFiles].sort().join("\n"))
       return await set(live, "fix-failed", "the commit would change files or modes outside the validated diff");
     const outside = outsideShown(shown, await git.diffText(head, commit));
     if (outside) return await set(live, "fix-failed", outside);
@@ -298,13 +455,36 @@ async function attempt(c: Ctx, rows: FixRow[], count: () => void, ledger: Sessio
   }
 }
 
+/**
+ * The step on the repo's main-fix session ended (it did not wait): the session's pod is parked, unless a change a turn of that session
+ * wrote is stored and waits for its lint task, whose findings go back to the session.
+ */
+async function endStepPod(c: Ctx, env: StepEnv): Promise<void> {
+  const pending = async (s: FixSession): Promise<boolean> => {
+    const turns = (await loadMainFixes(c.db, { repo: c.repo, states: ["linting"], verdict: "code" })).flatMap((r) => (r.lintTask !== null && r.sessionTurn != null ? [r.sessionTurn] : []));
+    return turns.length > 0 && [...(await loadTurns(c.db, turns)).values()].some((t) => t.sessionId === s.id);
+  };
+  await parkStepPod(env, "mainfix", { repo: c.repo, number: MAIN_FIX_ITEM }, pending, (raw) => scrubReason(oneLine(raw), c.fix.root));
+}
+
 /** Takes the repo's `needs-fix` and `linting` rows head by head; `onHandled` is called once per head that reaches the model work. */
-export async function openFixPrs(c: Ctx, onHandled?: () => void): Promise<{ opened: number; skipped: number; failed: number; linting: number }> {
-  const out = { opened: 0, skipped: 0, failed: 0, linting: 0 };
+export async function openFixPrs(c: Ctx, onHandled?: () => void): Promise<{ opened: number; skipped: number; failed: number; linting: number; issue: number }> {
+  const out = { opened: 0, skipped: 0, failed: 0, linting: 0, issue: 0 };
   const rows = await loadMainFixes(c.db, { repo: c.repo, states: ["needs-fix", "linting"], verdict: "code" });
   const byHead = new Map<string, FixRow[]>();
   const ledger = new SessionLedger();
   for (const r of rows) (byHead.get(r.headSha) ?? byHead.set(r.headSha, []).get(r.headSha)!).push(r);
+  // Read once per job: a switch flipped meanwhile applies from the next job. A job that cannot reach a fix session's workspace makes
+  // the fix on the patch path and says so.
+  let session: StepEnv | undefined;
+  if (await fixSessionsOn(c.db, "main-fix", c.repo)) {
+    try {
+      if (!c.fix.session) throw new Error("this job has no fix session environment");
+      session = c.fix.session(c.db, c.log);
+    } catch (e) {
+      c.log(`  ${c.repo}: fix sessions are on for main-fix, but ${scrubReason(oneLine(String((e as Error).message ?? e)), c.fix.root)}; the fix is made on the patch path`);
+    }
+  }
   try {
     await sweepSessions(c.db, c.now());
     let stopLogged = false;
@@ -323,8 +503,9 @@ export async function openFixPrs(c: Ctx, onHandled?: () => void): Promise<{ open
         if (!now.length) return;
         // Rows that turned red after the patch was stored wait until it is collected.
         const stored = now.filter((r) => r.state === "linting");
-        const o = await attempt(c, stored.length ? stored : now, () => onHandled?.(), ledger);
+        const o = await attempt(c, stored.length ? stored : now, () => onHandled?.(), ledger, session);
         if (o !== "waiting") out[o]++;
+        if (session && o !== "waiting") await endStepPod(c, session);
       } finally { await release(); }
     }), poolRoom(c.db, () => [c.repo], () => []), { max: POOL_MAX.mainfix });
   } finally {

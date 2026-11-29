@@ -4,10 +4,13 @@
 // Queued jobs and model calls about the item come with the one line that says what holds each back (src/runner/why-queued.ts), and
 // the reader's Task Runner with the take or release it may send (src/core/item-runner.ts).
 // A fixed number of set-based reads per request: the stamp's wave, then the trace, the thread and the merge leg's wait.
+import { COMMAND_TEXT_MAX } from "../../workflow/types.ts";
 import type { ChatDiscordLink, ChatEntry, ChatFinding, ChatQueued, ChatRunner, ChatShot, ChatVia, ItemChat, ItemChatState, ItemChatUnchanged, ItemConversation } from "../../../web/src/api/types.ts";
 import type { Db } from "../../db/index.ts";
+import type { AuditRow } from "../../data/control/types.ts";
+import { GITHUB_ACTIONS } from "../../github/actions.ts";
 import { loadArtifacts } from "../../data/build/index.ts";
-import { ensureMainConversation, linkMessage, loadConversationsOfItem, loadMessages, setMessageRefusal, type ChatMessageRow, type ConversationRow } from "../../data/chat/index.ts";
+import { ensureMainConversation, loadConversationsOfItem, loadMessages, type ChatMessageRow, type ConversationRow } from "../../data/chat/index.ts";
 import { commentDatabaseId, loadThreads } from "../../data/conversations/index.ts";
 import { loadItems } from "../../data/mirror/index.ts";
 import { loadScreenshotRuns } from "../../data/merge/index.ts";
@@ -28,10 +31,9 @@ import { queuedOfItems, type QueuedWork } from "../../runner/why-queued.ts";
 import { openRecommendation, shownWorkflow, type ItemWorkflow, type PlanPart, type Recommendation } from "../../workflow/types.ts";
 import type { Req } from "../types.ts";
 import { parse } from "../../workflow/parse.ts";
-import { recordSaid } from "../../workflow/said.ts";
 import { HttpError } from "../server/util.ts";
 import { needVisible } from "./visible.ts";
-import { askOpus, assertAskRate, canTalk, withdrawMessage } from "./conversations.ts";
+import { canTalk, withdrawMessage } from "./conversations.ts";
 import { runItemText } from "./commands.ts";
 import { discordKeys, type ItemMention } from "./discord.ts";
 import { statusOf } from "./maintain-item.ts";
@@ -44,6 +46,46 @@ export const FOLD_KEEP = 5;
 /** Trace kinds that are AutoCraft's work in the chat; plans, jobs, commands and turns are told elsewhere or stay in Events. */
 const WORK_KINDS = new Set(["model-call", "check", "review", "write", "step"]);
 const WAITING = new Set(["pending", "answering"]);
+/**
+ * GitHub writes the chat leaves to Events: bookkeeping (the status comment and its pings, which post the question the chat already
+ * shows; assignment; labels; forks; claims; CI run approvals), and writes another chat entry already tells (a review's post, a step's
+ * push, which the step's entry and the push's check report, an edit, the merge, which the merge step records).
+ */
+const QUIET_WRITES = new Set([
+  "pr-status-comment", "pr-status-comment-edit", "pr-status-ping", "assign", "unassign", "labels-apply", "label-create", "discord-issue-label",
+  "review-post", "review-edit", "fixup-push", "conflict-push", "cifix-push", "implement-push", "fixissue-push", "fixup-comment-edit",
+  "conflict-comment-edit", "merge", "fork-create", "fixissue-claim", "fixissue-unclaim", "ci-run-approve",
+]);
+/** Triage steps rate many items in one pass; their model calls are not work on this item. */
+const TRIAGE_STEPS = new Set(["classify-new", "prioritize", "dupes", "discord-signal"]);
+/** The step rows each fix prompt's call can end in (by trace event id prefix); a fix session's, by the step that ran it. */
+const FIX_ENDS: Record<string, string[]> = { "fixup.conflict": ["conflict:"], "cifix.patch": ["cifix:"], "fixup.patch": ["fixup:"], "fixup.check": ["patchcheck:"] };
+const SESSION_ENDS: Record<string, string[]> = { fixup: ["fixup:", "conflict:"], cifix: ["cifix:"] };
+/** A fix step records its outcome this soon after its last model call ends. */
+const FIX_END_SLACK_MS = 2 * 60_000;
+/** Item actions a person takes from the dashboard; each is a chat entry unless the person's own message already carries it. */
+const PERSON_ACTIONS = new Set([
+  "job-cancel", "task-cancel", "batch-remove", "batch-stop", "merge-hold", "merge-release", "outside-release", "outside-release-author",
+  "review-again", "fix-again", "verify-again", "compare-again", "batch-again", "reopen", "withdraw", "operator-fixup", "act-skip",
+]);
+/** A command's own write follows the person's message within this long. */
+const SAID_WRITE_MS = 60_000;
+
+/**
+ * Whether one of the item's writes is a chat entry: a GitHub write that is not bookkeeping and that no other entry tells, a write
+ * that failed, and an item action a person took (PERSON_ACTIONS) that no message of theirs just before it carries. The rest is state
+ * AutoCraft keeps. Events lists every write. `said`: when each person wrote in the chat (lowercase login, ms).
+ */
+function chatWrite(a: Pick<AuditRow, "action" | "details" | "login" | "at">, said: readonly { login: string; at: number }[]): boolean {
+  if (typeof a.details?.error === "string") return true;
+  if (PERSON_ACTIONS.has(a.action)) {
+    const at = Date.parse(a.at), login = a.login.toLowerCase();
+    return !said.some((m) => m.login === login && m.at <= at && at - m.at <= SAID_WRITE_MS);
+  }
+  if (!(a.action in GITHUB_ACTIONS) || QUIET_WRITES.has(a.action)) return false;
+  // A conflict merge's comment that reports its push says what the conflict merge's entry says.
+  return !(a.action === "conflict-comment" && typeof a.details?.to === "string");
+}
 const MAIN = "main";
 
 /** What the stamp and the answer both need, read once. */
@@ -110,8 +152,11 @@ async function chatFrom(db: Db, b: Base): Promise<ItemChat> {
   const [rows, threads, wait, shots] = await Promise.all([
     loadTraceRows(c), loadThreads(db, [c.ref]), wf ? legWait(db, wf, Date.now(), { shown: c.staff }) : Promise.resolve(null), c.staff && !c.veiled ? shotsOf(db, c) : Promise.resolve(new Map<string, ChatShot[]>()),
   ]);
-  // The chat veils by entry (who and when stay), so it reads the unveiled events and strips what a viewer may not read itself.
-  const events = shape({ ...c, veiled: false }, eventsFrom({ ...c, veiled: false }, rows), null);
+  // The chat veils by entry (who and when stay), so it reads the unveiled events and strips what a viewer may not read itself. It tells
+  // the writes and model calls that are work on the item; Events lists them all.
+  const said = [...b.messages.values()].flat().filter((m) => m.kind === "said" && m.via !== "autocraft").map((m) => ({ login: m.author.toLowerCase(), at: Date.parse(m.at) }));
+  const told = { ...rows, writes: rows.writes.filter((a) => chatWrite(a, said)), runs: rows.runs.filter((x) => !TRIAGE_STEPS.has(x.step)) };
+  const events = shape({ ...c, veiled: false }, eventsFrom({ ...c, veiled: false }, told), null);
   const thread = threads.get(c.ref);
   const header = headerOf(c, rows);
   const planned = headerFor(c, wf, rows, b.leg, wait, header.now.state === null ? t("Not planned yet") : header.now.text);
@@ -126,7 +171,7 @@ async function chatFrom(db: Db, b: Base): Promise<ItemChat> {
       workflowEvents: rows.workflowEvents, workflows: b.history,
       turns: (thread?.turns ?? []).filter((x) => turnConversation(x) === (row?.id ?? null) || (main && turnConversation(x) === null)),
       cards: thread?.cards ?? [],
-      events: main ? events : [], mentions: main ? rows.discord : [], shots, reader: b.reader,
+      events: main ? events : [], mentions: main ? rows.discord : [], shots, reader: b.reader, fix: fixFacts(rows),
     });
     const running = main ? [...entries].reverse().find((e) => e.t === "work" && e.state === "running") : undefined;
     return {
@@ -169,7 +214,7 @@ function headerFor(c: Ctx, wf: ItemWorkflow | null, rows: ItemTraceRows, leg: Ba
   return { status: s.headline, state: STATE[wf.state], next: yes ?? (at >= 0 ? steps[at + 1]?.label ?? null : null) };
 }
 
-const question = (rec: Recommendation): string => yesClause(rec) ?? t("Reply yes, or write what to do instead.");
+const question = (rec: Recommendation): string => yesClause(rec) ?? t("Reply with what to do.");
 
 /** The open question of the item's workflow and who it asks; none for a workflow that asks nobody (the automatic merge rule's). */
 function openOf(c: Ctx, wf: ItemWorkflow | null): ItemConversation["open"] {
@@ -185,6 +230,8 @@ type Sources = {
   events: Ev[]; mentions: ItemMention[]; shots: Map<string, ChatShot[]>;
   /** The reader's login: a maintainer's message waiting for Opus may be withdrawn by its writer (or an operator). */
   reader?: string;
+  /** What places a fix step's model calls (fixCalls): the step that made each call, and step rows no call ends in. */
+  fix?: FixFacts;
 };
 /** One element of the timeline before folding: a chat entry, or an event that folds into a GitHub or Discord line. */
 type Part = { at: string; rank: number; key: string } & ({ entry: ChatEntry } | { gh: Ev } | { dc: ItemMention });
@@ -236,13 +283,15 @@ export function entriesOf(c: Ctx, s: Sources): ChatEntry[] {
     parts.push({ at: x.at, rank: 1, key: `turn:${x.id}`, entry: { t: "reply", id: `turn:${x.id}`, at: x.at, body: c.veiled ? "" : body, findings: [], ask: null } });
   }
 
+  const inFix = fixCalls(s.events, s.fix);
   for (const e of s.events) {
+    if (inFix.taken.has(e.id)) continue;
     if (e.kind === "github") {
       if (e.actor.type === "step") continue;
       const comment = e.ref.commentId;
       if (comment && saidComments.has(commentDatabaseId(comment) ?? "")) continue;
       parts.push({ at: e.at, rank: 2, key: e.id, gh: e });
-    } else if (WORK_KINDS.has(e.kind)) parts.push({ at: e.at, rank: 2, key: e.id, entry: workOf(c, e, s.shots.get(e.id)) });
+    } else if (WORK_KINDS.has(e.kind)) parts.push({ at: e.at, rank: 2, key: e.id, entry: workOf(c, e, s.shots.get(e.id), inFix.calls.get(e.id)) });
   }
   for (const m of s.mentions) if (!discordCommands.has(m.msgHash)) parts.push({ at: m.at, rank: 2, key: `discord:${m.msgHash}`, dc: m });
 
@@ -293,21 +342,64 @@ function githubLine(e: Ev): string {
   return body ? `${e.actor.name}: “${clip(body, 140)}”` : `${e.actor.name}: ${lowerFirst(e.summary)}`;
 }
 
-/** A work entry from a trace event: the part of its summary before the colon is the title, the rest the outcome. */
-function workOf(c: Ctx, e: Ev, shots: ChatShot[] | undefined): ChatEntry {
+type FixFacts = { stepOf: Map<string, string>; never: Set<string> };
+
+/** The step of each model call (by event id), and the CI fix rows of infrastructure reruns, which no model call makes. */
+function fixFacts(rows: ItemTraceRows): FixFacts {
+  return {
+    stepOf: new Map(rows.runs.map((x) => [`run:${x.id}`, x.step])),
+    never: new Set(rows.patches.filter((f) => f.kind === "cifix" && f.ciKind === "infra").map((f) => `cifix:${f.id}`)),
+  };
+}
+
+/**
+ * The model calls of fix steps, each given to the step row of its own kind (FIX_ENDS; a fix session's by the step that ran it)
+ * recorded from its start to shortly after its end, the one nearest its end: `calls` by that row's event id, and `taken`, the calls'
+ * event ids, which get no entry of their own. A running call, or one no row of its kind follows (the runner stopped during it),
+ * keeps its own entry.
+ */
+function fixCalls(events: Ev[], facts: FixFacts | undefined): { calls: Map<string, Ev[]>; taken: Set<string> } {
+  const calls = new Map<string, Ev[]>();
+  const taken = new Set<string>();
+  for (const e of events) {
+    const prompt = e.call?.promptId ?? "";
+    const kinds = prompt === "fix.session" ? SESSION_ENDS[facts?.stepOf.get(e.id) ?? ""] : FIX_ENDS[prompt];
+    if (e.kind !== "model-call" || !kinds || !e.call?.endedAt) continue;
+    const ended = Date.parse(e.call.endedAt);
+    const near = (x: Ev): number => Math.abs(Date.parse(x.at) - ended);
+    let end: Ev | undefined;
+    for (const x of events) {
+      if (!kinds.some((p) => x.id.startsWith(p)) || facts?.never.has(x.id) || x.at < e.at || Date.parse(x.at) > ended + FIX_END_SLACK_MS) continue;
+      if (!end || near(x) < near(end)) end = x;
+    }
+    if (!end) continue;
+    (calls.get(end.id) ?? calls.set(end.id, []).get(end.id)!).push(e);
+    taken.add(e.id);
+  }
+  return { calls, taken };
+}
+
+/**
+ * A work entry from a trace event: the part of its summary before the colon is the title, the rest the outcome. `calls`: the model
+ * calls the step made, whose model, time and cost the entry carries.
+ */
+function workOf(c: Ctx, e: Ev, shots: ChatShot[] | undefined, calls: Ev[] = []): ChatEntry {
   const colon = e.summary.indexOf(": ");
   const title = colon >= 0 ? e.summary.slice(0, colon) : e.summary;
-  const outcome = colon >= 0 ? e.summary.slice(colon + 2) : null;
+  // A person's own action says whose it was (writeEvent names the person only to operators and maintainers).
+  const outcome = colon >= 0 ? e.summary.slice(colon + 2) : e.kind === "write" && e.actor.type === "person" ? t("by {login}", { login: e.actor.name }) : null;
   const callState = e.call?.state;
   const state = callState === "running" || /^(running|queued|claimed)\b/.test(outcome ?? "") || /^Build task (queued|claimed|running)/.test(e.summary) ? "running"
     : callState === "failed" || /\bfailed\b|^exit \d/.test(outcome ?? "") ? "failed" : "done";
-  const ended = e.call?.endedAt ? Date.parse(e.call.endedAt) : NaN;
-  const seconds = Number.isNaN(ended) ? null : Math.max(0, Math.round((ended - Date.parse(e.at)) / 1000));
-  const model = e.call?.model ?? (e.actor.type === "model" ? e.actor.name : null);
+  const first = calls.reduce((m, x) => (x.at < m ? x.at : m), e.at);
+  const ended = e.call?.endedAt ? Date.parse(e.call.endedAt) : calls.length ? Date.parse(e.at) : NaN;
+  const seconds = Number.isNaN(ended) ? null : Math.max(0, Math.round((ended - Date.parse(first)) / 1000));
+  const model = e.call?.model ?? (e.actor.type === "model" ? e.actor.name : calls.at(-1)?.call?.model ?? null);
+  const costs = [e.call?.costUsd ?? e.costUsd ?? null, ...calls.map((x) => x.call?.costUsd ?? null)].filter((v): v is number => v !== null);
   // A veiled reader keeps that work happened and when; the title comes from the prompt or the finding, the model says what ran.
   return {
     t: "work", id: `work:${e.id}`, at: e.at, state, title: c.veiled ? t("AutoCraft work") : title, model: c.veiled ? null : model, seconds,
-    costUsd: c.veiled ? null : e.call?.costUsd ?? e.costUsd ?? null,
+    costUsd: c.veiled || !costs.length ? null : costs.reduce((a, b) => a + b, 0),
     outcome: c.veiled ? null : outcome,
     detail: c.veiled || !e.head ? [] : [[t("Commit"), e.head.slice(0, 7)]],
     eventId: e.id,
@@ -337,14 +429,14 @@ async function shotsOf(db: Db, c: Ctx): Promise<Map<string, ChatShot[]>> {
   return out;
 }
 
-/** Longer text is no message anyone types (the command box's limit). */
-const TEXT_MAX = 4000;
+/** The command box's limit: the longest command text any surface takes. */
+const TEXT_MAX = COMMAND_TEXT_MAX;
 
 /**
- * POST /api/items/:repo/:n/chat { conversation, text }: what a person writes in the item's chat. The text is stored as their message,
- * then it is a question to Opus (the parser reads it as nothing and it has a "?") or a command through the command core, as the command
- * box runs it. Only the main conversation takes messages. Nothing is posted to GitHub beyond what a command writes. Returns the chat and
- * the lines the command answered with.
+ * POST /api/items/:repo/:n/chat { conversation, text }: what a person writes in the item's chat, run as the command box runs it
+ * (runItemText): stored as their message, then `ask <question>`, text the parser reads as nothing that holds a question mark, or text
+ * a model reads as only a question, goes to Opus, and anything else is a command through the command core. Only the main conversation takes messages. Nothing is posted to GitHub beyond what a
+ * command writes. Returns the chat and the lines the command answered with.
  */
 export async function postChat(db: Db, req: Req): Promise<{ chat: ItemChat; lines: string[] }> {
   const repo = req.params.repo!;
@@ -354,25 +446,15 @@ export async function postChat(db: Db, req: Req): Promise<{ chat: ItemChat; line
   if (!await canTalk(db, req.user, repo)) throw new HttpError(403, "only operators, and maintainers with write access to the repository, write in the chat");
   const b = req.json && typeof req.json === "object" && !Array.isArray(req.json) ? (req.json as Record<string, unknown>) : {};
   if (typeof b.text !== "string" || !b.text.trim()) throw new HttpError(400, "text is required");
-  if (b.text.length > TEXT_MAX) throw new HttpError(400, `text is over ${TEXT_MAX} characters`);
+  if (b.text.length > TEXT_MAX) throw new HttpError(400, t("The message is {chars} characters; the most AutoCraft takes is {max}.", { chars: b.text.length.toLocaleString("en-US"), max: TEXT_MAX.toLocaleString("en-US") }));
   const text = b.text;
   if (!(await loadItems(db, [{ repo, number: n }], "ref")).has(`${repo}#${n}`)) throw new HttpError(404, `${repo}#${n} is not an item AutoCraft has read`);
   const mainId = await ensureMainConversation(db, repo, n, req.user.login);
   if (b.conversation !== MAIN && String(b.conversation) !== String(mainId)) throw new HttpError(404, "only the main conversation takes messages");
   const parsed = parse(text, { repo });
-  const lines: string[] = [];
-  if (parsed.kind === "ambiguous" && parsed.understood === "" && text.includes("?")) {
-    await assertAskRate(db, req.user.login);
-    const [said] = await recordSaid(db, { login: req.user.login, via: "dashboard", text, items: [{ repo, number: n }], by: { canWrite: (r) => req.user.canWrite(r), role: req.user.role } });
-    const asked = await askOpus(db, req, repo, n, text);
-    if (said) {
-      if ("turnId" in asked) await linkMessage(db, said.id, { turnId: asked.turnId });
-      else await setMessageRefusal(db, said.id, asked.refusal);
-    }
-    if ("refusal" in asked) lines.push(asked.refusal);
-  } else {
-    lines.push(...(await runItemText(db, req, repo, n, text, parsed, null)).lines);
-  }
+  // Text the parser reads as nothing that holds a question mark is a question: it goes to Opus at once, with no command reading.
+  const question = parsed.kind === "ambiguous" && parsed.understood === "" && text.includes("?");
+  const { lines } = await runItemText(db, req, repo, n, text, parsed, null, { question });
   return { chat: await readChat(db, req), lines };
 }
 

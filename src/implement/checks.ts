@@ -4,8 +4,8 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { Db } from "../db/index.ts";
 import { assertFence } from "../db/fence.ts";
-import { guardedApi, inClusterApi } from "../build/kube-api.ts";
-import { describeHeader, execHelper, execWs } from "../build/workspaces.ts";
+import { guardedApi, inClusterApi, type KubeApi } from "../build/kube-api.ts";
+import { describeHeader, execHelper, execWs, WorkspaceInfraError } from "../build/workspaces.ts";
 import { SRC_ROOT, WORK_ROOT } from "../build/workspace-tool-specs.ts";
 import { DIFF_FLAGS } from "./diff.ts";
 import { findingsOf, patchLines, type Finding } from "../prepush/index.ts";
@@ -28,15 +28,18 @@ const STATUS_WAIT_SEC = 60;
 /** A `--since` past any log's end: a status call that returns only the header. */
 const NO_OUTPUT = "999999999999";
 
-/** The pod of workspace `wsId` through the in-cluster API; throws when this process is not in the cluster. */
-export function workspacePod(db: Db, wsId: number, cancelled: () => Promise<boolean> = async () => false): Pod {
-  const cluster = inClusterApi();
+/** A helper call that did not answer: a WorkspaceInfraError when its exec connection failed, else an error of the helper's own. */
+const failed = (r: { transport?: true }, message: string): Error => (r.transport ? new WorkspaceInfraError(502, message) : new Error(message));
+
+/** The pod of workspace `wsId` through `through`, by default the in-cluster API; throws when this process is not in the cluster. */
+export function workspacePod(db: Db, wsId: number, cancelled: () => Promise<boolean> = async () => false, through?: KubeApi): Pod {
+  const cluster = through ?? inClusterApi();
   if (!cluster) throw new Error("this runner is not in the cluster, so it cannot reach the workspace");
-  const api = guardedApi(cluster, () => assertFence(db));
+  const api = through ?? guardedApi(cluster, () => assertFence(db));
   return {
     async run(what, script, args, limitSec) {
       const start = await execWs(db, api, wsId, ["run", String(limitSec), "--background", "--", "bash", "-c", script, what, ...args], { tool: "report", args: { report: what }, timeoutMs: 30_000 });
-      if (start.header?.kind !== "started") throw new Error(`${what} did not start: ${describeHeader(start.header)}${start.error ? `: ${start.error}` : ""}`);
+      if (start.header?.kind !== "started") throw failed(start, `${what} did not start: ${describeHeader(start.header)}${start.error ? `: ${start.error}` : ""}`);
       const n = String(start.header.n);
       for (;;) {
         if (await cancelled()) {
@@ -44,7 +47,7 @@ export function workspacePod(db: Db, wsId: number, cancelled: () => Promise<bool
           throw new Error(`${what} was stopped: the job was cancelled`);
         }
         const st = await execHelper(db, api, wsId, ["status", n, "--wait", String(STATUS_WAIT_SEC), "--since", NO_OUTPUT], { maxOut: 64 * 1024, timeoutMs: (STATUS_WAIT_SEC + 30) * 1000 });
-        if (st.header?.kind !== "status") throw new Error(`${what}: ${describeHeader(st.header)}${st.error ? `: ${st.error}` : ""}`);
+        if (st.header?.kind !== "status") throw failed(st, `${what}: ${describeHeader(st.header)}${st.error ? `: ${st.error}` : ""}`);
         if (st.header.state !== "running") return { exit: st.header.exit, state: st.header.state };
       }
     },
@@ -52,9 +55,9 @@ export function workspacePod(db: Db, wsId: number, cancelled: () => Promise<bool
       const r = await execHelper(db, api, wsId, ["cat", path, String(max)], { maxOut: max + 64 * 1024, timeoutMs: 120_000 });
       const h = r.header;
       if (h?.kind === "error" && h.code === "nofile") return null;
-      if (h?.kind !== "ok" || h.fields.length !== 2) throw new Error(`reading ${path}: ${describeHeader(h)}${r.error ? `: ${r.error}` : ""}`);
+      if (h?.kind !== "ok" || h.fields.length !== 2) throw failed(r, `reading ${path}: ${describeHeader(h)}${r.error ? `: ${r.error}` : ""}`);
       const [size, sha] = h.fields;
-      if (r.truncated || r.body.length !== Number(size) || createHash("sha256").update(r.body).digest("hex") !== sha) throw new Error(`reading ${path}: the file was cut in transfer`);
+      if (r.truncated || r.body.length !== Number(size) || createHash("sha256").update(r.body).digest("hex") !== sha) throw failed(r, `reading ${path}: the file was cut in transfer`);
       return r.body;
     },
   };

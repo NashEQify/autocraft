@@ -7,6 +7,7 @@ import type { Req } from "../src/dash/types.ts";
 import { resumeStage } from "../src/data/control/index.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { everySeq, mapSeq } from "../src/async-seq.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 /** The item is in the pipeline's scope (the workflow scope fragment), read as the planner reads it. */
 const inPilot = async (db: Db, repo: string, number: number): Promise<boolean> =>
@@ -81,7 +82,7 @@ test("the surge breaker trips on many new outside items, holds only those, and s
 
 test("an operator sees the authors with held items and releases everything held for one of them", async () => {
   const { db, add } = await setup();
-  await db.run(db.k.insertInto("repos").values({ name: "app", visibility: "public" }));
+  await putRepos(db, { name: "app", visibility: "public" });
   await setOutsideLimits(db, "op", { prsPerDay: 1, issuesPerDay: 1, surgePerHour: 0 });
   const busy = [await add("Busy", "pr", 60), await add("busy", "pr", 50), await add("busy", "pr", 40)];
   await add("busy", "issue", 55);

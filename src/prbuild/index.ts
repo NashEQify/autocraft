@@ -32,17 +32,25 @@ export type PrBuildDeps = { fetchCrates: CratesFetcher; /** The PR's base commit
  * The repos of `repos`, and of those with a queued build, with work for a pr-build job: a PR to build, a queued build whose task ended, whose PR moved on or that must stop, or a failure that now disagrees with CI. Reads only.
  */
 export async function prBuildsDue(db: Db, repos: readonly string[]): Promise<string[]> {
+  return [...new Set((await prBuildItemsDue(db, repos)).map((r) => r.repo))];
+}
+
+/** The PRs of `repos` whose job has work, as prBuildsDue: a head to build, a queued build to collect or end, a late disagreement to note. */
+export async function prBuildItemsDue(db: Db, repos: readonly string[]): Promise<{ repo: string; number: number }[]> {
   return await withConfig(db, async () => {
     const onIn = (r: string): boolean => config(db).repo(r).buildFeature("pr-builds");
     const on = new Set(repos.filter(onIn));
     const [selected, late, pending] = await db.together(() => Promise.all([selectPrBuildsIn(db, [...on]), on.size ? loadLateDisagreements(db) : [], loadPendingPrBuilds(db)]));
     const inScope = await loadInScope(db, pending.filter((p) => onIn(p.repo)).map((p) => ({ repo: p.repo, number: p.number })));
-    const due = new Set([...late.map((d) => d.repo).filter((r) => on.has(r)), ...[...selected].filter(([, cs]) => cs.some((c) => c.rust !== false)).map(([r]) => r)]);
+    const due = new Map<string, { repo: string; number: number }>();
+    const add = (r: { repo: string; number: number }): void => { due.set(`${r.repo}#${r.number}`, { repo: r.repo, number: r.number }); };
+    for (const d of late) if (on.has(d.repo)) add(d);
+    for (const cs of selected.values()) for (const c of cs) if (c.rust !== false) add(c);
     for (const p of pending) {
       if (!onIn(p.repo) || p.itemState !== "OPEN" || p.currentHead !== p.headSha || p.taskId === null || !inScope.has(`${p.repo}#${p.number}`)
-        || (p.taskState !== null && (TERMINAL as readonly string[]).includes(p.taskState))) due.add(p.repo);
+        || (p.taskState !== null && (TERMINAL as readonly string[]).includes(p.taskState))) add(p);
     }
-    return [...due];
+    return [...due.values()];
   });
 }
 
@@ -50,17 +58,18 @@ export type PrBuildSummary = { queued: number; passed: number; failed: number; e
 
 const oneLine = (s: string): string => s.replace(/\s+/g, " ").trim().slice(0, SUMMARY_LIMIT);
 
-/** Reads the finished tasks of the repo's queued builds and records their state. */
-export async function collectPrBuilds(db: Db, repo: string, log: (line: string) => void = console.log): Promise<Omit<PrBuildSummary, "queued">> {
+/** Reads the finished tasks of the repo's queued builds (only PR `number`'s, when given) and records their state. */
+export async function collectPrBuilds(db: Db, repo: string, log: (line: string) => void = console.log, number?: number): Promise<Omit<PrBuildSummary, "queued">> {
   const s = { passed: 0, failed: 0, errors: 0, stale: 0, retried: 0, disagreements: 0 };
-  const pending = await loadPendingPrBuilds(db, repo);
+  const mine = <T extends { number: number }>(list: T[]): T[] => (number === undefined ? list : list.filter((x) => x.number === number));
+  const pending = mine(await loadPendingPrBuilds(db, repo));
   const on = await featureOn(db, "pr-builds", repo);
   const refs = pending.map((p) => ({ repo: p.repo, number: p.number }));
   const taskIds = pending.flatMap((p) => (p.taskId === null ? [] : [p.taskId]));
   const [tasks, scope, checks] = pending.length ? await db.together(() => Promise.all([
     loadTasks(db, taskIds),
     on ? buildScope(db, repo, pending.map((p) => p.number)) : Promise.resolve(new Set<number>()),
-    loadChecks(db, refs, { checksOnlyIfFailing: true }),
+    loadChecks(db, refs, { checksOnlyIfNotGreen: true }),
   ])) : [new Map(), new Set<number>(), new Map()];
   for (const p of pending) {
     const release = await leaseItem(db, `pr:${p.repo}#${p.number}`, log);
@@ -116,7 +125,7 @@ export async function collectPrBuilds(db: Db, repo: string, log: (line: string) 
     } finally { await release(); }
   }
   // CI can finish after our build: the failure then disagrees with it. Noted once; the disagree flag keeps it from repeating.
-  const late = await loadLateDisagreements(db, repo);
+  const late = mine(await loadLateDisagreements(db, repo));
   const flagged = await settlePrBuilds(db, late.map((d) => ({ key: headKey(d.repo, d.number, d.head), from: "failed" as const, set: { state: "failed", ciOverall: "success", disagree: true } })));
   for (const d of late) {
     if (!flagged.has(headKey(d.repo, d.number, d.head))) continue;
@@ -126,17 +135,20 @@ export async function collectPrBuilds(db: Db, repo: string, log: (line: string) 
   return s;
 }
 
-/** The job step: collect finished builds (also while the switch is off, which stops the queued ones), then queue the builds of new heads while it is on. */
-export async function runPrBuilds(db: Db, repo: string, log: (line: string) => void = console.log, deps: PrBuildDeps = { fetchCrates: ghCrates }): Promise<PrBuildSummary> {
+/**
+ * The job step: collect finished builds (also while the switch is off, which stops the queued ones), then queue the builds of new heads
+ * while it is on; with `number`, only that PR's (a per-item job). Each PR's lease keeps two jobs off one PR.
+ */
+export async function runPrBuilds(db: Db, repo: string, log: (line: string) => void = console.log, deps: PrBuildDeps = { fetchCrates: ghCrates }, number?: number): Promise<PrBuildSummary> {
   const zero: PrBuildSummary = { queued: 0, passed: 0, failed: 0, errors: 0, stale: 0, retried: 0, disagreements: 0 };
-  const out: PrBuildSummary = { ...zero, ...await collectPrBuilds(db, repo, log) };
+  const out: PrBuildSummary = { ...zero, ...await collectPrBuilds(db, repo, log, number) };
   if (!await featureOn(db, "pr-builds", repo)) return out;
   const scope = await scopeOf(db, repo);
   const rows: NewPrBuild[] = [];
   const errors: { repo: string; number: number; head: string; scope: string; summary: string }[] = [];
   const releases: (() => Promise<void>)[] = [];
   try {
-    for (const c of await selectPrBuilds(db, repo)) {
+    for (const c of (await selectPrBuilds(db, repo)).filter((x) => number === undefined || x.number === number)) {
       if (c.rust === null) {
         const r = await cachedCrates(repo, c.head, deps.fetchCrates, db);
         if (!r.ok) {

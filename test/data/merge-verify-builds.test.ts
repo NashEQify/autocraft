@@ -28,10 +28,11 @@ function both(name: string, fn: (db: Db) => Promise<unknown>): void {
 
 const refs = (n: number) => Array.from({ length: n }, (_, i) => ({ repo: "app", number: i + 1 }));
 
-/** `n` open PRs in a live workflow, each with a planned verification, a queued build, a planned screenshot run and a run approval at head `h<number>`. */
+/** `n` open PRs in a live workflow of the repo "app", which is on, each with a planned verification, a queued build, a planned screenshot run and a run approval at head `h<number>`. */
 async function seed(db: Db, n: number): Promise<void> {
   const q = queryDb(db);
   const k = q.k as any;
+  await q.run(k.insertInto("tracked_repos").values({ name: "app", pipeline: 1 }).onConflict((oc: any) => oc.column("name").doUpdateSet({ pipeline: 1 })));
   for (const r of refs(n)) {
     await q.run(k.insertInto("items").values({ repo: r.repo, number: r.number, kind: "pr", state: "OPEN", head_oid: `h${r.number}`, title: "t", created_at: T0, updated_at: T0 }));
     await q.run(k.insertInto("item_workflows").values({ repo: r.repo, number: r.number, kind: "pr", entry: "review", state: "running", started_by: "x", started_at: T0, started_via: "test", updated_at: T0 }));

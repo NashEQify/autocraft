@@ -35,13 +35,31 @@ export type BatchRow = {
   merge_sha?: string | null;
   ci_reruns?: number;
   ci_rerun_at?: string | null;
+  /** When the first batch PR of its lineage opened: upstream CI started then. A rebuild carries its parent's. */
+  opened_at?: string | null;
+  /** 1: built by a top-up or a rebuild of one; a lineage is topped up at most once. */
+  topped_up?: number;
+  /** Merge train: the car this batch is built on (base_sha is its tip); null: built on the default branch. */
+  below_id?: number | null;
+  /** The default branch head under the train's bottom car; null: base_sha. */
+  root_sha?: string | null;
+  /** 1: a split half or a traced PR's test, built beside the train on the failed car's base; nothing is built on it. */
+  side?: number;
 };
 export type BatchView = BatchRow & { members: BatchMember[] };
 export type BatchRun = { active: BatchView[]; size: number };
-export type BatchPatch = Partial<Pick<BatchRow, "state" | "commit_sha" | "task_id" | "retries" | "pr_number" | "pr_url" | "summary" | "fork" | "merge_sha" | "build_state" | "build_tries" | "ci_reruns" | "ci_rerun_at" | "base_sha">>;
+export type BatchPatch = Partial<Pick<BatchRow, "state" | "commit_sha" | "task_id" | "retries" | "pr_number" | "pr_url" | "summary" | "fork" | "merge_sha" | "build_state" | "build_tries" | "ci_reruns" | "ci_rerun_at" | "base_sha" | "opened_at">>;
 export type NewBatch = {
   repo: string; baseSha: string; commitSha: string; parentId: number | null; taskId: number | null; members: BatchMember[]; at: string;
   build: "pending" | "skipped" | null; runId: string; prs: number[];
+  /** The batch is a top-up, or a rebuild of one. */
+  toppedUp?: boolean;
+  /** When the first batch PR of its lineage opened (a rebuild carries its parent's). */
+  openedAt?: string;
+  /** Merge train: the car it is built on, the default branch head under the train (when not `baseSha`), and whether it is built beside the train. */
+  belowId?: number | null;
+  rootSha?: string | null;
+  side?: boolean;
 };
 export type StageRow = { repo: string; number: number; stage: string; at: string; actor: string | null; note: string | null };
 /** An audit row a caller hands a writer: `target` is `repo#number`, `repo:branch` or null. */
@@ -56,7 +74,8 @@ export type AttemptInput = {
 };
 export type WaitingRun = { id: number; name: string; event: string };
 export type RunApproval = { head: string; runs: WaitingRun[]; approved: number[]; reread: boolean; failed: Record<string, number>; crossRepo: boolean; checkedAt: string; approvedAt: string | null };
-export type VerificationFact = { head: string; state: VerificationState; kind: string; summary: string | null; note: string | null; inconclusive: boolean; finishedAt: string | null };
+/** `errors`: the runs at the head made over an errored verification (src/core/rules.ts verifyRetryAt). */
+export type VerificationFact = { head: string; state: VerificationState; kind: string; summary: string | null; note: string | null; inconclusive: boolean; finishedAt: string | null; errors: number };
 export type UnknownState = { head: string; since: string; reads: number; rereads: number; stuck: boolean };
 /** `membersReviewed`: every member has a final take or take-fix review at its batched head, the head of its newest verdict review, or is approved for merge and handed over at that head with a clean pre-merge review. */
 export type BatchOfPr = { id: number; repo: string; branch: string; state: BatchState; commitSha: string; prNumber: number | null; members: BatchMember[]; membersReviewed: boolean };
@@ -71,14 +90,22 @@ export type MergeFacts = {
   batchStates: Map<HeadRef, "batch-checking" | "in-batch" | "batch-failed">;
   /** When the batch of each `batch-failed` head failed. */
   batchFailedAt: Map<HeadRef, string>;
+  /** Per PR, the batches it failed alone in on CI (one member, not closed by a person or by a review), oldest first: the head, when, and the batch's summary. */
+  aloneFailures: Map<RefKey, { batch: number; head: string; at: string; reason: string }[]>;
   /** Heads whose screenshots show a clear regression, and when that was found. */
   regressions: Map<HeadRef, { summary: string | null; at: string }>;
   /** Members of a checking or open batch. */
   activeBatched: Set<RefKey>;
+  /** Members of an active batch the default branch outran (batchOutrun, src/core/rules.ts). */
+  outrunBatched: Set<RefKey>;
   /** The active batch each of its integration PRs belongs to, members in order. */
   integration: Map<RefKey, BatchOfPr>;
   /** Refs that are, or were, the PR of some batch. */
   batchPrs: Set<RefKey>;
+  /** Heads whose combining with the overlapping PRs before them in a batch failed (src/merge/overlap.ts), with the last reason. */
+  overlapFailures: Map<HeadRef, { failures: number; reason: string | null }>;
+  /** Heads whose combination in a batch changed lines of their own diff. */
+  combinedHeads: Set<HeadRef>;
 };
 export type BatchMembership = { batchId: number; state: string; branch: string; prNumber: number | null };
 export type BatchPageView = { batch: BatchView; parent: BatchState | null; children: { id: number; createdAt: string }[] };

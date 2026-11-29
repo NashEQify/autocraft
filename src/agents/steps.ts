@@ -189,7 +189,7 @@ export type OpusValue = { review: OpusReview; text: string };
 export const REVIEW_OPUS: ClaudeStep<OpusPr, OpusValue, ReferenceCtx> = {
   provider: "claude", id: "review.opus",
   toPrompt: (x) => [x], size: () => 1,
-  lint: { fields: ["summary", "why", "public texts", "claims", "fixes"], make: (x, c) => async (text, stage) => {
+  lint: { fields: ["summary", "why", "public texts", "claims", "fixes", "doubts", "decision"], make: (x, c) => async (text, stage) => {
     const own = lintOpusReply(text, x.ref, x.unapplied_fixes, x.body, x.workflow === true);
     if (own === null) return null;
     // The review's public text and fixes reach GitHub without a person reading them: they may not carry the owner statements it was shown.
@@ -206,7 +206,7 @@ export { rawReason };
 export const PREMERGE_OPUS: ClaudeStep<OpusPr & { ref: string }, PremergeReview, ReferenceCtx> = {
   provider: "claude", id: "premerge.opus",
   toPrompt: (x) => [x], size: () => 1,
-  lint: { fields: ["findings", "claims"], make: (x, c) => async (text, stage) => {
+  lint: { fields: ["findings", "claims", "doubts", "decision"], make: (x, c) => async (text, stage) => {
     const own = lintPremerge(text, x.ref, x.body);
     if (own === null) return null;
     // Findings and their fixes become fix-up fixes and claims, which reach GitHub: no owner statement it was shown may be in them.
@@ -250,6 +250,8 @@ export const CONVERSATION: ClaudeStep<ConversationInput, ConversationReply, Conv
   lint: { fields: ["cards[].text", "cards[].steps[].body", "cards[].steps[].title"], make: (_x, c) => async (text, stage) => (await parseReply(c.db, c.repo, c.n, text) ? referenceProblems(commentTexts(text), c.dir, c.semantic, { stage }) : null) },
   parse: async (text, _x, ctx, c) => { const r = await parseReply(c.db, c.repo, c.n, text, dropTexts(ctx.problems)); return r === null ? null : { value: r }; },
 };
+/** The same step for a question asked on Discord: its call runs in Interactive slots (src/remote/interactive-slots.ts). */
+export const CONVERSATION_INTERACTIVE: ClaudeStep<ConversationInput, ConversationReply, ConversationCtx> = { ...CONVERSATION, id: "interactive.conversation-turn" };
 
 /** The plan reply as parsed, valid or not: an invalid plan is asked for again (the last reading stands after the last attempt). */
 export type PlanCtx = { ref: string; crates: Crate[]; label: string | null; ci: boolean };

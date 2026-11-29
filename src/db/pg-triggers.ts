@@ -21,8 +21,18 @@ import { pgScopeViews, SCOPED_SCHEMA } from "./scoped.ts";
 import { splitStageTripsPg, TRIP_SPLIT_VERSION } from "./trip-split.ts";
 import { featuresRepoOnlyPg, FEATURES_REPO_ONLY_VERSION } from "./feature-repo-only.ts";
 import { pingsSettledPg, PINGS_SETTLED_VERSION } from "./pings-settled.ts";
+import { fixupDiffHeldPg, FIXUP_DIFF_VERSION } from "./fixup-diff-held.ts";
+import { sonarOptionalPg, SONAR_OPTIONAL_VERSION } from "./sonar-optional.ts";
+import { repoSwitchPg, REPO_SWITCH_VERSION } from "./repo-switch.ts";
+import { postmergeHeldPg, POSTMERGE_HELD_VERSION } from "./postmerge-held.ts";
+import { switchOffUnapprovedPg, SWITCH_OFF_VERSION } from "./switch-off-unapproved.ts";
+import { runsRecheckPg, RUNS_RECHECK_VERSION } from "./runs-recheck.ts";
+import { workflowsRefusalsPg, WORKFLOWS_REFUSALS_VERSION } from "./workflows-refusals.ts";
+import { unsureRereviewPg, UNSURE_REREVIEW_VERSION } from "./unsure-rereview.ts";
+import { ownersExplicitPg, OWNERS_EXPLICIT_VERSION } from "./owners-explicit.ts";
 import { retireFixAttemptsPg } from "./fix-retire.ts";
 import { backfillRefusalsPg } from "./refused-runs.ts";
+import { backfillRunTokensPg } from "./run-tokens.ts";
 import { holdsToItemsPg, HOLDS_TO_ITEMS_VERSION } from "./holds-to-items.ts";
 import { chatBackfillPg, CHAT_BACKFILL_VERSION } from "./chat-backfill.ts";
 import { PG_SCHEMA_GENERATION } from "./pg-generation.ts";
@@ -184,7 +194,7 @@ let stamp: string | undefined;
 /** The schema stamp a migrated Postgres database stores in settings: the schema file's stamp and the trigger and view generators. */
 export function pgStamp(): string {
   return stamp ??= createHash("sha256").update(pgSchemaStamp()).update(pgTriggerSql()).update(JSON.stringify(pgScopeViews("app"))).update(PIN_SEARCH_PATH)
-    .update(JSON.stringify(BOOKKEEPING_COLUMNS)).update(`trip-split ${TRIP_SPLIT_VERSION}`).update(`features-repo-only ${FEATURES_REPO_ONLY_VERSION}`).update(`holds-to-items ${HOLDS_TO_ITEMS_VERSION}`).update(`chat-backfill ${CHAT_BACKFILL_VERSION}`).update(`pings-settled ${PINGS_SETTLED_VERSION}`).digest("hex").slice(0, 16);
+    .update(JSON.stringify(BOOKKEEPING_COLUMNS)).update(`trip-split ${TRIP_SPLIT_VERSION}`).update(`features-repo-only ${FEATURES_REPO_ONLY_VERSION}`).update(`holds-to-items ${HOLDS_TO_ITEMS_VERSION}`).update(`chat-backfill ${CHAT_BACKFILL_VERSION}`).update(`pings-settled ${PINGS_SETTLED_VERSION}`).update(`fixup-diff-held ${FIXUP_DIFF_VERSION}`).update(`sonar-optional ${SONAR_OPTIONAL_VERSION}`).update(`repo-switch ${REPO_SWITCH_VERSION}`).update(`postmerge-held ${POSTMERGE_HELD_VERSION}`).update(`switch-off-unapproved ${SWITCH_OFF_VERSION}`).update(`runs-recheck ${RUNS_RECHECK_VERSION}`).update(`unsure-rereview ${UNSURE_REREVIEW_VERSION}`).update(`owners-explicit ${OWNERS_EXPLICIT_VERSION}`).update(`workflows-refusals ${WORKFLOWS_REFUSALS_VERSION}`).digest("hex").slice(0, 16);
 }
 
 export type { PgClient };
@@ -260,8 +270,20 @@ export async function migratePg(client: PgClient, opts: MigrationOpts = {}): Pro
     await m.step({ label: "features", run: () => featuresRepoOnlyPg(client) });
     await m.step({ label: "holds", run: () => holdsToItemsPg(client) });
     await m.step({ label: "refused runs", table: "agent_runs", run: () => backfillRefusalsPg(client) });
+    await m.step({ label: "run tokens", table: "agent_runs", run: () => backfillRunTokensPg(client) });
     await m.step({ label: "chat", run: () => chatBackfillPg(client) });
     await m.step({ label: "status pings", run: () => pingsSettledPg(client) });
+    await m.step({ label: "fix-up diff holds", table: "fixups", run: () => fixupDiffHeldPg(client) });
+    await m.step({ label: "optional checks", table: "settings", run: () => sonarOptionalPg(client) });
+    await m.step({ label: "repo switches", table: "tracked_repos", run: () => repoSwitchPg(client) });
+    await m.step({ label: "held post-merge trip", table: "stage_trips", run: () => postmergeHeldPg(client) });
+    await m.step({ label: "switch off unapproved repos", table: "tracked_repos", run: () => switchOffUnapprovedPg(client) });
+    await m.step({ label: "recheck refused CI runs", table: "ci_run_approvals", run: () => runsRecheckPg(client) });
+    await m.step({ label: "review again the unsure reviews of the old rules", table: "opus_review_history", run: () => unsureRereviewPg(client) });
+    await m.step({ label: "explicit repo owners", table: "repos", run: () => ownersExplicitPg(client) });
+    // A table made before owners were explicit keeps the column's old default; an insert must name the owner.
+    await m.step({ label: "repos owner: no default", table: "repos", sql: ["ALTER TABLE repos ALTER COLUMN owner DROP DEFAULT"] });
+    await m.step({ label: "run again the pushes refused for workflow files", table: "conflict_merges", run: () => workflowsRefusalsPg(client) });
     await copyStatePg(client, m);
     await m.ddl(schema.filter(builtAfterCopy).join("\n"), "after the copy");
     await m.step({ label: "stamp", run: async () => void (await client.query(`INSERT INTO settings (key, value) VALUES ('schema_stamp', $1), ('schema_generation', $2)

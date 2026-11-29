@@ -33,6 +33,8 @@ export type HealthFacts = {
   jobCapacity: string | null;
   /** Live workflows whose check keeps failing (src/workflow/advance.ts), as the runner stored them last. */
   workflowFailures: jobs.WorkflowFailure[];
+  /** The live workflows and merge batches the stall guard found stalled (src/workflow/stall-guard.ts). */
+  stalls: jobs.StallRecord[];
   leaders: LeaderFacts[];
   endpoint: EndpointStatus | null;
   envs: HealthEnv[];
@@ -48,13 +50,20 @@ export type HealthFacts = {
   deadlines: DeadlineStop[];
   stepRuns: StepRun[];
   liveness: Liveness | null;
+  /** The item states derived in shadow (planner.loadStatusHealth): faults and rows past their deadline. */
+  itemStatus: Awaited<ReturnType<typeof planner.loadStatusHealth>>;
   userTokens: { login: string; updated_at: string }[];
   removals: { ack: string | null; rows: RemovalRow[] };
   unboundLogins: number;
   surge: { trip: TripRow | undefined; held: number };
   runner: RunnerHealth | null;
   takers: TakerRow[] | null;
+  /** The merge step's reads of whether a PR's CI still holds on the default branch, over the last day (audit merge-freshness). */
+  freshness: { target: string | null; details: string | null; at: string }[];
 };
+
+/** How far back the freshness check reads the merge step's freshness reads. */
+export const FRESHNESS_WINDOW_MS = 24 * 3_600_000;
 
 export type HealthOptions = {
   thresholds: HealthThresholds; leaderStaleMs: number; taskQueuedMs: number; foreignWarnMs: number;
@@ -82,7 +91,7 @@ export async function loadHealthFacts(db: Db, nowMs: number, o: HealthOptions): 
   const cutoff = new Date(nowMs - o.taskQueuedMs).toISOString();
   const from = new Date(nowMs - o.foreignWarnMs).toISOString();
   const [lanes, endpoint, envs, queuedAll, queuedPublic, confidentialReadyAt, privateQueued, envWaits, syncRuns, syncState, tracked, repoErrors, deadlines, stepRuns, liveness,
-    userTokens, ack, removalRows, trip, held, runner, takers, leaders] = await db.together(() => Promise.all([
+    userTokens, ack, removalRows, trip, held, runner, takers, leaders, itemStatus, freshness] = await db.together(() => Promise.all([
     jobs.loadLaneState(db, ["mark"]),
     build.loadEndpointStatus(db),
     q.all(q.k.selectFrom("build_envs").select(["id", "label", "kind", "last_seen_at", "created_at", "health", "health_at"]).where("enabled", "=", 1).orderBy("id")),
@@ -108,15 +117,17 @@ export async function loadHealthFacts(db: Db, nowMs: number, o: HealthOptions): 
     runners.loadRunnerHealth(db, nowMs, o.thresholds),
     o.discord ? loadTakerRows(db, nowMs) : Promise.resolve(null),
     Promise.all(LEADER_ROLES.map(async (role): Promise<LeaderFacts> => ({ role, status: await leaderStatus(db, role, o.leaderStaleMs, nowMs) }))),
+    planner.loadStatusHealth(db, new Date(nowMs).toISOString()),
+    q.all(q.k.selectFrom("audit").select(["target", "details", "at"]).where("action", "=", "merge-freshness").where("at", ">=", new Date(nowMs - FRESHNESS_WINDOW_MS).toISOString())),
   ]));
   // Reading the unbound logins costs a scan, so it waits for an error that could make it matter.
   const unbound = syncState.author_ids_error ? new Set((await mirror.loadUnboundLoginPrs(db)).map((r) => r.login)).size : 0;
   const ackAt = ack?.at ?? null;
   return {
-    heartbeat: lanes.get("mark|heartbeat|")?.value ?? null, tickFailure: failureOf(lanes.get("mark|tick_failure|")?.value), jobCapacity: lanes.get("mark|job_capacity|")?.value ?? null, workflowFailures: jobs.workflowFailuresOf(lanes.get(`mark|${jobs.WORKFLOW_FAILURES_MARK}|`)?.value),
+    heartbeat: lanes.get("mark|heartbeat|")?.value ?? null, tickFailure: failureOf(lanes.get("mark|tick_failure|")?.value), jobCapacity: lanes.get("mark|job_capacity|")?.value ?? null, workflowFailures: jobs.workflowFailuresOf(lanes.get(`mark|${jobs.WORKFLOW_FAILURES_MARK}|`)?.value), stalls: jobs.stallsOf(lanes.get(`mark|${jobs.STALLS_MARK}|`)?.value),
     leaders, endpoint, envs: envs as HealthEnv[],
     queued: { all: queuedAll, withoutPrivate: queuedPublic }, confidentialReadyAt, privateQueued, envWaits,
-    syncRuns, syncState, tracked, repoErrors, deadlines, stepRuns, liveness,
-    userTokens, removals: { ack: ackAt, rows: removalRows }, unboundLogins: unbound, surge: { trip, held: held.surge }, runner, takers,
+    syncRuns, syncState, tracked, repoErrors, deadlines, stepRuns, liveness, itemStatus,
+    userTokens, removals: { ack: ackAt, rows: removalRows }, unboundLogins: unbound, surge: { trip, held: held.surge }, runner, takers, freshness,
   };
 }

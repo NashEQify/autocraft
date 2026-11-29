@@ -5,7 +5,7 @@
 import { tk } from "../i18n/index.ts";
 import { WEIGHT_NORMAL, WEIGHT_WORDS, type Control, type Entry, type WeightWord } from "./types.ts";
 
-export type CommandWord = "review" | "fix-up" | "implement" | "merge" | "drop" | "fix" | "backlog" | "close" | "hold" | "resume" | "take" | "release" | "autorepin";
+export type CommandWord = "review" | "fix-up" | "implement" | "merge" | "drop" | "fix" | "ask-author" | "backlog" | "close" | "hold" | "resume" | "take" | "release" | "autorepin";
 
 export type CommandDef = {
   word: CommandWord;
@@ -53,8 +53,8 @@ export const COMMANDS: readonly CommandDef[] = [
   },
   {
     word: "merge", usage: "merge", aliases: ["merge queue", "merge-queue", "mergequeue", "land", "ship"], entry: "merge",
-    short: tk("Approve for merge; on a pull request nobody started, the merge queue."),
-    does: tk("Approves the merge. On a started item the steps stay the same and end in a merge. A pull request nobody started goes straight to the merge queue, with no review."),
+    short: tk("Approve the merge once the fixes are done; on a pull request nobody started, the merge queue."),
+    does: tk("Approves the merge once any outstanding fixes or implementation are done, with no full review; review and merge approves it if the full review finds no blocker, once its recommended fixes are done. AutoCraft makes the fixes and merges on green CI. On a started item the steps stay the same and end in a merge; on an open recommendation, it runs the recommendation, then merges. A pull request nobody started goes straight to the merge queue, with no review."),
     back: tk("Only at a blocker."),
     example: "merge",
   },
@@ -67,10 +67,17 @@ export const COMMANDS: readonly CommandDef[] = [
   },
   {
     word: "fix", usage: "fix <part or instructions>", aliases: [], entry: null, answer: true,
-    short: tk("Fix the named findings, or what your words after fix say."),
-    does: tk("Runs the fix-up on the named findings or changes, by number or by words from the title, then reviews again. Words that match no part are instructions: the fix-up does what they say, with the planned findings. With no part, fix is fix-up; if the review lists no fix, it fixes what the review found."),
-    back: tk("As the plan said before."),
-    example: "fix the export normals, then merge",
+    short: tk("Fix the named findings, or do what your words after fix say and merge."),
+    does: tk("Runs the fix-up on the named findings or changes, by number or by words from the title, then reviews again. Words that match no part are your instructions: AutoCraft does what they say, with the planned findings, in any file but the protected ones and with no limit on changed lines. Instructions approve the work they describe: once the patch check finds the change does what they ask and nothing more, AutoCraft merges on green CI and a clean pre-merge check, with no new full review. On a pull request nobody started the instructions are made first; with review or fix-up, that review follows them; on an issue the implementation gets them. Instructions can also follow review, fix-up, implement or merge after a colon: implement: store it per document. Add don't merge, review only or hold after to have the work come back to you instead. With no part, fix is fix-up; if the review lists no fix, it fixes what the review found."),
+    back: tk("With instructions: only at a blocker, or when the work is done if you said don't merge. With parts: as the plan said before."),
+    example: "fix the export normals and add a test for empty meshes",
+  },
+  {
+    word: "ask-author", usage: "ask author [<your words for the author>]", aliases: ["ask the author"], entry: null,
+    short: tk("Ask the pull request's author to finish or fix it, and wait for their push."),
+    does: tk("Posts one comment to the author with what the review found and the fixes it lists, and your own words when you add them. AutoCraft runs nothing on the pull request until the author pushes; it then reviews the new commits. A comment by the author without a push keeps it waiting. Any command replaces the wait."),
+    back: tk("When the review of the author's new commits is done, with one recommendation. If the merge is approved: only at a blocker."),
+    example: "ask author to wire the group editor into the tab bar",
   },
   {
     word: "backlog", usage: "backlog", aliases: ["park"], entry: null,
@@ -94,9 +101,9 @@ export const COMMANDS: readonly CommandDef[] = [
     example: "hold",
   },
   {
-    word: "resume", usage: "resume", aliases: ["continue", "carry on", "unpause"], entry: null,
+    word: "resume", usage: "resume", aliases: ["carry on", "unpause"], entry: null,
     short: tk("Go on with a held item."),
-    does: tk("Goes on with a held item where it was, with its merge approval, now in your name. yes does the same. If the author pushed commits meanwhile, AutoCraft reviews them first. An item nobody started goes back to how it was."),
+    does: tk("Goes on with a held item where it was, with its merge approval, now in your name. yes and continue do the same. If the author pushed commits meanwhile, AutoCraft reviews them first. An item nobody started goes back to how it was."),
     back: tk("As the plan said before the hold."),
     example: "resume",
   },
@@ -126,12 +133,28 @@ export const COMMANDS: readonly CommandDef[] = [
   },
 ];
 
+/**
+ * `ask <question>`: a question about the item, answered in words where it was asked; it runs no command. Not a workflow command, so
+ * the parser leaves it to askedQuestion (parse.ts); `ask author` stays that command. Help lists it after the workflow commands.
+ */
+export const ASK: Omit<CommandDef, "word" | "entry"> & { word: "ask"; entry: null } = {
+  word: "ask", usage: "ask <question>", aliases: [], entry: null,
+  short: tk("Ask the model about the item; it answers where you asked and changes nothing."),
+  does: tk("Opus reads the item, its discussion and its code, and answers in the same place: a reply on GitHub or Discord, or the item's chat. Everyone who can see the item can read the answer. It changes nothing; it may recommend a command, which runs only when someone sends it. It runs on your own Task Runner."),
+  back: tk("With the answer."),
+  example: "ask why does the preview lose the alpha channel?",
+};
+
+export type HelpCommand = CommandDef | typeof ASK;
+/** Every command as Help lists it: the workflow commands, then ask. */
+export const HELP_COMMANDS: readonly HelpCommand[] = [...COMMANDS, ASK];
+
 /** The words that mean a hold, lower case. */
 export const HOLD_WORDS: readonly string[] = COMMANDS.filter((c) => c.word === "hold").flatMap((c) => [c.word, ...c.aliases]);
 
 /** Answers that run the open recommendation as it stands, lower case and without punctuation. */
 export const YES_WORDS: readonly string[] = [
-  "yes", "y", "yep", "yeah", "yup", "ok", "okay", "approve", "approved", "lgtm", "looks good", "looks good to me", "looks great", "go", "go ahead", "go for it", "sounds good", "do it", "ship it",
+  "yes", "y", "yep", "yeah", "yup", "ok", "okay", "approve", "approved", "lgtm", "looks good", "looks good to me", "looks great", "go", "go ahead", "go for it", "sounds good", "do it", "ship it", "proceed", "continue",
 ];
 /** Words a yes may carry after it without changing it: "yes please", "lgtm, thanks". */
 export const YES_TRAILERS: readonly string[] = ["please", "thanks", "thank you", "thx"];

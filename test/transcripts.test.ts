@@ -19,6 +19,7 @@ import { PROTOCOL_VERSION, ROUTES, type TaskBundle } from "../src/remote/protoco
 import type { AgentRunDetail, TranscriptView } from "../web/src/api/types.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "transcripts-"));
@@ -47,7 +48,7 @@ async function signIn(login: string) {
 let runId = 0;
 before(async () => {
   const now = new Date().toISOString();
-  await db.run(db.k.insertInto("repos").values({ name: "photocraft", owner: "storytold", visibility: "public" }));
+  await putRepos(db, { name: "photocraft", owner: "storytold", visibility: "public" });
   await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: 7, kind: "issue", state: "OPEN", title: "Export loses quality", body: "b", author: "alice", created_at: now, updated_at: now }));
   await addLogin(db, "cli", "bob", "maintainer", null);
   await addLogin(db, "cli", "carol", "viewer", null);

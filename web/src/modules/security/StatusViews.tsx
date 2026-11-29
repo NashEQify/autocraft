@@ -166,7 +166,8 @@ function FindingAutoCraft({ d }: { d: FindingPageData }) {
         <ul className="space-y-1.5">
           {f.refs.map((r) => (
             <li key={`${r.path}:${r.line}`} className="text-sm">
-              <a href={githubBlobUrl(f.repo, "main", r.path, r.line)} target="_blank" rel="noopener noreferrer" className="code break-all text-accent-ink hover:underline">{r.path}:{r.line}</a>
+              {githubBlobUrl(f.repo, "main", r.path, r.line) === null ? <span className="code break-all">{r.path}:{r.line}</span>
+                : <a href={githubBlobUrl(f.repo, "main", r.path, r.line)!} target="_blank" rel="noopener noreferrer" className="code break-all text-accent-ink hover:underline">{r.path}:{r.line}</a>}
               {r.claim && <span className="block text-xs text-ink/60">{r.claim}</span>}
             </li>
           ))}

@@ -44,10 +44,14 @@ export const jobStateOf = (eb: kx.AnyEb, jobIdRef: kx.Ex): AliasableExpression<s
 /** Ids of jobs waiting in the queue to resume. */
 export const resumingJobs = (db: Db) => queryDb(db).k.selectFrom("main.jobs").select("id").where("state", "=", "queued").where("resumes", ">", 0);
 
-/** A `remote_calls` row (unaliased in the enclosing statement) of an earlier run of a resumed job that has not ended: it waits for adoption, with no caller polling it. */
+/**
+ * A `remote_calls` row (unaliased in the enclosing statement) of an earlier run of a resumed job that has not ended: it waits for adoption, with
+ * no caller polling it. While the job waits in the queue only a leased call counts (its Task Runner works on it, and the reply waits in the row);
+ * a queued call of a queued job is left to the gone-expiry, since the job may wait without bound and its resumed run queues the call again.
+ */
 export const earlierRunCall = (_db: Db, eb: kx.AnyEb): AliasableExpression<SqlBool> =>
   eb.exists(kx.schemaEb(eb).selectFrom("main.jobs as j").select(one(eb)).where("j.id", "=", kx.ref<number>("remote_calls.job_id")).where("j.resumes", ">", 0)
-    .where((e) => e.or([e("j.state", "=", "queued"), e.and([e("j.state", "=", "running"),
+    .where((e) => e.or([e.and([e("j.state", "=", "queued"), e(kx.ref<string>("remote_calls.state"), "=", "leased")]), e.and([e("j.state", "=", "running"),
       e(kx.ref<number>("remote_calls.since"), "<", e(e.parens(e.fn<number>("julianday", [e.ref("j.started_at")]), "-", e.lit(2440587.5)), "*", e.lit(86400000)))])])));
 
 /** Sum of `items` of jobs of `step` started at or after `sinceRef`, as a scalar (0 when none). */
@@ -56,8 +60,18 @@ export const itemsSumSince = (eb: kx.AnyEb, step: string, sinceRef: kx.Ex): Expr
 
 /** Error text of jobs a runner stop or restart ended without resuming them; the planner does not count them as failures. */
 export const RUNNER_STOPPED = "The runner stopped while this job ran; start it again if needed.";
+/** The summary prefix of a job that ended waiting for the GitHub write budget (src/runner/exec.ts): it says nothing about its items, so it neither counts as a failure nor ends a failure streak. */
+export const PACED_SUMMARY = "waiting: GitHub write budget";
 /** Error text of a job whose model call no Task Runner took within the queue's wait limit (src/remote/calls.ts). */
 export const CALL_WAIT_LIMIT = "no user-local helper took the call in time";
+/** Errors of AutoCraft's services that say nothing about the work: an HTTP 5xx answer, a network error. */
+export const INFRA_ERROR = /\bHTTP\/?[\d.]* ?5\d\d\b|\b5\d\d (?:Bad Gateway|Service Unavailable|Gateway Timeout|Internal Server Error)\b|fetch failed|ECONNRESET|ETIMEDOUT|socket hang up|ENOTFOUND|EAI_AGAIN|database connection was lost/i;
+/**
+ * A failed model call's error that says nothing about the model's work: its Task Runner went quiet or never started it (the lease
+ * expiries of src/data/runners), the runner stopped, the call row went away, or a service error. A call past its time limit is the model's.
+ */
+export const lostCallError = (error: string): boolean =>
+  /^lease expired: (?:no heartbeat|still preparing)|^The runner stopped during this call\.$|^the call is gone$/.test(error) || INFRA_ERROR.test(error);
 
 /** The items one job handled: `{ jobId }`, for `mirror.loadShown` in the same statement as the job's items. */
 registerKeySource<{ jobId: number }>("jobs.itemsOfJob", (db, a) => queryDb(db).k.selectFrom("job_items").select(["repo", "number"]).where("job_id", "=", a.jobId));

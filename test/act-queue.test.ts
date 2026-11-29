@@ -109,7 +109,7 @@ describe("blocked repos and permission reads", () => {
     assert.equal((await doCard(w.db, await commentCard(w, 2), "op", d as never)).card.state, "done");
     await run(w, d);
     assert.equal((await state(w, a)).state, "failed");
-    assert.match((await state(w, a)).error ?? "", /Act cannot run for app now: the pipeline is off for app/);
+    assert.match((await state(w, a)).error ?? "", /Act cannot run for app now: automatic work is off for app/);
   });
 
   test("a partial permission read is transient; only an empty list or a lower permission is no", async () => {

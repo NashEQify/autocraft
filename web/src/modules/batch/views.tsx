@@ -43,7 +43,8 @@ const BUILD: Record<NonNullable<BatchDetail["buildState"]>, [string, Tone]> = {
 function Header({ b }: { b: BatchDetail }) {
   const [label, tone] = BATCH_STATE[b.state];
   const prState = b.state === "merged" ? "merged" : active(b) ? "open" : "closed";
-  const commit = (sha: string, repoPath: string) => (
+  // Without a known owner there is no link, only the sha.
+  const commit = (sha: string, repoPath: string | null) => repoPath === null ? <span className="code text-xs">{sha7(sha)}</span> : (
     <a href={gh(`${repoPath}/commit/${sha}`)} target="_blank" rel="noopener noreferrer" className={cn("code text-xs", ext)}>
       {sha7(sha)}
     </a>
@@ -68,8 +69,8 @@ function Header({ b }: { b: BatchDetail }) {
           ["Opened", when(b.createdAt)],
           ["Merged", b.mergedAt ? when(b.mergedAt) : null],
           ["Batch PR", b.prNumber !== null ? <ItemRef key="p" repo={b.repo} number={b.prNumber} kind="pr" state={prState} title={null} /> : null],
-          ["Merge commit", b.mergeSha ? commit(b.mergeSha, `${repoSlug(b.repo)}`) : null],
-          ["Base", commit(b.baseSha, `${repoSlug(b.repo)}`)],
+          ["Merge commit", b.mergeSha ? commit(b.mergeSha, repoSlug(b.repo)) : null],
+          ["Base", commit(b.baseSha, repoSlug(b.repo))],
           ["Branch head", b.fork ? commit(b.commitSha, b.fork) : <span className="code text-xs">{sha7(b.commitSha)}</span>],
           ["Came from", b.parentId !== null ? <Link to={batchPath(b.parentId)} className="text-accent-ink hover:underline">Batch #{b.parentId}</Link> : null],
           ["Led to", b.childIds.length ? b.childIds.map((c, i) => <span key={c}>{i > 0 && ", "}<Link to={batchPath(c)} className="text-accent-ink hover:underline">Batch #{c}</Link></span>) : null],
@@ -163,7 +164,8 @@ function Members({ b }: { b: BatchDetail }) {
             <ItemRef repo={m.repo} number={m.number} kind="pr" state={m.itemState} title={m.title} stretch className="basis-full md:min-w-[12rem] md:flex-1 md:basis-0" />
             <span className="relative z-10 flex flex-wrap items-center gap-2 max-md:flex-1 max-md:pl-6">
               <Badge tone={MEMBER[m.state][1]}>{MEMBER[m.state][0]}</Badge>
-              <a href={gh(`${repoSlug(m.repo)}/commit/${m.headOid}`)} target="_blank" rel="noopener noreferrer" title="Head merged into the batch" className={cn("code text-xs", ext)}>{sha7(m.headOid)}</a>
+              {repoSlug(m.repo) === null ? <span className="code text-xs">{sha7(m.headOid)}</span>
+                : <a href={gh(`${repoSlug(m.repo)!}/commit/${m.headOid}`)} target="_blank" rel="noopener noreferrer" title="Head merged into the batch" className={cn("code text-xs", ext)}>{sha7(m.headOid)}</a>}
             </span>
             <RowActions b={b} m={m} />
             {m.reason && <p className="basis-full pl-6 text-2xs text-ink/60 [overflow-wrap:anywhere]">{m.reason}</p>}
@@ -175,7 +177,14 @@ function Members({ b }: { b: BatchDetail }) {
 }
 
 function EventLink({ e }: { e: BatchEvent }) {
-  if (e.batchId !== undefined) return <Link to={batchPath(e.batchId)} className="text-accent-ink hover:underline">Batch #{e.batchId}</Link>;
+  if (e.batchId !== undefined) {
+    return (
+      <>
+        <Link to={batchPath(e.batchId)} className="text-accent-ink hover:underline">Batch #{e.batchId}</Link>
+        {e.pr && <a href={safeHref(e.pr.url)} target="_blank" rel="noopener noreferrer" className={ext}>PR #{e.pr.number}</a>}
+      </>
+    );
+  }
   if (e.taskId !== undefined) return <Link to={`/envs/${e.taskId}`} className="text-accent-ink hover:underline">Task #{e.taskId}</Link>;
   return null;
 }

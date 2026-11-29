@@ -48,7 +48,7 @@ test("a fix-up that gave up asks the contributor, then releases the PR, unless i
   assert.equal(unassigns(decidePr(prFacts(f))), false, "ask due");
   const asked = { ...f, fixup: { ...spent, recorded: ["asked"] } };
   assert.equal(unassigns(decidePr(prFacts(asked))), true, "asked");
-  assert.equal(unassigns(decidePr(prFacts({ ...f, repoFacts: { commentApproved: false } }))), true, "no comment approval");
+  assert.equal(unassigns(decidePr(prFacts({ ...f, repoOn: false, inScope: false }))), true, "repo off");
   assert.equal(unassigns(decidePr(prFacts({ ...asked, inActiveBatch: true }))), false);
 });
 
@@ -59,7 +59,7 @@ test("a take-fix PR with a conflict give-up, an ended CI fix and CI runs a maint
   const cifix = (states: string[]) => ({ ci: "failure", cifix: { states, tries: 0, rerunAt: null, infraRuns: null, formattingTask: null, formatterEnded: true, totalPushes: 0, totalTries: 0, checksAt: null, askedPatch: true }, assignment: ours });
   assert.equal(unassigns(decidePr(prFacts(cifix(["asked"])))), true, "CI fix ended without a push");
   assert.equal(unassigns(decidePr(prFacts(cifix([])))), false, "CI fix due");
-  assert.equal(unassigns(decidePr(prFacts({ runs: { waiting: 1, reread: false, crossRepo: true, approvable: 1 }, repoFacts: { ciApproved: false }, assignment: ours }))), true, "CI runs wait for a maintainer");
+  assert.equal(unassigns(decidePr(prFacts({ runs: { waiting: 1, reread: false, crossRepo: true, approvable: 1 }, repoOn: false, inScope: false, assignment: ours }))), true, "CI runs wait for the repo to be switched on");
   assert.equal(unassigns(decidePr(prFacts({ lastMerge: { outcome: "refused", reason: "x", ci: "pending", mergeable: "MERGEABLE" }, assignment: ours }))), false, "refused merge retried");
 });
 

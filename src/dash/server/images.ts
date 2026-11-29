@@ -4,7 +4,7 @@
 // in mirrored text of tracked repos (the `repos` lookup, see image-index.ts);
 // redirects are followed by hand and re-checked; the bot's token goes only to
 // github.com. Upstream fetches are limited to a few at a time, 5 MB each.
-import { ownerOf } from "../../owners.ts";
+import { knownOwner } from "../../owners.ts";
 import { readEnv } from "../../github/read.ts";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -165,7 +165,7 @@ export class ImageProxy {
 
   async #getToken(href: string): Promise<string | null> {
     const repo = (await this.#repos(href))[0];
-    const owner = repo ? ownerOf(repo) : undefined;
+    const owner = repo ? knownOwner(repo) ?? undefined : undefined;
     const key = owner ?? "";
     let t = this.#tokens.get(key);
     if (!t || Date.now() - t.at > TOKEN_TTL_MS) {

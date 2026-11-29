@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { verdictOf } from "../src/verify/results.ts";
 import { loadMergeFacts, saveVerifications, settleVerifications, type HeadRef } from "../src/data/merge/index.ts";
+import { verifyRetryAt } from "../src/core/rules.ts";
 import { headOf } from "../src/data/merge/read.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 
@@ -30,4 +31,18 @@ test("the inconclusive flag is stored with the settled verification and cleared 
   assert.equal((await stored())?.inconclusive, true);
   await saveVerifications(db, [{ ...row, state: "planned" }]);
   assert.equal((await stored())?.inconclusive, false, "a new plan for the head starts without the earlier result's flag");
+  const fail = async () => {
+    await settleVerifications(db, [{ key, from: ["planned"], set: { state: "error", finishedAt: row.at } }]);
+    const result = await stored();
+    assert.ok(result);
+    return result;
+  };
+  const firstError = await fail();
+  assert.equal(firstError.errors, 0, "the first error has not been retried yet");
+  await saveVerifications(db, [{ ...row, state: "planned" }]);
+  await saveVerifications(db, [{ ...row, state: "planned" }]);
+  const nextError = await fail();
+  assert.equal(nextError.errors, 1, "only a plan replacing an error counts as a retry");
+  assert.equal(nextError.inconclusive, false);
+  assert.ok(verifyRetryAt(nextError)! > verifyRetryAt(firstError)!, "a retried error uses the existing longer delay");
 });

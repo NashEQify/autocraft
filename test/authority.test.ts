@@ -69,8 +69,8 @@ const TABLE: [string, PrFacts | ItemFacts, Want, RefusalCode | null][] = [
   ["an implementation while GitHub has not answered", issue("running", { standing: { merge: null, work: standing("unknown") } }), PLAN, "actor-unknown"],
   ["a close by a person who is gone, which is read live", itemFacts({ standing: { merge: null, work: standing("no") }, close: { id: 1, by: "maint", weight: 5, at: "" } }), { kind: "act", bucket: "close" }, null],
   ["a fix-up request without its maker", unstarted({ may: { fixupBy: null } }), REQUEST, "request-unnamed"],
-  ["a merge the repo does not approve", unstarted({ may: { repoMerge: null } }), MERGE, "repo-approval"],
-  ["a comment the repo does not approve", pr({ repoFacts: { commentApproved: false } }), ASK, "repo-approval"],
+  ["a merge in a repo that is off", unstarted({ repoOn: false }), MERGE, "repo-off"],
+  ["a comment on a PR nobody started in a repo that is off", unstarted({ repoOn: false }), ASK, "repo-off"],
   ["a push of a stage that stopped itself", pr({ tripped: { fixup: "broke main" } }), FIX, "breaker"],
   ["an ask of a stage that stopped itself", pr({ tripped: { fixup: "broke main" } }), ASK, null],
   // The order: what a person has to settle for the item comes before what the repo or the approval says.
@@ -101,15 +101,15 @@ test("a blocked item, and one whose person is gone, keep their bookkeeping and n
   const KINDS = ["review", "carry", "post-review", "verify", "approve-ci", "premerge", "merge", "fixup", "conflict", "cifix", "lint", "postmerge", "implement", "unassign", "label", "classify"] as const;
   const wants = KINDS.flatMap((kind): Want[] => (kind === "fixup" || kind === "conflict" || kind === "cifix" ? ["ask", "fix", "merge", "work", "rerun"].map((bucket) => ({ kind, bucket })) : [{ kind }]));
   const goOn = (f: PrFacts): string[] => [...new Set(wants.filter((a) => permit(f, a).ok).map((a) => a.kind))];
-  // Labels are judged on the item's facts.
-  const bookkeeping = ["post-review", "postmerge", "unassign", "classify"];
+  // Labels are bookkeeping too, on a PR as on an issue.
+  const bookkeeping = ["post-review", "postmerge", "unassign", "label", "classify"];
   assert.deepEqual(goOn(revising({}, { handOver: true, may: { workflow: { ...pr().may.workflow!, state: "blocked", blocker: "other" } } })), bookkeeping);
   assert.deepEqual(goOn(revising({}, { standing: { merge: standing("no"), work: standing("no") } })), bookkeeping);
   assert.equal(permit(issue("blocked", { standing: { merge: null, work: standing("no") } }), { kind: "label" }).ok, true);
 });
 
 test("started work whose person lost access gets no review, push or merge at the write", async () => {
-  const w = await (await (await world()).repo([])).acting();
+  const w = await (await (await world()).repo()).acting();
   try {
     await (await w.pr(1, { mergeable: "CONFLICTING" })).review(1);
     await w.pr(2);
@@ -128,7 +128,7 @@ test("started work whose person lost access gets no review, push or merge at the
 });
 
 test("a blocked workflow gets no push at the write, and gets it again once a person answered", async () => {
-  const w = await (await (await (await (await (await world()).repo([])).acting()).pr(1, { mergeable: "CONFLICTING" })).review(1)).workflow(1);
+  const w = await (await (await (await (await (await world()).repo()).acting()).pr(1, { mergeable: "CONFLICTING" })).review(1)).workflow(1);
   try {
     await w.db.run(w.db.k.updateTable("items").set({ base_ref: "main" }).where("number", "=", 1));
     const live: Live = async () => ({ state: "OPEN", head: "sha1", draft: false, mergeable: "CONFLICTING" });

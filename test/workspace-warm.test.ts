@@ -28,7 +28,7 @@ const dir = mkdtempSync(join(SCRATCH, "workspace-warm-"));
 process.env.AUTOCRAFT_FIXUP_DIR = join(dir, "fixups");
 const db = await connectDb(join(dir, "ws.db"));
 const REPO = "photocraft";
-await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('${REPO}', 1) ON CONFLICT DO NOTHING; INSERT INTO repos (name, visibility) VALUES ('${REPO}', 'public') ON CONFLICT DO NOTHING;
+await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('${REPO}', 1) ON CONFLICT DO NOTHING; INSERT INTO repos (name, owner, visibility) VALUES ('${REPO}', 'storytold', 'public') ON CONFLICT DO NOTHING;
   INSERT INTO build_sizes (repo, memory_request_bytes, memory_limit_bytes, updated_at, reason, warm_target) VALUES ('${REPO}', 1, 2, '2026-01-01T00:00:00Z', 'op', 'pvc')`);
 after(async () => {
   await db.close();

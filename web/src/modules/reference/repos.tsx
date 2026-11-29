@@ -1,4 +1,4 @@
-// Repos: each repository with its counts and the Automatic switch; a repository page with paused steps and, folded, its settings.
+// Repos: each repository with its counts and its switch for automatic work; a repository page with paused steps and, folded, its settings.
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { t } from "../../../../src/i18n/index.ts";
@@ -8,16 +8,18 @@ import type { ViewProps } from "../../registry/types";
 import { Button } from "../../ui/atoms/Button";
 import { Input } from "../../ui/atoms/Input";
 import { ErrorLine } from "../../ui/atoms/ErrorLine";
-import { Switch } from "../../ui/atoms/Switch";
+import { RepoOnOff } from "../../ui/molecules/RepoOnOff";
+import { useRepoFlip } from "../../lib/hooks";
 import { useUser } from "../../shell/UserContext";
 import { RepoSettings } from "../admin/repoDetail";
 import { Toggle, useRepoWrite } from "../admin/repoParts";
 import { RepoAreasSection } from "./areas";
+import { RepoGuidanceSection } from "./guidance";
 import { Fold, List, Loading, RefPage } from "./parts";
 
 const counts = (r: MaintainRepo) => t("{open} open · {started} started · {waiting} waiting · {merged} merged this week", { open: r.open, started: r.started, waiting: r.waiting, merged: r.mergedWeek });
 
-/** Automatic and the breakers of a repository, through the workflow controls. */
+/** The breakers of a repository, through the workflow controls. */
 function useRepoActions(refetch: () => void) {
   const api = useApi();
   const [error, setError] = useState<string | null>(null);
@@ -37,19 +39,12 @@ function useRepoActions(refetch: () => void) {
   };
   return {
     error, busy,
-    setAutomatic: (r: MaintainRepo, on: boolean) => run(`auto:${r.name}`, () => api.maintain.control({ control: "set-automatic", repo: r.name, on })),
     resume: (key: string) => run(`resume:${key}`, () => api.maintain.control({ control: "resume-breaker", key })),
   };
 }
 
-function AutomaticSwitch({ r, act }: { r: MaintainRepo; act: ReturnType<typeof useRepoActions> }) {
-  if (!r.canRun) return <span className="text-sm text-ink/80">{t("Automatic")}: {r.automatic ? t("on") : t("off")}</span>;
-  return (
-    <label className="flex items-center gap-2 text-sm">
-      <span>{t("Automatic")}</span>
-      <Switch on={r.automatic} busy={act.busy === `auto:${r.name}`} onChange={(on) => void act.setAutomatic(r, on)} label={t("Automatic handling on {repo}", { repo: r.name })} />
-    </label>
-  );
+function OnOff({ r, flip, label }: { r: MaintainRepo; flip: ReturnType<typeof useRepoFlip>; label?: string }) {
+  return <RepoOnOff repo={r.name} on={r.on} mayFlip={r.canRun} label={label} onFlip={(on) => void flip.flip(r.name, on)} />;
 }
 
 /** Operators: adds a repo to the tracked ones; it syncs at the next sync. */
@@ -84,9 +79,10 @@ function ReposList() {
   const user = useUser();
   const q = useQuery("maintain-repos", (a) => a.maintain.repos());
   const act = useRepoActions(q.refetch);
+  const flip = useRepoFlip();
   return (
     <RefPage title={t("Repos")}>
-      <ErrorLine error={act.error ?? q.error?.message} />
+      <ErrorLine error={flip.error ?? act.error ?? q.error?.message} />
       {user.role === "operator" && <TrackRepo onDone={q.refetch} />}
       {!q.data ? (
         <Loading />
@@ -99,7 +95,7 @@ function ReposList() {
                 <p className="text-sm text-ink/70">{counts(r)}</p>
                 {r.trips.length > 0 && <p className="text-sm text-warn">{t("{n} paused", { n: r.trips.length })}</p>}
               </div>
-              <AutomaticSwitch r={r} act={act} />
+              <OnOff r={r} flip={flip} label={t("Automatic work on {repo}", { repo: r.name })} />
             </li>
           ))}
         </List>
@@ -108,7 +104,7 @@ function ReposList() {
   );
 }
 
-/** The settings of a repo (GitHub writes, build features, checks), for whoever runs it; operators also untrack it. */
+/** The settings of a repo (build features, checks), for whoever runs it; operators also untrack it. */
 function Settings({ name }: { name: string }) {
   const { data } = useQuery("repo-admin", (a) => a.repoAdmin.list());
   const write = useRepoWrite();
@@ -130,10 +126,11 @@ function RepoPage({ name }: { name: string }) {
   const user = useUser();
   const q = useQuery("maintain-repos", (a) => a.maintain.repos());
   const act = useRepoActions(q.refetch);
+  const flip = useRepoFlip();
   const r = q.data?.find((x) => x.name === name);
   return (
     <RefPage title={<span className="code text-xl">{name}</span>} back={{ to: "/repos", label: t("Repos") }}>
-      <ErrorLine error={act.error ?? q.error?.message} />
+      <ErrorLine error={flip.error ?? act.error ?? q.error?.message} />
       {!q.data ? (
         <Loading />
       ) : !r ? (
@@ -144,8 +141,11 @@ function RepoPage({ name }: { name: string }) {
             {counts(r)} · <Link to={`/items?repo=${name}&show=all`} className="rounded text-accent-ink underline underline-offset-2">{t("Items")}</Link>
           </p>
           <div className="flex min-h-11 items-center justify-between gap-3 text-md">
-            <span>{t("Automatic handling")}</span>
-            {r.canRun ? <AutomaticSwitch r={r} act={act} /> : <span>{r.automatic ? t("On") : t("Off")}</span>}
+            <span className="flex flex-col">
+              <span>{t("Automatic work")}</span>
+              <span className="text-sm text-ink/70">{t("Triage, reviews, fixes and merges of items nobody started")}</span>
+            </span>
+            <OnOff r={r} flip={flip} label={t("Automatic work on {repo}", { repo: r.name })} />
           </div>
           {r.trips.length > 0 && (
             <section aria-label={t("Paused")} className="flex flex-col gap-2 border-t border-line pt-4">
@@ -167,6 +167,7 @@ function RepoPage({ name }: { name: string }) {
             </p>
           </Fold>
           <RepoAreasSection repo={name} />
+          <RepoGuidanceSection repo={name} />
           {user.role !== "viewer" && r.canRun && <Settings name={name} />}
         </>
       )}

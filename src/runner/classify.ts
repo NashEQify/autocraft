@@ -16,6 +16,7 @@ import { prioritizeAnswered } from "../priority/index.ts";
 import { priorityDue } from "../core/decide-item.ts";
 import type { ClassifyExtras } from "../prompts/index.ts";
 import { AREAS, PRIORITY } from "../agents/steps.ts";
+import { keepJevAnswers } from "../agents/step.ts";
 import { fillClassHashes } from "../itemhash.ts";
 import { byOfJob, CLI_BY, type By } from "../core/gates.ts";
 import { itemPlans, itemsOf, plannedItems, type ItemPlans, type PlannedItem } from "../core/select-items.ts";
@@ -79,6 +80,8 @@ export async function jevPass(ctx: StepContext, run: string, todo: Item[], hashe
     for (const ref of r.saved) out.done.add(ref);
     for (const [ref, a] of r.impact) out.impact.set(ref, a);
     for (const [ref, a] of r.area) out.area.set(ref, a);
+    // Kept now: the job's Haiku pass can wait long for a Task Runner, and a restart meanwhile would lose them.
+    await keepJevAnswers(db, PRIORITY, chunk, r.impact, undefined);
     t.answered("jev", out.done.size);
     await ctx.progress(`Jev: ${Math.min(i + JEV_CHUNK, todo.length)} of ${todo.length} items`);
     if (r.statuses.size) ctx.log(`Jev responses that were not OK in this chunk: ${[...r.statuses].map(([status, n]) => `${n} with status ${status}`).join(", ")}`);

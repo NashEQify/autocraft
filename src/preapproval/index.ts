@@ -17,20 +17,23 @@
 //   at the blocker of the code with its recommendation. A leg whose people no longer count on the repo waits; the workflow asks.
 // Every transition is a pure reaction to rows other steps write (fixups, opus_reviews, pr_checks, items, merges), evaluated by
 // advancePreapprovals on each runner tick: no timer and no wait of its own; the one time comparison (the start of the mirror's last sync against the push) is made when the tick runs anyway. Merging itself is never called from here.
+import { COMMAND_TEXT_MAX } from "../workflow/types.ts";
 import type { Preapproval } from "../../web/src/api/types.ts";
 import { systemBlock } from "../conversations/store.ts";
-import type { Params, Stop, StopCode } from "../core/codes.ts";
+import { stopCodeOf, type Params, type Stop, type StopCode } from "../core/codes.ts";
 import { byHand, conflictPath, decidePr, fixAllowed, fixupOf, isDraft as draftPr, mergeOwned, notStarted, premergeFix } from "../core/decide.ts";
 import { pushRefusal } from "../core/gates.ts";
 import { draftOf, loadPrFact, loadPrFacts } from "../core/facts.ts";
-import { chainsOwn, ciAt, neededReview, type HeadReview, type RecordedPush } from "../core/evidence.ts";
-import { PREMERGE_MAX_TRIES } from "../core/rules.ts";
+import { askedParts, chainsOwn, ciAt, neededReview, type HeadReview, type RecordedPush } from "../core/evidence.ts";
+import { PREMERGE_MAX_TRIES, verifyRetryAt } from "../core/rules.ts";
 import { mayPush } from "../core/may.ts";
 import { standingFor } from "../core/standing.ts";
 import { ensureAuthorWrites } from "../fixup/author-permission.ts";
 import { longLivedOf, pushable } from "../fixup/pushable.ts";
 import { repoHasNoCi } from "../merge/no-ci.ts";
 import { optionalChecksOf } from "../optional-checks.ts";
+import { ciVsMain, failingAt, vsMainOf, type RedMain } from "../mainci/no-new.ts";
+import type { VsMainRow } from "../data/merge/index.ts";
 import { findingsOf, premergeAt } from "../premerge/store.ts";
 import { stoppingDefects } from "../premerge/types.ts";
 import { removeFromBatch } from "../merge/controls.ts";
@@ -54,7 +57,7 @@ import { permKey, standings, type Standing } from "../data/access/index.ts";
 import { githubIdentity } from "../github/identity.ts";
 import { addTurns } from "../data/conversations/index.ts";
 import {
-  addFixupRequests, addLegs, adoptLegs, endFixupRequests, listWorkflows, loadFixupRequests, loadLegPass, loadLegs, loadWorkflowFacts, moveFixupRequests, moveLegs,
+  addFixupRequests, addLegs, adoptLegs, endFixupRequests, listWorkflows, loadFixupRequests, loadLegPass, loadLegs, loadWorkflowFacts, moveFixupRequests, moveLegs, relinkLegFix, resumeLeg, LEG_FINAL,
   type LegContext, type LegMove, type LegPass, type LegRow, type LegState, type WorkflowFact,
 } from "../data/workflow/index.ts";
 import type { Db } from "../db/index.ts";
@@ -62,7 +65,8 @@ import { asSentence, clipText } from "../prose.ts";
 import { INPUT_TOPICS } from "../runner/autopilot.ts";
 
 const ACTOR = "pipeline";
-export const INSTRUCTIONS_MAX = 1500;
+/** The longest instructions a fix-up takes: the longest command text (COMMAND_TEXT_MAX). */
+export const INSTRUCTIONS_MAX = COMMAND_TEXT_MAX;
 const ACTIVE: readonly LegState[] = ["fixup", "review", "ci", "queued"];
 /** Plan states in which the PR gets no review, so a pre-approved merge cannot go on. A label never stops one: a live pre-approval lifts the label gate (src/core/decide.ts); a draft waits to be marked ready. */
 const NOT_REVIEWABLE = ["out-of-scope", "integration", "backlog"];
@@ -138,7 +142,7 @@ async function cancelRow(db: Db, leg: { id: number; repo: string; number: number
     const p = (await loadLegs(db, [{ repo: leg.repo, number: leg.number }], { activeOnly: true })).get(refOf(leg.repo, leg.number))?.find((r) => r.id === leg.id);
     if (!p || !ACTIVE.includes(p.state)) return null;
     const late = guard ? await pastCancel(db, p) : null;
-    if (late !== null) throw new Error(late);
+    if (late !== null) throw new PreapprovalRefused(late);
     return await moveRaw(db, p, "cancelled", { by, stop, via }) ? p : null;
   });
   if (!p) return false;
@@ -154,12 +158,61 @@ async function cancelRow(db: Db, leg: { id: number; repo: string; number: number
  */
 export type CheckedStep = { write: (workflowId: number) => Promise<number | null> };
 
-/** A step's refusal by rule (the PR or its state); other errors may pass on a later try. `active`: a merge leg is in progress already. `draft`: it waits for the PR to be marked ready. */
+/**
+ * A step's refusal by rule (the PR or its state); other errors may pass on a later try. `active`: a merge leg is in progress already. `draft`: it
+ * waits for the PR to be marked ready. `headChanged`: the PR's head moved since the caller read it, and a look at the new head may pass.
+ */
 export class PreapprovalRefused extends Error {
   readonly active: boolean;
   readonly draft: boolean;
-  constructor(message: string, why: "active" | "draft" | null = null) { super(message); this.active = why === "active"; this.draft = why === "draft"; }
+  readonly headChanged: boolean;
+  constructor(message: string, why: "active" | "draft" | "head-changed" | null = null) {
+    super(message);
+    this.active = why === "active";
+    this.draft = why === "draft";
+    this.headChanged = why === "head-changed";
+  }
 }
+
+/**
+ * A person dropped plan parts (`titles`): the parts-only fix-up requests of the PR (src/core/evidence.ts askedParts) lose them, as the
+ * person's word wins over the fix-up AutoCraft asked for. A request is never changed under a try that may be reading it: it is withdrawn,
+ * and one with parts left is asked again with those, at the same head and for the same merge leg. What a withdrawn try made is not pushed
+ * (src/fixup/index.ts checks the request right before the push; its lint run takes no withdrawn request). A leg whose request is withdrawn
+ * with no part left goes back to review at the head it was at, so the merge goes on there.
+ */
+export async function dropFixParts(db: Db, o: { repo: string; number: number; titles: readonly string[]; by: string }): Promise<void> {
+  const dropped = new Set(o.titles.map((x) => x.toLowerCase()));
+  if (!dropped.size) return;
+  const requests = (await loadFixupRequests(db, { refs: [{ repo: o.repo, number: o.number }], anyMaker: true })).filter((r) => r.state === "queued");
+  const changed: { id: number; by: string; head: string; instructions: string | null }[] = [];
+  for (const r of requests) {
+    const parts = askedParts(r.instructions);
+    if (!parts) continue;
+    const kept = parts.map((p, i) => ({ p, i })).filter(({ p }) => !dropped.has(p.title.toLowerCase()));
+    if (kept.length === parts.length) continue;
+    const [first, ...lines] = r.instructions.split("\n");
+    changed.push({ id: r.id, by: r.by, head: r.from_head, instructions: kept.length ? [first, ...kept.map(({ i }) => lines[i]!)].join("\n") : null });
+  }
+  if (!changed.length) return;
+  await db.write(async () => {
+    const ended = new Set(await endFixupRequests(db, changed.map((c) => ({ id: c.id, reason: `${o.by} dropped ${c.instructions === null ? "every part" : "parts"} it fixes` }))));
+    const legs = (await loadLegs(db, [{ repo: o.repo, number: o.number }], { activeOnly: true })).get(refOf(o.repo, o.number)) ?? [];
+    for (const c of changed) {
+      if (!ended.has(c.id)) continue;
+      const leg = legs.find((l) => l.state === "fixup" && l.fix_id === c.id);
+      if (c.instructions !== null) {
+        const made = (await addFixupRequests(db, [{ repo: o.repo, number: o.number, fromHead: c.head, instructions: c.instructions, by: c.by, merge: false }])).get(refOf(o.repo, o.number));
+        if (leg && made) await relinkLegFix(db, leg.id, made.requestId);
+      } else if (leg) {
+        await move(db, leg, "review", { head: leg.from_head, line: `${o.by} dropped every part the fix-up of ${short(leg.from_head)} was to fix: it is withdrawn, and the merge goes on at ${short(leg.from_head)}.` });
+      }
+    }
+  });
+}
+
+/** A refusal that a moment may lift: GitHub has not answered yet on what the step needs. */
+export class NotYet extends Error {}
 
 /** Why a leg pinned to a head (a command's) was refused: the PR has another head now. */
 export const HEAD_CHANGED = "the PR changed after your comment; comment again";
@@ -175,7 +228,7 @@ async function openPr(db: Db, repo: string, number: number): Promise<PrRow> {
   return it;
 }
 const needHead = (it: PrRow, ref: string): string => {
-  if (!it.head_oid) throw new Error(`${ref} has no head commit in the mirror yet`);
+  if (!it.head_oid) throw new NotYet(`${ref} has no head commit in the mirror yet`);
   return it.head_oid;
 };
 const outOfScope = (ref: string) => new PreapprovalRefused(`${ref} is outside the pipeline's scope`);
@@ -195,23 +248,31 @@ export async function checkFixup(db: Db, o: { repo: string; number: number; by: 
   if (!fact || fact.integration) throw outOfScope(ref);
   if (merge && fact.draft) throw isDraft(ref);
   const instructions = o.instructions.trim();
-  if (!instructions) throw new Error("the fix-up needs instructions");
-  if (instructions.length > INSTRUCTIONS_MAX) throw new Error(`the instructions are over ${INSTRUCTIONS_MAX} characters`);
+  if (!instructions) throw new PreapprovalRefused("the fix-up needs instructions");
+  if (instructions.length > INSTRUCTIONS_MAX) throw new PreapprovalRefused(`the instructions are over ${INSTRUCTIONS_MAX} characters`);
   const head = needHead(it, ref);
   const checks = (await loadChecks(db, [{ repo, number }])).get(ref) as PrChecksView | undefined;
-  if (fact.mergeable === "CONFLICTING" && !o.afterBase) throw new Error(`${ref} conflicts with its base branch: the conflict merge comes first`);
+  if (fact.mergeable === "CONFLICTING" && !o.afterBase) throw new PreapprovalRefused(`${ref} conflicts with its base branch: the conflict merge comes first`);
   // A person's fix-up runs as that person (mayPush, src/core/may.ts); the repo's push approval is for pushes nobody asked for.
-  const may = mayPush({ kind: "fixup", repoApproval: null, workflow: null, operatorFix: true, by });
-  if (!may.ok) throw new Error(may.why);
+  const may = mayPush({ kind: "fixup", repoOn: null, workflow: null, operatorFix: true, by });
+  if (!may.ok) throw new PreapprovalRefused(may.why);
   const writes = await ensureAuthorWrites(db, repo, number, it.head_repo);
-  if (writes === "unknown") throw new Error("the author's permission on the repository could not be read yet; try again");
-  if (!pushable(it.head_repo, repo, checks?.head_oid === head ? checks.maintainer_can_modify : null, it.head_ref, await longLivedOf(db, repo), false, writes === "yes")) throw new Error("can't push to the contributor's branch");
-  if (!await operatorTriesLeft(db, repo, number)) throw new Error("the fix-up tries for this PR are used up");
-  if (await queuedOperatorFix(db, repo, number, head)) throw new Error(`a fix-up of ${ref} is already queued`);
+  if (writes === "unknown") throw new NotYet("the author's permission on the repository could not be read yet; try again");
+  if (!pushable(it.head_repo, repo, checks?.head_oid === head ? checks.maintainer_can_modify : null, it.head_ref, await longLivedOf(db, repo), false, writes === "yes")) throw new PreapprovalRefused("can't push to the contributor's branch");
+  if (!await operatorTriesLeft(db, repo, number, fact.workflow?.since)) throw new PreapprovalRefused("the fix-up tries for this PR are used up");
+  if (await queuedOperatorFix(db, repo, number, head)) throw new PreapprovalRefused(`a fix-up of ${ref} is already queued`);
   if (merge && await hasLeg(db, repo, number)) throw busy(ref);
   return {
     write: async (workflowId) => {
       if (merge && await hasLeg(db, repo, number)) throw busy(ref);
+      // The approval carries through what stopped the workflow's own leg: that leg waits for this fix-up, and no new one is made.
+      const last = merge ? (await loadLegs(db, [{ repo, number }], { latestOnly: true })).get(ref)?.at(-1) : undefined;
+      if (last && last.workflow_id === workflowId && resumable(last)) {
+        const request = (await addFixupRequests(db, [{ repo, number, fromHead: head, instructions, by, merge: false }])).get(ref)!;
+        if (!await resumeLeg(db, { id: last.id, repo, number, workflowId, from: last.state, head, fromHead: head, by, via: "workflow", fixId: request.requestId })) throw busy(ref);
+        await say(db, repo, number, `${by} approved a merge after a fix-up: a fix-up of ${short(head)} is queued; if its review says take and CI is green, the PR goes to the merge queue.`);
+        return last.id;
+      }
       const made = (await addFixupRequests(db, [{ repo, number, fromHead: head, instructions, by, merge, ...(merge ? { workflowId } : {}) }])).get(ref);
       await say(db, repo, number, merge
         ? `${by} approved a merge after a fix-up: a fix-up of ${short(head)} is queued; if its review says take and CI is green, the PR goes to the merge queue.`
@@ -224,13 +285,32 @@ export async function checkFixup(db: Db, o: { repo: string; number: number; by: 
 /**
  * Checks a merge leg with no fix-up: it starts in `review` at the current head, so the PR merges only after a take review, a clean
  * pre-merge review and green CI there. The approval says the change is wanted, so an unsure review does not stop it, and a take-fix
- * review's fixes are made by the pipeline's fix-up, whose push is reviewed again; a pre-merge defect, a red head the CI fix cannot
- * repair or a fix-up that cannot run stops the leg and the workflow asks.
+ * review's fixes are made by the pipeline's fix-up, whose push is reviewed again; a review that says hold or close, a pre-merge defect past its
+ * fix-up rounds or a failed verification stops the leg and the workflow has it fixed (src/workflow/advance.ts fixFirst); a red head the CI fix
+ * cannot repair or a fix-up that cannot run stops the leg and the workflow asks.
  *
  * The workflow the leg belongs to puts the PR in the pipeline's scope and is its merge approval, so neither is checked. `head`, when
  * given, is the only head it may start at: the one the person saw (a command's comment-time head). `fromHead`: the head the person
  * approved, when pushes of ours lead from it to the PR's head.
  */
+/**
+ * A leg of the workflow that stopped while the approval stands, which goes on when the workflow does: parked at a blocker, ended by a stop of
+ * its own, or by an author's push the workflow's review round took in; and a leg an earlier release cancelled at a blocker. A cancel at a
+ * blocker marked final (the author's commits beyond the approval, an approver gone), a person's cancel, a lost approval and a closed PR end
+ * the approval with the leg.
+ */
+export function resumable(l: Pick<LegRow, "state" | "reason" | "reason_code" | "reason_params">): boolean {
+  if (l.state === "parked" || l.state === "failed") return true;
+  if (l.state !== "cancelled") return false;
+  const code = (l.reason_code as StopCode | null) ?? stopCodeOf(l.reason ?? "");
+  if (code === "author-push" || code === "head-back") return true;
+  // A cancel at a blocker, as an earlier release wrote it; one for a lost approver carries its own code and ends the approval.
+  if (code !== "blocked") return false;
+  let params: Record<string, unknown> | null = null;
+  try { params = l.reason_params ? JSON.parse(l.reason_params) as Record<string, unknown> : null; } catch { params = null; }
+  return l.reason === `cancelled by ${ACTOR}` && !params?.[LEG_FINAL];
+}
+
 export async function checkMergeLeg(db: Db, o: { repo: string; number: number; by: string; via?: string; head?: string; fromHead?: string }): Promise<CheckedStep> {
   const { repo, number, by, via } = o;
   const ref = refOf(repo, number);
@@ -239,10 +319,17 @@ export async function checkMergeLeg(db: Db, o: { repo: string; number: number; b
   if (!fact || fact.integration) throw outOfScope(ref);
   if (fact.draft) throw isDraft(ref);
   const head = needHead(it, ref);
-  if (o.head !== undefined && head !== o.head) throw new Error(HEAD_CHANGED);
+  if (o.head !== undefined && head !== o.head) throw new PreapprovalRefused(HEAD_CHANGED, "head-changed");
   if (await hasLeg(db, repo, number)) throw busy(ref);
   return {
     write: async (workflowId) => {
+      // The approval carries through what stopped the workflow's own leg: that leg goes on at the head, and no new one is made.
+      const last = (await loadLegs(db, [{ repo, number }], { latestOnly: true })).get(ref)?.at(-1);
+      if (last && last.workflow_id === workflowId && resumable(last)) {
+        if (!await resumeLeg(db, { id: last.id, repo, number, workflowId, from: last.state, head, fromHead: o.fromHead ?? head, by, via: via ?? "workflow" })) throw busy(ref);
+        await say(db, repo, number, `The pre-approved merge goes on at ${short(head)}: it merges once the review there says take, the pre-merge review is clean and CI is green.`);
+        return last.id;
+      }
       // The insert refuses a second active leg itself (the partial unique index).
       const made = (await addLegs(db, [{ repo, number, by, workflowId, head, ...(o.fromHead ? { fromHead: o.fromHead } : {}), state: "review", ...(via ? { via } : {}) }])).get(ref);
       if (made === undefined || made === "active") throw busy(ref);
@@ -298,6 +385,8 @@ type PassFacts = {
   stands: Map<string, Standing>;
   /** The repo's optional checks. */
   optional: (repo: string) => string[];
+  /** The red main and the comparison row of `ref` at `head` (src/mainci/no-new.ts ciVsMain). */
+  vsMain: (ref: string, head: string) => { red: RedMain | undefined; row: VsMainRow | undefined };
   /** The repo's stale reviews, read once per pass; `refresh`: when that answer changes with the clock alone, per PR. */
   stale: (repo: string) => Promise<{ heads: Set<string>; refresh: Map<string, number> }>;
 };
@@ -317,9 +406,9 @@ async function loadPassFacts(db: Db, { rows, context }: LegPass): Promise<PassFa
   const repos = [...new Set(rows.map((r) => r.repo))];
   const heads = rows.flatMap((r) => (r.head ? [{ repo: r.repo, number: r.number, head: r.head }] : []));
   const fixIds = rows.flatMap((r) => (r.fix_id !== null ? [r.fix_id] : []));
-  const [items, checks, repoRows, merge, fixResults, pushes, wfFacts, reviews, identity, mergeEntryReviews, optional] = await db.together(() => Promise.all([
+  const [items, checks, repoRows, merge, fixResults, pushes, wfFacts, reviews, identity, mergeEntryReviews, optional, vsMain] = await db.together(() => Promise.all([
     loadItems(db, refs, "pr"), loadChecks(db, refs), loadRepos(db, { names: repos }), loadMergeFacts(db, refs), loadOperatorFixResults(db, fixIds),
-    loadOwnPushes(db, refs), loadWorkflowFacts(db, refs), loadReviewsAt(db, heads), githubIdentity(db), loadMergeEntryReviews(db, refs), optionalChecksOf(db),
+    loadOwnPushes(db, refs), loadWorkflowFacts(db, refs), loadReviewsAt(db, heads), githubIdentity(db), loadMergeEntryReviews(db, refs), optionalChecksOf(db), vsMainOf(db, refs),
   ]));
   const acting = rows.flatMap((r) => { const c = context.get(r.id); return [r.by, ...(typeof c === "object" ? wfFacts.actors.get(c.workflowId) ?? [] : [])].map((login) => ({ login, repo: r.repo })); });
   const stands = await standings(db, acting, { identity });
@@ -336,27 +425,35 @@ async function loadPassFacts(db: Db, { rows, context }: LegPass): Promise<PassFa
   const workflows = new Map<number, WorkflowFact>();
   for (const f of [...wfFacts.live.values(), ...wfFacts.ofPr.values()]) workflows.set(f.id, f);
   return {
-    items, checks, merge, fixResults, pushes, mergeEntryReviews, workflows, actors: wfFacts.actors, stands, optional, stale,
+    items, checks, merge, fixResults, pushes, mergeEntryReviews, workflows, actors: wfFacts.actors, stands, optional, vsMain, stale,
     syncedAt: new Map(repos.map((r) => [r, repoRows.get(r)?.synced_at ?? null])),
     reviews: new Map([...reviews].map(([k, v]) => [k, { verdict: v.verdict, sure: v.sure, reason: v.reason, at: v.at, fixes: v.fixes, hold: v.workflow?.hold ?? null, blockedBy: v.blocked_by }])),
   };
 }
 
 const verifyFailed = (p: Row): Stop => stopOf("verification-failed", `verification failed at ${headName(p)}`);
+const verifyErrored = (p: Row): Stop => stopOf("verification-error", `verification errored at ${headName(p)}`);
 
-/** Why a failed verification of the head stops the leg; null without one, and when the person answered after it. */
+/**
+ * Why a failed verification of the head stops the leg; null without one, and when the person answered after it. An errored one stops it
+ * only once AutoCraft's own retries of it are used up (verifyRetryAt): until then the leg waits for the next run.
+ */
 function verifyStop(p: Row, head: string, pf: PassFacts, leg: LegContext | null): Stop | null {
   const v = pf.merge.verifications.get(`${refOf(p.repo, p.number)}@${head}`);
-  return v && (v.state === "failed" || v.state === "error") && !(leg && v.finishedAt && v.finishedAt <= leg.since) ? verifyFailed(p) : null;
+  if (!v || (v.state !== "failed" && v.state !== "error") || (leg && v.finishedAt && v.finishedAt <= leg.since)) return null;
+  if (v.state === "failed") return verifyFailed(p);
+  return verifyRetryAt(v) === null ? verifyErrored(p) : null;
 }
 
 type Hand = { done: true } | { gone: true } | { wait: true } | { stop: Stop };
 
 /** Moves the row from ci to queued: the merge queue merges it as the workflow's approver from here. Idempotent. */
 async function handOver(db: Db, p: Row, head: string, pf: PassFacts, leg: LegContext | null, unsure = false, past: "overruled" | "premerge-failed" | null = null): Promise<Hand> {
-  // A hand-over waits for a running verification, and goes on over a failed one only when the person answered after it.
+  // A hand-over waits for a running verification, and for the next run of an errored one AutoCraft retries; it goes on over a failed one
+  // only when the person answered after it.
   const v = pf.merge.verifications.get(`${refOf(p.repo, p.number)}@${head}`);
   if (v && (v.state === "planned" || v.state === "running")) return { wait: true };
+  if (v?.state === "error" && verifyRetryAt(v) !== null && !(leg && v.finishedAt && v.finishedAt <= leg.since)) return { wait: true };
   const failed = verifyStop(p, head, pf, leg);
   if (failed) return { stop: failed };
   if (!await moveRaw(db, p, "queued", { head })) return { gone: true };
@@ -448,14 +545,15 @@ async function whyNotPlanned(db: Db, f: PrFacts): Promise<string | null> {
   if (decidePr(f).actions.some((a) => a.kind === "fixup" && a.params?.source === "operator")) return null;
   if (f.draft) return "the PR is a draft";
   if (f.heldBacklog) return "the PR is held in the backlog";
-  // It is made once the conflict is gone, at the head that leaves; nobody's fix-up gets there while only a person could merge the base in.
-  if (f.mergeable === "CONFLICTING") return fixAllowed(f) && conflictPath(f) !== "person" ? null : "the PR conflicts with its base branch";
+  // It is made once the conflict is gone, at the head that leaves; nobody's fix-up gets there while only a person could merge the base in. The
+  // request itself lets the base in first, also on a PR whose review holds it (decide.ts conflictWanted).
+  if (f.mergeable === "CONFLICTING") return (fixAllowed(f) || !!f.operator?.fix) && conflictPath(f) !== "person" ? null : "the PR conflicts with its base branch";
   if (!f.pushable) return "the PR's branch cannot be pushed to";
   if (!f.inScope) return "the PR is out of the pipeline's scope";
   if (notStarted(f)) return "nobody started the PR";
   const refused = pushRefusal(f, "fixup", true);
   if (refused) return `the push is not approved: ${refused.replace(/\.$/, "")}`;
-  if (!await operatorTriesLeft(db, f.repo, f.number)) return "the fix-up tries are used up";
+  if (!await operatorTriesLeft(db, f.repo, f.number, f.workflow?.since)) return "the fix-up tries are used up";
   return "the pipeline does not plan the fix-up";
 }
 
@@ -569,17 +667,17 @@ async function advance(db: Db, p: Row, ctx: LegContext | "ended" | "unlinked", p
     const name = p.fix_id !== null ? "the fix-up" : headName(p);
     if (r.kind === "take") {
       return void await move(db, p, "ci", { line: r.followUps ? `The review of ${name} finds nothing that blocks the approved merge; what it found goes to a follow-up issue: waiting for CI.`
-        : r.unsure ? `The review of ${name} says take but is unsure; ${approvedAhead(p)}, so it goes on: waiting for CI.` : `The review of ${name} says take; waiting for CI.` });
+        : r.unsure ? `The review of ${name} says take and leaves a decision to a person; ${approvedAhead(p)}, so it goes on: waiting for CI.` : `The review of ${name} says take; waiting for CI.` });
     }
     // The planner's fix-up of the review's fixes runs next, sure or unsure (fixupOf). Its push is our own (ownPush), so the row stays and the new head is reviewed.
     // Fixes we cannot make are the contributor's, whose push brings the workflow back; when they cannot be asked either, a person decides.
     const f = cur === head ? await factOf() : null;
     if (f?.mergeable === "CONFLICTING") return await onConflict(db, p, head, f);
     // Our implementation PR goes back to the session that wrote it instead; its push is our own as well.
-    if (f && revisesNow(f)) return await noteOnce(db, p, head, "review-revise", `The review of ${name} ${r.unsure ? "is unsure and asks" : "asks"} for fixes; ${approvedAhead(p)}, so the implementation session makes them.`);
+    if (f && revisesNow(f)) return await noteOnce(db, p, head, "review-revise", `The review of ${name} ${r.unsure ? "leaves a decision to a person and asks" : "asks"} for fixes; ${approvedAhead(p)}, so the implementation session makes them.`);
     const path = f && fixPath(f);
-    if (path === "fix") return await noteOnce(db, p, head, "review-fixup", `The review of ${name} ${r.unsure ? "is unsure and asks" : "asks"} for fixes; ${approvedAhead(p)}, so the fix-up runs.`);
-    if (path === "contributor") return await noteOnce(db, p, head, "review-ask", `The review of ${name} ${r.unsure ? "is unsure and asks" : "asks"} for fixes the pipeline cannot make: the merge stays approved and waits for the contributor, who is asked for them.`);
+    if (path === "fix") return await noteOnce(db, p, head, "review-fixup", `The review of ${name} ${r.unsure ? "leaves a decision to a person and asks" : "asks"} for fixes; ${approvedAhead(p)}, so the fix-up runs.`);
+    if (path === "contributor") return await noteOnce(db, p, head, "review-ask", `The review of ${name} ${r.unsure ? "leaves a decision to a person and asks" : "asks"} for fixes the pipeline cannot make: the merge stays approved and waits for the contributor, who is asked for them.`);
     const bucket = f ? fixupOf(f)?.bucket : undefined;
     return await stop(stopOf("fix-cannot-run", `the review of ${name} asks for fixes and its fix-up cannot run${bucket ? ` (${bucket})` : ""}`, bucket ? { bucket } : undefined));
   }
@@ -595,7 +693,9 @@ async function advance(db: Db, p: Row, ctx: LegContext | "ended" | "unlinked", p
     if (r.kind === "bad") return await stop(r.stop);
     const c = pf.checks.get(ref);
     // CI as the planner and the merge step judge it.
-    const ci = ciAt(c, head, { optional: pf.optional(p.repo), approvedRuns: pf.merge.runs.get(`${ref}@${head}`)?.approved.length ?? 0 });
+    // A head that is still compared with a red main's failures waits for that, as for pending CI (src/mainci/no-new.ts).
+    const approvedRuns = pf.merge.runs.get(`${ref}@${head}`)?.approved.length ?? 0;
+    const ci = ciVsMain({ ci: (passing) => ciAt(c, head, { optional: [...pf.optional(p.repo), ...passing], approvedRuns }), failing: failingAt(c, head, pf.optional(p.repo)), ...pf.vsMain(ref, head), now: Date.now() }).ci;
     if (ci === "unknown") return;
     // CI at this head decides nothing: nothing fixes it before the base is merged in.
     if (c!.mergeable === "CONFLICTING") return await onConflict(db, p, head, await factOf());
@@ -656,10 +756,13 @@ async function advance(db: Db, p: Row, ctx: LegContext | "ended" | "unlinked", p
     return;
   }
   // queued: the merge queue owns it. A new review that asks for fixes, sure or not, of a PR approved for merge: the pipeline's fix-up runs under
-  // that approval, and its push is the leg's own again. A batch that holds the PR, or a merge of the repo under way, goes first.
-  if (!reviewed || keptVerdict(p, head, pf) !== "take-fix" || (await reviewAt(p, leg, head, pf, wake)).kind !== "takefix") return;
+  // that approval, and its push is the leg's own again. A new review that says hold or close takes it back to review, which stops for its fix
+  // (src/workflow/advance.ts fixFirst). A batch that holds the PR, or a merge of the repo under way, goes first.
+  if (!reviewed) return;
+  const r = keptVerdict(p, head, pf) === "take" ? null : accepted(await reviewAt(p, leg, head, pf, wake));
+  if (r?.kind !== "takefix" && r?.kind !== "bad") return;
   const left = await db.write(async () => !await inActiveBatch(db, p.repo, p.number) && !await mergeRunning(db, p.repo) && await moveRaw(db, p, "review", {}));
-  if (left) await say(db, p.repo, p.number, `The review of ${headName(p)} now asks for fixes; the pipeline's fix-up comes first.`);
+  if (left) await say(db, p.repo, p.number, r.kind === "takefix" ? `The review of ${headName(p)} now asks for fixes; the pipeline's fix-up comes first.` : `The review of ${headName(p)} now asks for changes before the merge; they are fixed first.`);
 }
 
 /** Ends fix-up requests the planner can no longer work (someone else's push moved the PR's head, it closed, the push is not possible), with the reason in the thread. Requests of a pre-approved merge end with it. */

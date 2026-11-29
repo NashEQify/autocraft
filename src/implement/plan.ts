@@ -2,17 +2,18 @@
 // queuer's Task Runner, that reads the issue, its comments and the thread's guidance and either plans the change or asks
 // (questions.ts). The reply is parsed strictly; an unusable reply, or an author question that the reference lint flags,
 // gets one follow-up turn in the same session. After the reply the tree is reset, so the session starts clean.
-import { createHash } from "node:crypto";
 import type { Db } from "../db/index.ts";
 import { exec } from "../fixup/git.ts";
 import { guardItem } from "../core/guard.ts";
 import { byOfJob } from "../core/gates.ts";
-import { repoApproved } from "../core/repo-approvals.ts";
 import { textHash } from "../core/open-prs.ts";
 import { permKey, standings } from "../data/access/index.ts";
 import { loadGuidanceTurns } from "../data/conversations/index.ts";
 import { startAttempts } from "../data/implement/index.ts";
+import { COMMAND_TEXT_MAX } from "../workflow/types.ts";
+import { startGuidance } from "./start-guidance.ts";
 import { loadComments, loadItems } from "../data/mirror/index.ts";
+import { ensurePrompts } from "../data/prompts/index.ts";
 import { ghComment } from "../github/write.ts";
 import { githubIdentity, ownLoginTest } from "../github/identity.ts";
 import { ITEM_SERVER, itemTools } from "../itemtools/index.ts";
@@ -33,15 +34,14 @@ import {
 } from "./plan-types.ts";
 import { addRounds, attemptNow, currentAttempt, writeStep } from "./attempt.ts";
 import { askedSoFar, askQuestions, IMPLEMENT_ASKER, LIMIT_IMPLEMENT, openQuestion, type QuestionDeps } from "./questions.ts";
-import { attemptGuidance, markStuck, STUCK_CAUSES, type StuckCause } from "./stuck.ts";
-import { IMPLEMENT_START_RETRIES, startFailureTimes } from "./start-retry.ts";
+import { attemptGuidance, markStuck, stuckLine, STUCK_CAUSES, type StuckCause } from "./stuck.ts";
+import { IMPLEMENT_START_RETRIES, sinceRetry, startFailureTimes } from "./start-retry.ts";
 import { implementStartDelayMs } from "../core/backoff.ts";
 import type { AskFailedRound, Implementation, ImplementationRound, PlanQuestion, PlanReply, PlanWorkflow, QuestionRound, StartFailedRound } from "./types.ts";
 import { mainHeadOf, readyWorkspace, resetTree, runBoundCall, WorkspaceUnavailable, type CallResult } from "./workspace.ts";
 
 export const PLAN_PROMPT_ID = "implement.plan";
 const PROMPT = CLAUDE_PROMPTS[PLAN_PROMPT_ID];
-export const PLAN_PROMPT_VERSION = createHash("sha256").update(PROMPT.template).digest("hex").slice(0, 10);
 
 // ---- the reply -------------------------------------------------------------------------------------------------
 
@@ -171,8 +171,8 @@ const cut = (s: string | null | undefined, n: number): string => (s ?? "").slice
  */
 export async function planInput(db: Db, o: { repo: string; number: number; sha: string; asked: PlanAsked[]; assume: boolean; rounds: readonly ImplementationRound[] | null }): Promise<PlanInput> {
   const ref = `${o.repo}#${o.number}` as const, key = [{ repo: o.repo, number: o.number }];
-  const [items, allComments, turns, own] = await db.together(() => Promise.all([
-    loadItems(db, key, "text"), loadComments(db, key, { order: "created", body: true }), loadGuidanceTurns(db, [ref]), ownLoginTest(db, o.repo),
+  const [items, allComments, turns, own, started] = await db.together(() => Promise.all([
+    loadItems(db, key, "text"), loadComments(db, key, { order: "created", body: true }), loadGuidanceTurns(db, [ref]), ownLoginTest(db, o.repo), startGuidance(db, o.repo, o.number),
   ]));
   const it = items.get(ref);
   if (!it) throw new Error(`${ref} is not in the mirror`);
@@ -191,10 +191,11 @@ export async function planInput(db: Db, o: { repo: string; number: number; sha: 
     if (t.kind === "maintainer" && stands.get(permKey(t.login, o.repo)) === "no") continue;
     guidance.push({ from: t.kind as PlanGuidance["from"], login: t.login, at: t.at, text: cut(t.body, PLAN_GUIDANCE_CHARS) });
   }
-  if (o.rounds !== null) {
-    for (const g of attemptGuidance(o.rounds)) guidance.push({ from: "try-again", login: g.by ?? "", at: g.at, text: cut(g.text, PLAN_GUIDANCE_CHARS) });
-    guidance.sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
-  }
+  // The instructions the implementation was started with, and a Try again note, are a person's own words for it: given whole (the
+  // command's own bound); thread posts are cut.
+  if (started) guidance.push({ from: "try-again", login: started.by, at: started.at, text: cut(started.text, COMMAND_TEXT_MAX) });
+  if (o.rounds !== null) for (const g of attemptGuidance(o.rounds)) guidance.push({ from: "try-again", login: g.by ?? "", at: g.at, text: cut(g.text, COMMAND_TEXT_MAX) });
+  guidance.sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
   return {
     ref, repo: o.repo, sha: o.sha, issue, guidance: guidance.slice(-PLAN_GUIDANCE_MAX), asked: o.asked, assume: o.assume, workflow: true,
   };
@@ -246,23 +247,26 @@ export function unfinishedPlan(impl: Implementation, rounds: readonly Implementa
 export type PlanOptions = { repo: string; number: number; /** Nothing is written but the workspace and the call: no implementation row, no GitHub write, no question. */ dry: boolean };
 
 /** What one plan call and its follow-up turn came to. */
-type Planned = { callId: number; reply: PlanReply } | { callId: number | null; error: string; cause: StuckCause };
+/** `runner`: no Task Runner took the call or kept it, as against the call failing. */
+type Planned = { callId: number; reply: PlanReply } | { callId: number | null; error: string; cause: StuckCause; runner?: boolean };
 
 /** Failed tries at posting or asking one stored plan round's questions before the attempt is stuck. */
 const ASK_TRIES = 3;
 
 /** Runs the plan call, with one follow-up turn on an unusable reply or on flagged public text. */
 async function callPlan(ctx: StepContext, o: { repo: string; number: number; sha: string; workspaceId: number; forLogin: string; input: PlanInput }): Promise<Planned> {
+  await ensurePrompts(ctx.db);
+  // The follow-up turn goes with the same text and version as the first.
   const parts = claudeParts(PLAN_PROMPT_ID, [o.input], false);
   const dir = referenceDir(o.repo);
   const servers = [...(itemTools() ? [ITEM_SERVER] : []), ...(dir ? [REFERENCE_SERVER] : [])];
   const base = {
-    workspaceId: o.workspaceId, repo: o.repo, number: o.number, baseSha: o.sha, forLogin: o.forLogin, promptId: PLAN_PROMPT_ID, promptVersion: PLAN_PROMPT_VERSION,
+    workspaceId: o.workspaceId, repo: o.repo, number: o.number, baseSha: o.sha, forLogin: o.forLogin, promptId: PLAN_PROMPT_ID, promptVersion: parts.version,
     model: PROMPT.models[0]!, tier: promptTier(PLAN_PROMPT_ID), effort: PROMPT.effort, system: parts.system, timeoutSeconds: PLAN_TIMEOUT_SEC, maxTurns: PLAN_MAX_TURNS,
     items: [{ repo: o.repo, number: o.number }], servers, ...(dir && { referenceRepo: dir.split("/").pop()! }), keepSession: true,
   };
   const turn = async (stdin: string, parentId?: number): Promise<CallResult> => await runBoundCall(ctx, { ...base, stdin, ...(parentId !== undefined && { parentId }) });
-  const failed = (r: CallResult): Planned => ({ callId: r.callId, cause: "plan-failed", error: r.outcome.state === "failed" ? r.outcome.error.replace(/\s+/g, " ").slice(0, 200) : "the call was not taken" });
+  const failed = (r: CallResult): Planned => ({ callId: r.callId, cause: "plan-failed", ...(r.outcome.state === "failed" ? { error: r.outcome.error.replace(/\s+/g, " ").slice(0, 200) } : { error: "the call was not taken", runner: true }) });
   const lint = async (reply: PlanReply) => await referenceProblems(publicTexts(reply), dir, dir ? defaultSemanticDeps(ctx.db, `${o.repo}#${o.number}`) : undefined);
 
   let r = await turn(parts.stdin);
@@ -319,9 +323,8 @@ function goesOnWithAssumptions(rounds: readonly ImplementationRound[]): boolean 
 }
 
 /** Makes the attempt stuck, a blocker of its workflow (stuck.ts). */
-async function stuck(db: Db, impl: Implementation, cause: StuckCause, detail: string): Promise<string> {
-  await markStuck(db, impl, cause, detail);
-  return `${impl.repo}#${impl.number}: stuck (${cause}: ${detail})`;
+async function stuck(db: Db, impl: Implementation, cause: StuckCause, detail: string, o: { runner?: boolean; retry?: boolean } = {}): Promise<string> {
+  return `${impl.repo}#${impl.number}: ${stuckLine(cause, await markStuck(db, impl, cause, detail, o))}`;
 }
 
 /**
@@ -347,11 +350,14 @@ async function moveOn(ctx: StepContext, impl: Implementation, p: { round: number
   const db = ctx.db, ref = `${impl.repo}#${impl.number}`;
   const g = await guardItem(db, { repo: impl.repo, number: impl.number }, { kind: "implement", bucket: "plan" }, byOfJob(ctx.job.requestedBy));
   let state: Implementation["state"];
+  // A write the guard refused is refused again on a later run: the stop asks at once instead of being retried.
+  let refused = false;
   try {
     state = await finishPlan(db, impl, p, {
-      commentsApproved: await repoApproved(db, impl.repo, "comment") && !("refused" in g),
+      // A person queued the issue: its questions to the author need no repo switch.
+      commentsApproved: !("refused" in g),
       postComment: async (text) => {
-        if ("refused" in g) throw new Error(g.refused);
+        if ("refused" in g) { refused = true; throw new Error(g.refused); }
         const r = await ghComment({ db, login: IMPLEMENT_ASKER }, g, exec, "implement-question", { repo: impl.repo, number: impl.number, pr: false }, { by: "model", kind: "comment", model: PROMPT.models[0] }, text, { call: p.callId, round: p.round });
         if (r.code !== 0) throw new Error(`the question comment failed: ${r.stderr.replace(/\s+/g, " ").slice(0, 200)}`);
         return /#issuecomment-(\d+)/.exec(r.stdout)?.[1] ?? null;
@@ -361,8 +367,9 @@ async function moveOn(ctx: StepContext, impl: Implementation, p: { round: number
   } catch (e) {
     const error = (e as Error).message.replace(/\s+/g, " ").slice(0, 300);
     await addRounds(db, impl.id, [{ kind: "ask-failed", callId: p.callId, result: { planRound: p.round, error } satisfies AskFailedRound }]);
-    const tries = ((await attemptNow(db, impl))?.rounds ?? []).filter((r) => r.kind === "ask-failed" && (r.result as Partial<AskFailedRound> | null)?.planRound === p.round).length;
-    if (tries >= ASK_TRIES) return await stuck(db, impl, "question-failed", `${tries} tries: ${error}`);
+    // Counted since AutoCraft's own retry of the stop the tries ended in: the retry gets its own tries.
+    const tries = sinceRetry((await attemptNow(db, impl))?.rounds ?? []).filter((r) => r.kind === "ask-failed" && (r.result as Partial<AskFailedRound> | null)?.planRound === p.round).length;
+    if (tries >= ASK_TRIES || refused) return await stuck(db, impl, "question-failed", `${tries} tries: ${error}`, { retry: !refused });
     throw new Error(`${ref}: the questions of plan round ${p.round} were not posted (try ${tries} of ${ASK_TRIES}); the next job tries again from the stored plan: ${error}`);
   }
   ctx.acted(1);
@@ -454,7 +461,7 @@ export async function runPlan(ctx: StepContext, o: PlanOptions): Promise<string>
     return `${ref}: plan call ${planned.callId}: ${r.ready ? "ready" : `${r.questions.length} question(s) (${[...new Set(r.questions.map((q) => q.audience))].join(", ")})`}, size ${r.size}; \`implement show ${ref} --call ${planned.callId}\` prints it`;
   }
   impl = impl!;
-  if ("error" in planned) return await stuck(db, impl, planned.cause, planned.error);
+  if ("error" in planned) return await stuck(db, impl, planned.cause, planned.error, { runner: planned.runner === true });
   if (reset) return await stuck(db, impl, "reset-failed", reset);
   return await moveOn(ctx, impl, stored!);
 }

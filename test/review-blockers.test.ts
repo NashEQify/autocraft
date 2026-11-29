@@ -37,7 +37,7 @@ test("a hold review blocked by an open PR waits for it, then gets one review", a
 });
 
 test("the blocked_by of a reply is read only for a hold", () => {
-  const reply = (verdict: string) => JSON.stringify({ ref: "app#1", verdict, sure: true, reason: "r", blocked_by: ["app#2", "bad", 3], claims: [] });
+  const reply = (verdict: string) => JSON.stringify({ ref: "app#1", verdict, decision: null, doubts: [], reason: "r", blocked_by: ["app#2", "bad", 3], claims: [] });
   assert.deepEqual(parseOpusReply(reply("hold"), "app#1")!.blocked_by, ["app#2"]);
   assert.deepEqual(parseOpusReply(reply("take"), "app#1")!.blocked_by, []);
 });
@@ -133,7 +133,7 @@ test("a head made only by our own push skips the interval", async () => {
   assert.equal(await reviews(w, 1), 1);
 });
 
-test("review calls and failed tries count: runs fill the day's cap, failures back off then hold", async () => {
+test("review calls and failed tries count: runs fill the day's cap, failures back off for a day then hold, lost calls never hold", async () => {
   const w = await noGaps(await (await (await world()).repo()).pr(1, { head: "h1" }));
   await review(w, 1, "h1", "take");
   await w.synced(1, "h2");
@@ -147,10 +147,26 @@ test("review calls and failed tries count: runs fill the day's cap, failures bac
   assert.equal(await reviews(w, 1), 1);
   await recordReviewFailure(w.db, "app", 1, "h2");
   assert.equal(await reviews(w, 1), 0);
-  assert.equal((await planOf(w, 1, Date.now() + 11 * 60_000)).actions.filter((a) => a.kind === "review").length, 1);
-  for (let i = 0; i < 3; i++) await recordReviewFailure(w.db, "app", 1, "h2");
-  assert.equal((await planOf(w, 1, Date.now() + 24 * 3600_000 * 0.5)).actions.filter((a) => a.kind === "review").length, 0);
-  assert.match((await planOf(w, 1)).wait ?? "", /failed 4 times/);
+  const at = async (h: number) => (await planOf(w, 1, Date.now() + h * 3600_000)).actions.filter((a) => a.kind === "review").length;
+  assert.equal(await at(0.2), 1);
+  // Calls that ended without a reply back off apart, by their own count, and leave the model's count as it was.
+  for (let i = 0; i < 4; i++) await recordReviewFailure(w.db, "app", 1, "h2", Date.now(), true);
+  assert.equal(await at(5), 0);
+  assert.equal(await at(7), 1);
+  assert.equal((await planOf(w, 1)).waitKind, "system");
+  // The next one counts as the model's second failure: its 30-minute wait, not a lost call's first 10 minutes.
+  await recordReviewFailure(w.db, "app", 1, "h2", Date.now(), true);
+  assert.equal(await at(0.25), 0);
+  assert.equal(await at(0.6), 1);
+  // The model's failures: after the quick waits, every 6 hours for about a day.
+  for (let i = 0; i < 5; i++) await recordReviewFailure(w.db, "app", 1, "h2");
+  assert.equal(await at(5), 0);
+  assert.equal(await at(7), 1);
+  await recordReviewFailure(w.db, "app", 1, "h2");
+  assert.equal(await at(72), 0);
+  const held = await planOf(w, 1);
+  assert.match(held.wait ?? "", /failed 8 times/);
+  assert.equal(held.waitKind, "person");
 });
 
 test("the merge-time check ignores the PR author's new comment", async () => {

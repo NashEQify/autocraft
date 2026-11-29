@@ -1,18 +1,13 @@
-// Merge approval. A repo's `merge` step approval lets the pipeline merge PRs nobody approved one by one (the automatic
-// path); an operator, or a maintainer of the repo, turns it on (src/dash/api/admin.ts). A live workflow carries the
+// Merge approval. A repo that is on lets the pipeline merge PRs nobody approved one by one (the automatic path); an operator,
+// or a maintainer of the repo, switches it on (src/data/control/repos.ts setRepoSwitches). A live workflow carries the
 // approval of its own PR, or of the PR that implements its issue. `mergeVerdicts` asks the merge's permission (src/core/authority.ts) on the
 // facts the planner decides on, read now.
-import { setStepApproval } from "../data/control/index.ts";
 import { permit } from "../core/authority.ts";
 import { loadPrFacts } from "../core/facts.ts";
 import { memberRefusal } from "../core/guard.ts";
 import type { Permission, PrFacts } from "../core/plan.ts";
 import type { Db } from "../db/index.ts";
 
-// Returns false when nothing changed.
-export async function setMergeApproval(db: Db, by: string, repo: string, approved: boolean): Promise<boolean> {
-  return await setStepApproval(db, [{ repo, step: "merge", on: approved }], by) > 0;
-}
 
 const refuse = (code: "other" | "scope", text: string): Permission => ({ ok: false, why: { code, who: "system", text } });
 

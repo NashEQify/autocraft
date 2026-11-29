@@ -8,25 +8,32 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { parseSearch } from "../../db/search.ts";
 import { queryDb } from "../../db/query-db.ts";
-import { KINDS, type ItemQuery, type QueryTerm } from "../../core/item-query.ts";
+import { itemOfValue, KINDS, STEPS, type ItemQuery, type QueryTerm, type StepValue } from "../../core/item-query.ts";
+import { ownedBy } from "../../owners.ts";
+import { reviewBots } from "../../review/bots.ts";
 import { hiddenRepos } from "../control/fragments.ts";
 import { heldExpr } from "../intake/fragments.ts";
 import { stuckItem } from "../planner/fragments.ts";
 import { quietPrExpr } from "../security/fragments.ts";
 import { hasSecurityVerdict, isDuplicateClose } from "../triage/fragments.ts";
 import { LIVE_STATES } from "../workflow/fragments.ts";
-import { ASKING_STATES, RULE_STARTER } from "../../workflow/types.ts";
+import { TAKERS } from "../../core/status/derive.ts";
+import { ASKING_STATES, RULE_STARTER, type Entry } from "../../workflow/types.ts";
+import { ROUND_STEP, stepsFor } from "../../workflow/status.ts";
+
+const ENTRIES: readonly Entry[] = ["review", "fixup", "implement", "merge"];
 import { textHit } from "./items.ts";
 import type { Scope } from "./types.ts";
 
-export type BrowseScope = Pick<Scope, "repos" | "hidden" | "staff"> & { login: string | null };
+/** `insiders`: the lower-case logins of the team beyond the repo's collaborators (operators, maintainers, own logins; loadInsiders). */
+export type BrowseScope = Pick<Scope, "repos" | "hidden" | "staff"> & { login: string | null; insiders?: readonly string[] };
 
 /** One matched item as read: the item's own columns and its facts. Numbers may come back as text on Postgres. */
 export type BrowseItem = {
-  repo: string; number: number; kind: string; state: string; is_draft: number | null; title: string | null; author: string | null; outside: number;
+  repo: string; number: number; kind: string; state: string; is_draft: number | null; title: string | null; author: string | null; outside: number; team: number;
   labels: string | null; priority: string | null; size: string | null; classified: string | null; area: string | null;
   comments: number; reactions: number; discord: number; linked: number | null; ci_state: string | null;
-  autocraft: string; asks_me: number; approved: number; duplicate: number; created_at: string | null; updated_at: string | null;
+  autocraft: string; step: string | null; step_state: string | null; asks_me: number; runner_wait: number; approved: number; duplicate: number; created_at: string | null; updated_at: string | null;
 };
 
 export type BrowsePage = { rows: BrowseItem[]; total: number };
@@ -34,7 +41,6 @@ export type BrowsePage = { rows: BrowseItem[]; total: number };
 export type BrowseOpts = { offset: number; limit: number; normalWeight: number; refs?: string[] };
 
 const MAINTAINER_ASSOCIATIONS = ["OWNER", "MEMBER", "COLLABORATOR"];
-const OUTSIDE_ASSOCIATIONS = ["CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "NONE"];
 const CI: Record<string, string[]> = { green: ["SUCCESS"], red: ["FAILURE", "ERROR"], pending: ["PENDING", "EXPECTED"] };
 const ITEM_STATE: Record<string, string> = { open: "OPEN", closed: "CLOSED", merged: "MERGED" };
 /** What a person did that makes an item theirs (chat-build plan 1.5): the workflow event kinds. */
@@ -59,6 +65,13 @@ function facts(db: Db, scope: BrowseScope, inner: (eb: kx.AnyEb) => Expression<S
     .where("lp.kind", "=", "pr").where("lp.state", "<>", "CLOSED").where("lp.closing_issues", "is not", null).where(inRepos("lp.repo")).groupBy(["lp.repo", "lj.value"]);
   const rank = (path: string) => kx.jsonText(db, "r.breakdown", path);
   const me = scope.login ?? "";
+  const insider = (eb: any) => kx.inList(db, eb.fn("lower", [eb.fn.coalesce("i.author", eb.val(""))]), [...(scope.insiders ?? [])]);
+  // As isBotAuthor (src/data/intake/pure.ts): the mirror's author type, or for rows synced before it was stored a `[bot]` suffix or a known app login.
+  const bot = (eb: any) => eb.or([
+    eb(eb.fn.coalesce("i.author_type", eb.val("")), "=", "Bot"),
+    eb(eb.fn.coalesce("i.author", eb.val("")), "like", "%[bot]"),
+    eb.and([eb("i.author_type", "is", null), kx.inList(db, eb.fn("lower", [eb.fn.coalesce("i.author", eb.val(""))]), [...reviewBots(), "github-actions"])]),
+  ]);
   return k.selectFrom("main.items as i")
     .leftJoin("main.item_rank as r", (j: any) => j.onRef("r.repo", "=", "i.repo").onRef("r.number", "=", "i.number"))
     .leftJoin("main.item_workflows as w", (j: any) => j.onRef("w.repo", "=", "i.repo").onRef("w.number", "=", "i.number").on("w.state", "in", LIVE_STATES))
@@ -71,7 +84,9 @@ function facts(db: Db, scope: BrowseScope, inner: (eb: kx.AnyEb) => Expression<S
     .select((eb: any) => [
       "i.repo", "i.number", "i.kind", "i.state", "i.is_draft", "i.title", "i.author", "i.labels", "i.ci_state", "i.created_at", "i.updated_at", "i.head_oid",
       "i.author_association", "w.weight", "r.score", "ia.area",
-      eb.case().when("i.author_association", "in", OUTSIDE_ASSOCIATIONS).then(1).else(0).end().as("outside"),
+      // As the pipeline judges authors (src/data/intake/pure.ts): the team is the repo's collaborators and the insiders, bots aside.
+      eb.case().when(eb.and([eb("i.author", "is not", null), eb(eb.fn.coalesce("i.author_association", eb.val("")), "not in", MAINTAINER_ASSOCIATIONS), eb.not(insider(eb)), eb.not(bot(eb))])).then(1).else(0).end().as("outside"),
+      eb.case().when(eb.and([eb("i.author", "is not", null), eb.or([eb("i.author_association", "in", MAINTAINER_ASSOCIATIONS), insider(eb)]), eb.not(bot(eb))])).then(1).else(0).end().as("team"),
       eb.fn.coalesce("i.comments_count", eb.lit(0)).as("comments"),
       eb.fn.coalesce("i.reactions_count", eb.lit(0)).as("reactions"),
       eb.fn.coalesce("dm.n", eb.lit(0)).as("discord"),
@@ -81,22 +96,64 @@ function facts(db: Db, scope: BrowseScope, inner: (eb: kx.AnyEb) => Expression<S
       rank("$.type").as("classified"),
       eb.case().when("i.kind", "=", "pr").then(kx.jsonNum(db, "i.closing_issues", "$[0]")).else(eb.ref("cl.pr")).end().as("linked"),
       eb.case()
-        // A row only the automatic merge rule started asks nobody (src/workflow/asked.ts): it is stopped, not waiting on a person.
-        .when(eb.and([eb("w.state", "in", [...ASKING_STATES]), eb("w.started_by", "=", RULE_STARTER), eb("w.approved_by", "is", null), eb("w.taken_by", "is", null)])).then("stopped")
+        // A question is a decision any maintainer with write access gives, also on a row only the automatic merge rule started: it waits on a person.
         .when("w.state", "in", [...ASKING_STATES]).then("waiting")
+        .when("w.state", "=", "waiting").then("author")
         .when("w.state", "in", LIVE_STATES).then("running")
         .when("lw.state", "=", "stopped").then("held")
         .when("lw.state", "=", "backlog").then("backlog")
         .when("lw.state", "in", ["done", "closed"]).then("done")
         .else("none").end().as("autocraft"),
+      // The step the live workflow's advance pass recorded, while it is one of the workflow's steps (stepNamesOf): none before the
+      // first pass, nor once an approval given or withdrawn since changed the last step.
+      eb.case().when(validStep(eb)).then(eb.ref("w.step")).else(null).end().as("step"),
+      // How it stands at that step, in the step list's words.
+      eb.case()
+        .when("w.id", "is", null).then(null)
+        .when(eb.and([eb("w.state", "in", [...ASKING_STATES]), eb("w.started_by", "=", RULE_STARTER), eb("w.approved_by", "is", null), eb("w.taken_by", "is", null)])).then("stopped")
+        .when("w.state", "=", "recommending").then("answer")
+        .when("w.state", "=", "blocked").then("stopped")
+        .when("w.state", "=", "waiting").then("waiting")
+        // Running only while work of the item runs: its state row says the due step waits to start, for CI or for GitHub.
+        .when(eb.exists(k.selectFrom("main.item_status as s0").select(one(eb)).whereRef("s0.repo", "=", "i.repo").whereRef("s0.number", "=", "i.number")
+          .where("s0.state", "in", ["queued", "external"]))).then("waiting")
+        .else("running").end().as("step_state"),
+      // In the reader's inbox: the people the question names (src/workflow/asked.ts) and whoever wrote in the item's conversation.
       eb.case().when(eb.and([
         eb("w.state", "in", [...ASKING_STATES]),
-        eb.or([eb.and([kx.ciEq(db, "w.started_by", eb.val(me)), eb("w.started_by", "<>", RULE_STARTER)]), kx.ciEq(db, eb.fn.coalesce("w.approved_by", eb.val("")), eb.val(me)), kx.ciEq(db, eb.fn.coalesce("w.taken_by", eb.val("")), eb.val(me))]),
+        eb.or([
+          eb.and([kx.ciEq(db, "w.started_by", eb.val(me)), eb("w.started_by", "<>", RULE_STARTER)]), kx.ciEq(db, eb.fn.coalesce("w.approved_by", eb.val("")), eb.val(me)), kx.ciEq(db, eb.fn.coalesce("w.taken_by", eb.val("")), eb.val(me)),
+          eb.exists(k.selectFrom("main.chat_messages as cm").innerJoin("main.chat_conversations as cc", "cc.id", "cm.conversation_id").select(one(eb))
+            .whereRef("cc.repo", "=", "i.repo").whereRef("cc.number", "=", "i.number").where("cm.kind", "=", "said").where(kx.ciEq(db, "cm.author", eb.val(me)))),
+        ]),
       ])).then(1).else(0).end().as("asks_me"),
+      // The reader's started or approved work that no Task Runner may take (src/core/status/derive.ts TAKERS): a notice to them, not a
+      // question; it goes once a Task Runner of theirs or one that opted in to the repo is ready and the next planner pass sees it.
+      eb.case().when(eb.and([
+        eb("w.state", "=", "running"),
+        eb.or([
+          kx.ciEq(db, eb.fn.coalesce("w.approved_by", eb.val("")), eb.val(me)), kx.ciEq(db, eb.fn.coalesce("w.taken_by", eb.val("")), eb.val(me)),
+          eb.and([eb("w.approved_by", "is", null), kx.ciEq(db, "w.started_by", eb.val(me)), eb("w.started_by", "<>", RULE_STARTER)]),
+        ]),
+        eb.exists(k.selectFrom("main.item_status as s").select(one(eb)).whereRef("s.repo", "=", "i.repo").whereRef("s.number", "=", "i.number")
+          .where("s.state", "=", "queued").where("s.holder", "like", `${TAKERS}%`)),
+      ])).then(1).else(0).end().as("runner_wait"),
       eb.case().when("w.approved_by", "is not", null).then(1).else(0).end().as("approved"),
       eb.case().when(isDuplicateClose(db, eb, "i.repo", "i.number")).then(1).else(0).end().as("duplicate"),
     ]);
 }
+
+/** The live workflow `w` has a recorded step that is one of its steps: the entry's steps, then merge when approved (always for the merge queue), else recommend; the review round may stand anywhere. */
+const validStep = (eb: kx.AnyEb) => {
+  const e = eb as any;
+  const approved = e.or([e("w.approved_by", "is not", null), e("w.entry", "=", "merge")]);
+  return e.and([e("w.step", "is not", null), e.or([
+    e("w.step", "=", ROUND_STEP),
+    e.and([e("w.step", "=", "merge"), approved]),
+    e.and([e("w.step", "=", "recommend"), e.not(approved)]),
+    ...ENTRIES.map((entry) => e.and([e("w.entry", "=", entry), e("w.step", "in", stepsFor(entry, true).filter((n) => n !== "merge"))])),
+  ])]) as Expression<SqlBool>;
+};
 
 /** The labels of the item `x` include one of `names`, case-insensitively. */
 const hasLabel = (db: Db, eb: kx.AnyEb, names: string[]) =>
@@ -151,6 +208,16 @@ function termExpr(db: Db, eb: kx.AnyEb, scope: BrowseScope, t: QueryTerm): Expre
     case "review": return eb.exists((eb as any).selectFrom("main.opus_reviews as o").select(one(eb)).whereRef("o.repo", "=", "x.repo").whereRef("o.number", "=", "x.number")
       .whereRef("o.head_oid", "=", "x.head_oid").where("o.verdict", "=", "take").where("o.sure", "=", 1));
     case "autocraft": return eb("x.autocraft", "in", vs);
+    // Null-safe, so `-step:merge` keeps the items with no live workflow.
+    case "step": return eb(eb.fn.coalesce("x.step", eb.val("")), "in", vs.map((v) => STEPS[v as StepValue]));
+    case "items": {
+      // A written owner must be the tracked repo's owner; an item of another owner's repo of the same name matches nothing.
+      const refs = vs.flatMap((v) => {
+        const i = itemOfValue(v);
+        return i && (!i.owner || ownedBy(i.repo, i.owner)) ? [[i.repo, i.number] as const] : [];
+      });
+      return kx.refIn(db, "x", refs);
+    }
     case "has": return any(vs.map((v): Expression<SqlBool> => {
       switch (v) {
         case "pr": return eb("x.linked", "is not", null);
@@ -164,14 +231,16 @@ function termExpr(db: Db, eb: kx.AnyEb, scope: BrowseScope, t: QueryTerm): Expre
     }));
     case "flag": return eb.and(vs.map((v): Expression<SqlBool> => {
       switch (v) {
-        case "draft": return eb("x.is_draft", "=", 1);
+        case "draft": return eb.and([eb("x.kind", "=", "pr"), eb("x.state", "=", ITEM_STATE.open!), eb("x.is_draft", "=", 1)]);
+        case "ready": return eb.and([eb("x.kind", "=", "pr"), eb("x.state", "=", ITEM_STATE.open!), eb.or([eb("x.is_draft", "is", null), eb("x.is_draft", "!=", 1)])]);
         case "outside": return eb("x.outside", "=", 1);
         case "mine": return mine(db, eb, scope.login);
-        case "asked": return eb("x.asks_me", "=", 1);
+        case "asked": return eb.or([eb("x.asks_me", "=", 1), eb("x.runner_wait", "=", 1)]);
         case "approved": return eb("x.approved", "=", 1);
         case "duplicate": return eb("x.duplicate", "=", 1);
         case "outside-held": return heldExpr(eb, "x.repo", "x.number");
         case "stuck": return stuckItem(eb, "x");
+        case "stale": return stuckItem(eb, "x", "long");
         default: return eb.and([hasSecurityVerdict(db, eb, "x.repo", "x.number"), eb.not(quietPrExpr(eb, "x.repo", "x.number"))]);
       }
     }));
@@ -199,8 +268,19 @@ function ordered(b: any, q: ItemQuery, normalWeight: number) {
   return b.orderBy("x.repo").orderBy("x.number", "desc");
 }
 
-const ROW_COLS = ["repo", "number", "kind", "state", "is_draft", "title", "author", "outside", "labels", "priority", "size", "classified", "area",
-  "comments", "reactions", "discord", "linked", "ci_state", "autocraft", "asks_me", "approved", "duplicate", "created_at", "updated_at"].map((c) => `x.${c}`);
+const ROW_COLS = ["repo", "number", "kind", "state", "is_draft", "title", "author", "outside", "team", "labels", "priority", "size", "classified", "area",
+  "comments", "reactions", "discord", "linked", "ci_state", "autocraft", "step", "step_state", "asks_me", "runner_wait", "approved", "duplicate", "created_at", "updated_at"].map((c) => `x.${c}`);
+
+/** The items of the query's plain `items:` term as repo name and number, in the written order; null without one. */
+function listed(q: ItemQuery): (readonly [string, number])[] | null {
+  const term = q.terms.find((t) => t.key === "items" && !t.not);
+  if (!term) return null;
+  const out = term.values.flatMap((v) => {
+    const i = itemOfValue(v);
+    return i ? [[i.repo, i.number] as const] : [];
+  });
+  return out.length ? out : null;
+}
 
 /** The statements of one page of the items matching `q` and of their count (exported for measuring them). */
 export function browseStatements(db: Db, scope: BrowseScope, q: ItemQuery, o: BrowseOpts) {
@@ -208,8 +288,10 @@ export function browseStatements(db: Db, scope: BrowseScope, q: ItemQuery, o: Br
   const refs = o.refs?.map((r) => [r.slice(0, r.lastIndexOf("#")), Number(r.slice(r.lastIndexOf("#") + 1))] as const);
   const matched = () => (queryDb(db).k as any).selectFrom(facts(db, scope, (eb) => (fts ? [textHit(eb, db, fts)] : [])).as("x"))
     .where((eb: any) => eb.and([...conds(db, eb, scope, q), ...(refs ? [kx.refIn(db, "x", refs)] : [])]));
-  // Hits of a search by meaning keep their order, best first. The cast keeps the positions numbers on Postgres, where bound values in a CASE are text.
-  const rows = refs ? matched().select(ROW_COLS).orderBy((eb: any) => eb.cast(kx.refCase(refs.map(([r, n], i) => [r, n, i] as const)), "integer")).orderBy("x.repo").orderBy("x.number", "desc") : ordered(matched().select(ROW_COLS), q, o.normalWeight);
+  // Hits of a search by meaning keep their order, best first, and a list of named items keeps the order it was written in unless
+  // the query sorts. The cast keeps the positions numbers on Postgres, where bound values in a CASE are text.
+  const order = refs ?? (q.sort.given ? null : listed(q));
+  const rows = order ? matched().select(ROW_COLS).orderBy((eb: any) => eb.cast(kx.refCase(order.map(([r, n], i) => [r, n, i] as const)), "integer")).orderBy("x.repo").orderBy("x.number", "desc") : ordered(matched().select(ROW_COLS), q, o.normalWeight);
   return { rows: rows.limit(o.limit).offset(o.offset), total: matched().select((eb: any) => eb.fn.countAll().as("n")) };
 }
 

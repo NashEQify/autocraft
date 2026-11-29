@@ -16,7 +16,7 @@ export function blockingOf(v: unknown): Blocking | undefined {
   return { class: b.class as BlockingClass | null, why: typeof b.why === "string" ? b.why.replace(/\s+/g, " ").trim().slice(0, BLOCKING_WHY_CHARS) : "" };
 }
 
-/** True when a classed entry does not stop an approved merge: its class is null. A missing class blocks. */
+/** True when a classed entry does not stop an approved merge: its class is null. A missing or invalid class blocks. */
 export const notBlocking = (x: { blocking?: Blocking | null }): boolean => !!x.blocking && x.blocking.class === null;
 
 export type PremergeFinding = {
@@ -29,6 +29,9 @@ export type PremergeFinding = {
   /** The blocking class the review gave a defect (null: not blocking), with one sentence why. Absent on rows stored before the review classed defects, and on a defect the reply gave no valid class: those count as blocking. */
   blocking?: Blocking;
 };
+
+/** The file of a finding that names none (a claim of the description): no fix-up can apply it. */
+export const NO_FILE = "(description)";
 
 /** What the fix-up is told to change for a defect: the review's own fix, or, when it wrote none, the defect itself (title and scenario) in its file. */
 export const defectFix = (d: PremergeFinding): { file: string; change: string } => d.fix ?? { file: d.file, change: `${d.title}: ${d.scenario}` };

@@ -3,6 +3,9 @@ import { test } from "node:test";
 import { newestOwnComment } from "../src/fixup/conflict.ts";
 import { withNote } from "../src/github/note.ts";
 import { commentText, fixupCommentEdited, fixupCommentLines, operatorCommentText } from "../src/fixup/template.ts";
+import { ownersOnly } from "./helpers/repos.ts";
+
+ownersOnly({ app: "storytold" });
 
 const BOT = new Set(["bot"]);
 const q = (nodes: object[], reviews: object[] = []) => ({ async query() { return { repository: { pullRequest: { comments: { nodes }, reviews: { nodes: reviews } } } }; } });

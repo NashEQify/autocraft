@@ -73,9 +73,9 @@ export function onlyPr(sel: FixSelection, number: number | undefined): FixSelect
 /** The work that may run for `by` (mayRun); `approved`: only the PRs approved for merge, or only the others (the step's two jobs). */
 export async function selectFixups(db: Db, repo: string, run?: string | null, plans?: PlanSet, by: By = CLI_BY, approved?: boolean): Promise<FixSelection> {
   const opts = { repo, by, ...(run !== undefined ? { run } : {}), ...(plans ? { plans } : {}) };
-  const out: FixSelection = { fix: [], cannotPush: [], ask: [], lint: [], listed: [], conflictMerge: [], conflictAsk: [] };
+  const out: FixSelection = { fix: [], cannotPush: [], ask: [], lint: [], listed: [], conflictListed: [], conflictMerge: [], conflictAsk: [] };
   const conflicts = await planned(db, "conflict", opts), fixups = await planned(db, "fixup", opts);
-  const lintFixups = await planned(db, "lint", { ...opts, bucket: "fixup", refused: true }), lintConflicts = await planned(db, "lint", { ...opts, bucket: "conflict" });
+  const lintFixups = await planned(db, "lint", { ...opts, bucket: "fixup", refused: true }), lintConflicts = await planned(db, "lint", { ...opts, bucket: "conflict", refused: true });
   // Read once for the repo, or with a planner pass's Plans once for every repo of the pass.
   const reads = plans ? await passReads(db, plans, run) : await fixReads(db, conflicts, fixups, lintFixups, lintConflicts);
   const titleOf = (n: number) => (reads.titles.get(`${repo}#${n}`) ?? "").slice(0, 300);
@@ -83,6 +83,7 @@ export async function selectFixups(db: Db, repo: string, run?: string | null, pl
     const c: ConflictCandidate = {
       repo, number: f.number, head: action.head!, base: f.conflict!.base, title: titleOf(f.number),
       reason: wantedFor(f), attempt: triesIn(reads.conflictRows.get(`${repo}#${f.number}`) ?? [], action.head!) + 1, pushable: f.pushable,
+      ...(action.params?.update === true ? { update: true } : {}),
     };
     (action.params?.bucket === "merge" ? out.conflictMerge : out.conflictAsk).push(c);
   }
@@ -118,7 +119,7 @@ export async function selectFixups(db: Db, repo: string, run?: string | null, pl
     seenLint.add(key);
     for (const w of reads.stored) {
       if (w.kind !== "fixup" || w.repo !== repo || w.number !== f.number || w.head !== head || w.source !== source) continue;
-      const lint = { rowid: w.id, round: w.lintRound, task: w.lintTask, state: w.lintState, patch: w.patch, session: w.session, changes: w.changes };
+      const lint = { rowid: w.id, round: w.lintRound, task: w.lintTask, state: w.lintState, patch: w.patch, session: w.session, sessionTurn: w.sessionTurn, changes: w.changes };
       if (source === "operator") {
         const o = await queuedOperatorFix(db, repo, f.number, head);
         if (o && w.operatorFix === o.id) list({ repo, number: f.number, head, reason: "an operator's instructions", fixes: [], attempt: w.attempt, model: null, source: "operator", operator: { id: o.id, instructions: o.instructions }, lint });
@@ -135,12 +136,15 @@ export async function selectFixups(db: Db, repo: string, run?: string | null, pl
   // Stored conflict resolutions whose lint task ended: collected by the conflict step.
   for (const { facts: f, action } of lintConflicts) {
     const head = action.head!;
+    const may = mayRun({ facts: f, action }, by).ok;
     for (const w of reads.stored) {
       if (w.kind !== "conflict" || w.repo !== repo || w.number !== f.number || w.head !== head || !w.baseSha) continue;
+      out.conflictListed.push(w.id);
+      if (!may) continue;
       out.conflictMerge.unshift({
         repo, number: f.number, head, base: f.conflict!.base, title: titleOf(f.number),
         reason: wantedFor(f), attempt: w.attempt, pushable: f.pushable,
-        lint: { rowid: w.id, round: w.lintRound, task: w.lintTask, baseSha: w.baseSha, resolved: w.patch, files: w.files, session: w.session },
+        lint: { rowid: w.id, round: w.lintRound, task: w.lintTask, baseSha: w.baseSha, resolved: w.patch, files: w.files, session: w.session, sessionTurn: w.sessionTurn },
       });
     }
   }

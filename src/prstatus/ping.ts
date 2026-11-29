@@ -10,6 +10,7 @@ import { t } from "../i18n/index.ts";
 import { loadAccess } from "../data/access/index.ts";
 import type { Db } from "../db/index.ts";
 import { openQuestion } from "../workflow/asked.ts";
+import { questionAt } from "../workflow/quiet.ts";
 import { recommendationLine } from "../workflow/status.ts";
 import { sameQuestion, type ItemWorkflow, type Recommendation } from "../workflow/types.ts";
 
@@ -23,9 +24,13 @@ export const PRODUCED_MS = 10_000;
 /** `<key> given up`: the stored value of a question whose pings failed PING_TRIES times. */
 export const givenUp = (key: string): string => `${key} given up`;
 
-/** The open question a ping is due for, or null: none open, an issue review's own, or one `pinged` (the item's keys already pinged) holds. */
+/**
+ * The open question a ping is due for, or null: none open, an issue review's own, one `pinged` (the item's keys already pinged) holds, or
+ * one that came back after its cause closed it by itself, unchanged or changed within a day of its chain's notice (workflow/quiet.ts).
+ */
 export function pingDue(wf: ItemWorkflow, pinged: readonly (string | null | undefined)[]): Ping | null {
   if (wf.kind === "issue" && wf.entry === "review") return null;
+  if (questionAt(wf) !== wf.recAt) return null;
   const open = openQuestion(wf);
   if (!open) return null;
   const key = `${wf.id}:${wf.recAt ?? ""}`;
@@ -37,7 +42,7 @@ export function pingDue(wf: ItemWorkflow, pinged: readonly (string | null | unde
  * recommended option), the answer is an option's number, or the person's own words when the question has no options.
  */
 export function answerHow(slug: string, wf: Pick<ItemWorkflow, "rec" | "plan">): string {
-  if (!wf.rec?.question || wf.rec.answer) return t("Answer in a comment that starts with `@{slug}`: yes, or another command.", { slug });
+  if (!wf.rec?.question || wf.rec.answer) return t("Answer in a comment that starts with `@{slug}`: go ahead, or say what to do instead.", { slug });
   return wf.plan.some((p) => p.option !== undefined && sameQuestion(p.question, wf.rec!.question))
     ? t("Answer in a comment that starts with `@{slug}`: an option's number, or another command.", { slug })
     : t("Answer in a comment that starts with `@{slug}`: your answer, or another command.", { slug });

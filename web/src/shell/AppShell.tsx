@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { NavLink, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { Dialog } from "radix-ui";
-import { BookOpenIcon, CaretRightIcon, ChartLineUpIcon, CpuIcon, GearSixIcon, HouseIcon, ListBulletsIcon, ListIcon, MagnifyingGlassIcon, QuestionIcon, QueueIcon, SidebarSimpleIcon, XIcon, type Icon } from "@phosphor-icons/react";
+import { BookOpenIcon, CaretRightIcon, ChartLineUpIcon, CpuIcon, GearSixIcon, HouseIcon, ListBulletsIcon, ListIcon, MagnifyingGlassIcon, QuestionIcon, QueueIcon, RobotIcon, SidebarSimpleIcon, XIcon, type Icon } from "@phosphor-icons/react";
 import { t, tk } from "../../../src/i18n/index.ts";
 import { modules } from "../registry";
 import { can } from "../registry/permissions";
@@ -14,6 +14,8 @@ import { LiveDot, MainCiDots, NoRoute, RouteView, ShortcutSheet, UserMenu } from
 import { redirectRoutes } from "./redirects";
 import { ScopePicker, useStalePickCleared } from "./ScopePicker";
 import { SearchBox } from "./SearchBox";
+import { RouteErrorBoundary } from "./RouteErrorBoundary";
+import { SetupBanner } from "./SetupBanner";
 import { useUser } from "./UserContext";
 import { useIsPhone } from "./useMedia";
 import { useTheme } from "./theme";
@@ -35,8 +37,9 @@ interface Page {
 const MAIN: Page[] = [
   { to: "/", label: tk("Home"), icon: HouseIcon },
   { to: "/items", label: tk("Items"), icon: ListBulletsIcon },
-  { to: "/queue", label: tk("Work queue"), icon: QueueIcon, also: ["/next", "/batches", "/model-queue"] },
-  { to: "/stats", label: tk("Stats"), icon: ChartLineUpIcon, also: ["/progress", "/activity", "/cost", "/downloads", "/rates", "/agents", "/classifiers", "/main-ci", "/nightly", "/stuck"] },
+  { to: "/queue", label: tk("Work queue"), icon: QueueIcon, also: ["/next", "/batches"] },
+  { to: "/agents", label: tk("Agents"), icon: RobotIcon },
+  { to: "/stats", label: tk("Stats"), icon: ChartLineUpIcon, also: ["/activity", "/main-ci"] },
 ];
 const RUNNER: Page = { to: "/runner", label: tk("Runner"), icon: CpuIcon, also: ["/connect"] };
 const REFERENCE: Page[] = [
@@ -44,17 +47,18 @@ const REFERENCE: Page[] = [
   { to: "/envs", label: tk("Environments"), also: ["/workspaces"] },
   { to: "/repos", label: tk("Repos") },
   { to: "/scans", label: tk("Scans"), also: ["/security"] },
+  { to: "/audit", label: tk("Audit log") },
 ];
 const ADMIN: Page[] = [
-  { to: "/admin/users", label: tk("Users and access"), also: ["/access", "/contributors"] },
+  { to: "/admin/users", label: tk("Users and access"), also: ["/contributors"] },
   { to: "/admin/health", label: tk("Health") },
-  { to: "/admin/sweeps", label: tk("Sweeps"), also: ["/nightly"] },
+  { to: "/admin/sweeps", label: tk("Sweeps") },
   { to: "/admin/settings", label: tk("Instance settings"), also: ["/pipeline"] },
-  { to: "/admin/inference", label: tk("Inference"), also: ["/inference"] },
+  { to: "/admin/inference", label: tk("Inference") },
+  { to: "/admin/storage", label: tk("Storage") },
   { to: "/admin/github-app", label: tk("GitHub App") },
   { to: "/admin/discord", label: tk("Discord") },
   { to: "/admin/limits", label: tk("Limits") },
-  { to: "/admin/audit", label: tk("Audit log"), also: ["/audit"] },
 ];
 const HELP: Page = { to: "/help", label: tk("Help"), icon: QuestionIcon };
 
@@ -262,17 +266,18 @@ export function AppShell() {
     "g i": () => navigate("/items"),
     "g q": () => navigate("/queue"),
     "g s": () => navigate("/stats"),
-    "g p": () => navigate("/progress"),
   });
 
   const content = (
-    <Routes>
-      {routes.map((r) => (
-        <Route key={r.path} path={r.path} element={<RouteView route={r} />} />
-      ))}
-      {redirectRoutes}
-      <Route path="*" element={<NoRoute hidden={hiddenPaths} />} />
-    </Routes>
+    <RouteErrorBoundary>
+      <Routes>
+        {routes.map((r) => (
+          <Route key={r.path} path={r.path} element={<RouteView route={r} />} />
+        ))}
+        {redirectRoutes}
+        <Route path="*" element={<NoRoute hidden={hiddenPaths} />} />
+      </Routes>
+    </RouteErrorBoundary>
   );
 
   if (phone) {
@@ -294,7 +299,8 @@ export function AppShell() {
           </button>
           <UserMenu theme={theme} setTheme={setTheme} onHelp={() => setHelp(true)} />
         </header>
-        <main className="min-h-0 flex-1">{content}</main>
+        <SetupBanner user={user} />
+        <main tabIndex={-1} className="min-h-0 flex-1 outline-none">{content}</main>
         <PhoneTabs rail={rail} />
         <NavDrawer open={navOpen} onOpenChange={setNavOpen} rail={rail} />
         <Dialog.Root open={searchOpen} onOpenChange={setSearchOpen}>
@@ -359,7 +365,8 @@ export function AppShell() {
           <HealthMenu />
           <UserMenu theme={theme} setTheme={setTheme} onHelp={() => setHelp(true)} />
         </header>
-        <main className="min-h-0 flex-1 bg-panel">{content}</main>
+        <SetupBanner user={user} />
+        <main tabIndex={-1} className="min-h-0 flex-1 bg-panel outline-none">{content}</main>
       </div>
       <ShortcutSheet open={help} onOpenChange={setHelp} />
     </div>

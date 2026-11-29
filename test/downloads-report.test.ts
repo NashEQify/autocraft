@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { pollReleases, type GhRelease, type RepoReleases } from "../src/downloads/poll.ts";
 import { downloadsReport } from "../src/downloads/report.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 const T0 = Date.parse("2026-11-01T10:20:00Z");
 const H = 3600_000;
@@ -13,7 +14,7 @@ const release = (id: number, tag: string, published: string, assets: ReturnType<
   ({ id, tag_name: tag, name: `PhotoCraft ${tag}`, draft: false, prerelease: false, published_at: published, assets });
 const setup = async () => {
   const db = await connectDb(":memory:");
-  await db.run(db.k.insertInto("repos").values({ name: "photocraft", visibility: "public" }));
+  await putRepos(db, { name: "photocraft", visibility: "public" });
   await db.run(db.k.insertInto("tracked_repos").values({ name: "photocraft" }).onConflict((oc) => oc.doNothing()));
   let data: RepoReleases = { stars: 10, releases: [] };
   const poll = (now: number) => pollReleases(db, async (_o, repo) => (repo === "photocraft" ? data : { stars: 0, releases: [] }), now, (l) => { if (!l.includes("repos read")) throw new Error(l); });

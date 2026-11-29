@@ -8,7 +8,7 @@ import { readLive } from "../act/live.ts";
 import { stillActs } from "../act/still.ts";
 import type { RefreshDeps } from "../preapproval/permissions.ts";
 import { loadAccess } from "../data/access/index.ts";
-import { actBlocked } from "../core/repo-approvals.ts";
+import { actBlocked } from "../data/control/index.ts";
 import { addAudit } from "../data/control/index.ts";
 import { addHeld, failCards, loadActRoom, loadCards, loadQueue, markCard, sweepRunningCards as sweepCards, type CardRow } from "../data/conversations/index.ts";
 import { applyLocal, loadItems, type ItemOf } from "../data/mirror/index.ts";

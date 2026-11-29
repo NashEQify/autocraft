@@ -1,5 +1,5 @@
 // The Act step: a close command is carried out as the person who sent it, with the app's comment first. It waits for their sign-in,
-// leaves an item alone that closed or moved meanwhile, is taken back by a stop, and stops after repeated failures.
+// leaves an item alone that closed or moved meanwhile, is taken back by a stop, and waits out its own retry after a failure until it stops after repeated ones.
 import assert from "node:assert/strict";
 import { afterEach, describe, test } from "node:test";
 import { endGoneCloses } from "../src/act/gone.ts";
@@ -17,6 +17,8 @@ import { checkRequest } from "../src/runner/jobs.ts";
 import { scopeRepos } from "../src/runner/scope.ts";
 import { runCommand } from "../src/workflow/apply.ts";
 import { parse } from "../src/workflow/parse.ts";
+import { liveWorkflow } from "../src/workflow/store.ts";
+import { stateLine } from "../src/workflow/status.ts";
 import { legWait } from "../src/workflow/waits.ts";
 import { OPERATOR, T0, T1, world, type World } from "./world-db.ts";
 
@@ -26,8 +28,8 @@ let current: World | null = null;
 afterEach(() => { current?.close(); current = null; });
 
 /** The tracked repo under the app's identity with a maintainer. `signedIn`: the maintainer has a stored token. */
-async function fresh(o: { signedIn?: boolean; off?: Parameters<World["repo"]>[0] } = {}): Promise<World> {
-  const w = current = await (await world()).repo(o.off ?? []);
+async function fresh(o: { signedIn?: boolean } = {}): Promise<World> {
+  const w = current = await (await world()).repo();
   await w.db.prepare("INSERT INTO access (login, role) VALUES (?, 'maintainer')").run(MIRA);
   await setGithubIdentity(w.db, OPERATOR, "app");
   if (o.signedIn ?? true) await w.db.prepare("INSERT INTO user_tokens (login, github_id, token_enc, updated_at) VALUES (?, 5, 'x', ?)").run(MIRA, T0);
@@ -47,7 +49,7 @@ async function readItem(w: World, q: string, vars: Record<string, unknown>, stat
 }
 
 /** The person's and the app's transports over the world's GitHub; `fail` throws for a write, `before` runs ahead of it. */
-function github(w: World, o: { signedIn?: () => boolean; states?: Record<number, string>; fail?: (s: Sent) => Error | null; before?: (s: Sent) => Promise<void> } = {}) {
+function github(w: World, o: { signedIn?: () => boolean; states?: Record<number, string>; fail?: (s: Sent) => Error | null; before?: (s: Sent) => Promise<void>; now?: () => number } = {}) {
   const sent: Sent[] = [];
   const through = (lane: Sent["lane"]) => ({ spent: 0, remaining: null as number | null, query: async (q: string, v?: object): Promise<any> => {
     const vars = (v ?? {}) as Record<string, unknown>;
@@ -66,12 +68,12 @@ function github(w: World, o: { signedIn?: () => boolean; states?: Record<number,
     permission: async () => "write",
     transports: () => ({ querier: through("person"), exec: async () => ({ code: 0, stdout: "", stderr: "" }) }),
   };
-  const deps = { querier: { ...w.gh.querier, query: async () => { throw new Error("the box's transport was used"); } }, now: () => new Date(T1), lane, app: { mint: async () => "app-token", appClient: () => through("app") } };
+  const deps = { querier: { ...w.gh.querier, query: async () => { throw new Error("the box's transport was used"); } }, now: () => new Date(o.now?.() ?? Date.parse(T1)), lane, app: { mint: async () => "app-token", appClient: () => through("app") } };
   return { sent, deps: deps as never, what: () => sent.map((s) => `${s.lane}:${s.what}`) };
 }
 const run = (w: World, g: { deps: never }, o: { onHandled?: (n: number) => void } = {}) => runAct(w.db, { repo: "app", dryRun: false, ...o }, quiet, g.deps);
 const actionOf = async (w: World, n: number) => (await loadActions(w.db, { refs: [{ repo: "app", number: n }] })).get(`app#${n}`)!.at(-1)!;
-const due = async (w: World) => (await plannedItems(w.db, "act", { repo: "app" })).map((p) => p.facts.number);
+const due = async (w: World, now?: number) => (await plannedItems(w.db, "act", { repo: "app", ...(now !== undefined && { now }) })).map((p) => p.facts.number);
 const line = async (w: World, n: number) => {
   const a = await actionOf(w, n);
   return await legWait(w.db, { id: a.workflow_id, repo: "app", number: n, kind: "issue", state: "closed" });
@@ -123,8 +125,8 @@ describe("a close command", () => {
     assert.equal((await loadActions(w.db, {})).size, 0);
   });
 
-  test("a person's close runs in a repo with no approvals, and only theirs: the guard needs the close to be due", async () => {
-    const w = await fresh({ off: ["merge", "push", "comment", "ci", "fixissue"] });
+  test("a person's close runs, and only theirs: the guard needs the close to be due", async () => {
+    const w = await fresh();
     await (await w.issue(5)).issue(6);
     const grant = (n: number, id: number) => guardItem(w.db, { repo: "app", number: n }, { kind: "act", bucket: "close", id }, "pipeline", MIRA);
     const jobs = async () => await LANES.find((l) => l.name === "act")!.detect(w.db, await planCtx(w.db));
@@ -133,7 +135,7 @@ describe("a close command", () => {
     const a = await actionOf(w, 5);
     assert.ok(!("refused" in await grant(5, a.id)));
     // Nobody told AutoCraft to close #6.
-    assert.match((await grant(6, a.id) as { refused: string }).refused, /Comments in app are not approved/);
+    assert.ok("refused" in await grant(6, a.id));
     const found = await jobs();
     assert.deepEqual(found.map((c) => [c.step, c.params.repo]), [["act", "app"]]);
     await checkRequest(w.db, found[0]!.step, found[0]!.params);
@@ -216,17 +218,29 @@ describe("a close that is not made", () => {
     assert.deepEqual([(await actionOf(w, 5)).state, g.sent.length], ["stopped", 0]);
   });
 
-  test("a close that fails three times has failed without blocking the others; the comment is posted once and a new command closes", async () => {
+  test("a close that fails waits out its own retry while the others run, has failed after three tries; the comment is posted once and a new command closes", async () => {
     const w = await fresh();
     await (await w.issue(5)).issue(6);
     await send(w, "close", 5);
     await send(w, "close", 6);
-    let broken = true;
-    const g = github(w, { fail: (s) => (broken && s.what === "close" && s.vars.id === "P5" ? new Error("GitHub refused the close") : null) });
+    let broken = true, ms = Date.parse(T1);
+    const g = github(w, { fail: (s) => (broken && s.what === "close" && s.vars.id === "P5" ? new Error("GitHub refused the close") : null), now: () => ms });
     const first = await run(w, g);
-    assert.deepEqual([first.done, first.failed.length], [["app#6"], 1]);
+    assert.deepEqual([first.done, first.failed.length, first.stopped], [["app#6"], 1, undefined]);
     assert.deepEqual([(await actionOf(w, 5)).state, (await actionOf(w, 5)).attempts], ["pending", 1]);
-    for (let i = 0; i < 3; i++) await run(w, g);
+    // Inside its backoff the row is neither planned nor tried, and its state line names the retry.
+    ms += 30_000;
+    assert.deepEqual(await due(w, ms), []);
+    assert.match(await line(w, 5) ?? "", /retry at 00:01 UTC after 1 failure/);
+    const waited = await run(w, g);
+    assert.deepEqual([waited.failed.length, waited.waiting?.map((x) => x.ref), (await actionOf(w, 5)).attempts], [0, ["app#5"], 1]);
+    // Once the backoff passed it is planned and tried again.
+    ms += 60_000;
+    assert.deepEqual(await due(w, ms), [5]);
+    await run(w, g);
+    assert.equal((await actionOf(w, 5)).attempts, 2);
+    ms += 3 * 60_000;
+    await run(w, g);
     const a = await actionOf(w, 5);
     assert.deepEqual([a.state, a.attempts], ["failed", 3]);
     assert.match(a.reason!, /stopped after 3 failed tries/);
@@ -243,26 +257,56 @@ describe("a close that is not made", () => {
     await send(w, "close", 5);
     await send(w, "close", 6);
     const down = await run(w, github(w, { fail: (s) => (s.what === "comment" ? new Error("HTTP 502 Bad Gateway") : null) }));
-    assert.deepEqual([down.done.length, down.failed.length, (await actionOf(w, 5)).attempts], [0, 1, 0]);
+    assert.deepEqual([down.done.length, !!down.stopped, (await actionOf(w, 5)).attempts], [0, true, 0]);
     await run(w, github(w, { fail: (s) => (s.what === "close" && s.vars.id === "P5" ? new Error("gh failed: Resource not accessible (HTTP 403)") : null) }));
     assert.deepEqual([(await actionOf(w, 5)).state, (await actionOf(w, 6)).state], ["waiting-permission", "done"]);
   });
+});
+
+test("an ask of the author is posted once at its head, its status names what holds it back until then; one the author's push overtook brings the workflow back as a question", async () => {
+  const w = await fresh();
+  await w.pr(8, { author: "octo-dev" });
+  const line = async () => stateLine((await liveWorkflow(w.db, "app", 8))!);
+  // While the pipeline is off the ask is not posted, and the status says so rather than that the author was asked.
+  await w.pipeline(false);
+  assert.equal((await send(w, "ask author to wire the group editor", 8)).outcome, "run");
+  assert.match(await line(), /^Waiting to ask octo-dev: the pipeline is off/i);
+  // The ask reads the PR through the step's own querier: its comment is the app's, with no person's lane.
+  const reading = <G extends { deps: never }>(g: G): G => { (g.deps as { querier: unknown }).querier = { ...w.gh.querier, query: async (q: string, v?: object) => await readItem(w, q, (v ?? {}) as Record<string, unknown>) }; return g; };
+  const g0 = reading(github(w));
+  await runAct(w.db, { repo: "app", dryRun: false, by: "pipeline" }, quiet, g0.deps);
+  assert.deepEqual([(await actionOf(w, 8)).state, g0.sent.length], ["pending", 0]);
+  assert.match(await line(), /^Waiting to ask octo-dev: the pipeline is off/i);
+  await w.pipeline(true);
+  const g = reading(github(w));
+  assert.deepEqual((await run(w, g)).asked, ["app#8"]);
+  assert.deepEqual([(await actionOf(w, 8)).state, g.what()], ["done", ["app:comment"]]);
+  assert.match(String(g.sent[0]!.vars.body), /@octo-dev[\s\S]*wire the group editor/);
+  assert.equal((await liveWorkflow(w.db, "app", 8))!.state, "waiting");
+  assert.match(await line(), /^Waiting for octo-dev: /);
+  // A new ask, and a push of the author's before it is posted: nothing is posted, and the person gets the question again.
+  assert.equal((await send(w, "ask author to cover split panes", 8)).outcome, "run");
+  w.gh.live(8, { head: "moved" });
+  const g2 = reading(github(w));
+  await run(w, g2);
+  const wf = (await liveWorkflow(w.db, "app", 8))!;
+  assert.deepEqual([(await actionOf(w, 8)).state, g2.sent.length, wf.state, wf.rec?.author, wf.recHead], ["skipped", 0, "recommending", "scope", "sha8"]);
 });
 
 test("a close is planned for an item outside the pipeline's scope, and by the box account only for an operator", async () => {
   const w = await fresh();
   await w.issue(5);
   await setGithubIdentity(w.db, OPERATOR, "box");
-  await w.db.prepare("UPDATE tracked_repos SET pipeline = 0 WHERE name = 'app'").run();
   const start = async (by: string) => {
     const id = (await startWorkflows(w.db, [{ repo: "app", number: 5, kind: "issue", entry: "implement", weight: 5, startedBy: by, startedVia: "cli", baseHead: null, at: T0 }])).get("app#5")!;
     await w.db.prepare("UPDATE item_workflows SET state = 'closed' WHERE id = ?").run(id);
     await queueActions(w.db, [{ workflowId: id, repo: "app", number: 5, kind: "close", by, head: null, at: T0 }]);
   };
   await start(MIRA);
-  // The close is the act step's alone: no other step works the repo.
-  assert.deepEqual([[...await scopeRepos(w.db)], [...await scopeRepos(w.db, { for: "cards" })], (await loadActBlocked(w.db, ["app"])).get("app")], [[], ["app"], null]);
-  assert.deepEqual((await detectAutopilot(w.db)).proposals.filter((p) => p.params.repo === "app").map((p) => p.step), ["act"]);
+  // The workflow the close ended takes the issue out of the scope; the close is still the act step's to make in the repo, which is on.
+  assert.equal((await loadItemFact(w.db, "app", 5))?.inScope, false);
+  assert.deepEqual([[...await scopeRepos(w.db, { for: "cards" })], (await loadActBlocked(w.db, ["app"])).get("app")], [["app"], null]);
+  assert.ok((await detectAutopilot(w.db)).proposals.some((p) => p.params.repo === "app" && p.step === "act"));
   const box = w.gh.actDeps();
   const g = { deps: { ...box, querier: { ...box.querier, query: async (q: string, v?: object) => (q.includes("issueOrPullRequest") ? await readItem(w, q, v as Record<string, unknown>) : await box.querier.query(q, v ?? {})) } } as never };
   await run(w, g);

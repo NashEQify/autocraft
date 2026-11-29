@@ -102,7 +102,7 @@ export function workspacePodSpec(c: WorkspacePodCtx) {
     spec: {
       restartPolicy: "Never", automountServiceAccountToken: false, enableServiceLinks: false,
       activeDeadlineSeconds: Math.max(300, Math.round(c.limits.deadlineSec)), terminationGracePeriodSeconds: 10,
-      priorityClassName: "craft-workspace",
+      priorityClassName: "craft-workspace-shared",
       nodeSelector: { "kubernetes.io/arch": s.arch === "aarch64" ? "arm64" : "amd64" },
       ...(s.runtimeClassName ? { runtimeClassName: s.runtimeClassName } : {}),
       securityContext: { runAsNonRoot: true, runAsUser: POD_UID, runAsGroup: POD_UID, fsGroup: POD_UID, seccompProfile: { type: "RuntimeDefault" } },
@@ -206,7 +206,7 @@ export function workspaceFetchPodSpec(c: FetchPodCtx) {
     spec: {
       restartPolicy: "Never", automountServiceAccountToken: false, enableServiceLinks: false,
       activeDeadlineSeconds: FETCH_DEADLINE_SEC, terminationGracePeriodSeconds: 5,
-      priorityClassName: "craft-workspace",
+      priorityClassName: "craft-workspace-shared",
       nodeSelector: { "kubernetes.io/arch": s.arch === "aarch64" ? "arm64" : "amd64" },
       ...(s.runtimeClassName ? { runtimeClassName: s.runtimeClassName } : {}),
       securityContext: { runAsNonRoot: true, runAsUser: POD_UID, runAsGroup: POD_UID, fsGroup: POD_UID, seccompProfile: { type: "RuntimeDefault" } },

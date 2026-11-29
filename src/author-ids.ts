@@ -1,6 +1,6 @@
 // Binds each author login with PR history to the GitHub account id it belongs to, so a login that later passes to another account
 // does not inherit the history (tiersOf reads author_ids). The sync binds ids as it writes rows; this step covers history written earlier.
-import { ownerOf } from "./owners.ts";
+import { knownOwner } from "./owners.ts";
 import type { Querier } from "./mirror.ts";
 import type { Db } from "./db/index.ts";
 import { bindAuthorIds, bindKnownAuthorIds, loadUnboundLoginPrs } from "./data/mirror/index.ts";
@@ -63,7 +63,8 @@ export async function backfillAuthorIds(db: Db, client: Querier | null): Promise
   const oldest = await loadUnboundLoginPrs(db);
   if (!oldest.length) return n;
   const byOwner = new Map<string, Pr[]>();
-  for (const p of oldest) (byOwner.get(ownerOf(p.repo)) ?? byOwner.set(ownerOf(p.repo), []).get(ownerOf(p.repo))!).push(p);
+  // A PR of a repo without a known owner cannot be asked about; it waits until its repo has one.
+  for (const p of oldest) { const o = knownOwner(p.repo); if (o) (byOwner.get(o) ?? byOwner.set(o, []).get(o)!).push(p); }
   const found = new Map<string, number>();
   const skipped: string[] = [];
   for (const [owner, prs] of byOwner) {

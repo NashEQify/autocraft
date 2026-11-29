@@ -23,7 +23,7 @@ import { join } from "node:path";
 import { absolute } from "../build/artifacts.ts";
 import { cancelTask, createTask, getTask, TERMINAL } from "../build/tasks.ts";
 import { guardRepo } from "../core/guard.ts";
-import { taskInScope } from "../core/scope.ts";
+import { repoOffText, taskInScope } from "../core/scope.ts";
 import { WRITE_PERMISSIONS } from "../dash/server/provider.ts";
 import { HttpError } from "../dash/server/util.ts";
 import { ensureAuthorWrites, type PermissionReader } from "../fixup/author-permission.ts";
@@ -34,7 +34,7 @@ import { commitIdentity } from "../github/identity.ts";
 import { pipelineAccount } from "../github/pipeline-account.ts";
 import { ghComment, pushRepin, WritePacedError, type Writer } from "../github/write.ts";
 import type { Querier } from "../mirror.ts";
-import { ownerOf, slugOf } from "../owners.ts";
+import { ownedBy, ownerOf, slugOf } from "../owners.ts";
 import { appPermission } from "../remote/permission.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { actRefusal } from "../github/identity.ts";
@@ -98,7 +98,7 @@ const itemsOf = async (db: Db, refs: { repo: string; number: number }[]): Promis
 /** Why no build worker would take the pull request's lockfile task (taskInScope), or null. */
 async function outOfBuildScope(db: Db, repo: string, number: number): Promise<string | null> {
   const [tracked, started] = await db.together(() => Promise.all([loadTrackedRepos(db, [repo]), loadStartedRefs(db, { refs: [{ repo, number }] })]));
-  return taskInScope(tracked.get(repo), [`${repo}#${number}`], started) ? null : `AutoCraft's pipeline is off for ${slugOf(repo)}, so no build worker would write its lockfile`;
+  return taskInScope(tracked.get(repo), [`${repo}#${number}`], started) ? null : `${repoOffText(slugOf(repo))} and nobody started the pull request, so no build worker would write its lockfile`;
 }
 
 /** Cancels a lockfile task that is no longer wanted; one that already ended is left as it is. */
@@ -147,7 +147,7 @@ export async function requestRepin(db: Db, o: { login: string; githubId: number;
   if (off !== undefined && off > at) throw refused("a later autorepin off on this pull request stands");
   const want = ref.name.toLowerCase();
   const dep = [...tracked.keys()].find((n) => n.toLowerCase() === want);
-  if (!dep || (ref.owner !== null && ref.owner.toLowerCase() !== ownerOf(dep).toLowerCase())) throw refused(`${ref.owner ? `${ref.owner}/` : ""}${ref.name} is not a repository AutoCraft tracks`);
+  if (!dep || (ref.owner !== null && !ownedBy(dep, ref.owner))) throw refused(`${ref.owner ? `${ref.owner}/` : ""}${ref.name} is not a repository AutoCraft tracks`);
   const depRef = `${slugOf(dep)}#${ref.number}`;
   if (dep === o.repo) throw refused("the pull request to wait for must be in another repository");
   const other = (await itemsOf(db, [{ repo: dep, number: ref.number }])).get(`${dep}#${ref.number}`);

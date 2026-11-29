@@ -1,9 +1,10 @@
 // Per-person Task Runner settings: the keys `repos`, `skip_tasks`, `task_items`, `manual_only`, `max_calls`, `reserve_five_hour`,
-// `reserve_weekly`, `interactive_slots`, `runner_private` of `user_settings` (package runners-b).
+// `reserve_weekly`, `interactive_slots`, `runner_private`, `fix_red_main`, `fix_red_main_repos` of `user_settings` (package runners-b).
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import { addAudit, type NewAudit } from "../control/index.ts";
+import { FIX_RED_MAIN_KEY, FIX_RED_MAIN_REPOS_KEY } from "./calls-shared.ts";
 import { dropSnapshotCache } from "./snapshot-cache.ts";
 import type { LowerLogin, Reserve, UserSettings } from "./types.ts";
 
@@ -15,6 +16,7 @@ export const INTERACTIVE_SLOTS_MAX = 4;
 const KEY = {
   repos: "repos", skipTasks: "skip_tasks", taskItems: "task_items", manualOnly: "manual_only", maxCalls: "max_calls",
   fiveHour: "reserve_five_hour", weekly: "reserve_weekly", interactiveSlots: "interactive_slots", runnerPrivate: "runner_private",
+  fixRedMain: FIX_RED_MAIN_KEY, fixRedMainRepos: FIX_RED_MAIN_REPOS_KEY,
 } as const;
 /** The `user_settings` keys this module owns. */
 export const USER_SETTING_KEYS: readonly string[] = Object.values(KEY);
@@ -48,6 +50,8 @@ export function settingsFrom(rows: readonly { key: string; value: string }[]): U
     // "fast" is the value stored before fast track went; it meant the same narrowing, now to started work.
     taskItems: items === "mine" ? "mine" : items === "started" || items === "fast" ? "started" : "all",
     runnerPrivate: v.get(KEY.runnerPrivate) === "1",
+    fixRedMain: v.get(KEY.fixRedMain) === "1",
+    fixRedMainRepos: stringList(v.get(KEY.fixRedMainRepos)).sort(),
   };
 }
 
@@ -101,6 +105,8 @@ function storedOf(s: UserSettings): Stored[] {
     // The default of an unset value depends on the person's role, so an explicit value is always kept.
     { key: KEY.interactiveSlots, value: s.interactiveSlots === null ? null : String(s.interactiveSlots) },
     { key: KEY.runnerPrivate, value: s.runnerPrivate ? "1" : null },
+    { key: KEY.fixRedMain, value: s.fixRedMain ? "1" : null },
+    { key: KEY.fixRedMainRepos, value: s.fixRedMainRepos.length ? JSON.stringify(s.fixRedMainRepos) : null },
   ];
 }
 
@@ -132,9 +138,36 @@ export async function saveUserSettings(db: Db, login: string, patch: Partial<Use
     if (!same(was.reserve, next.reserve)) rows.push(audit("usage-reserve", { reserve: next.reserve, was: was.reserve }));
     if (was.interactiveSlots !== next.interactiveSlots) rows.push(audit("interactive-slots", { interactiveSlots: next.interactiveSlots, was: was.interactiveSlots }));
     if (was.runnerPrivate !== next.runnerPrivate) rows.push(audit("runner-private", { runnerPrivate: next.runnerPrivate }));
+    if (was.fixRedMain !== next.fixRedMain || !same(was.fixRedMainRepos, next.fixRedMainRepos)) {
+      rows.push(audit("fix-red-main", { on: next.fixRedMain, repos: next.fixRedMainRepos, was: { on: was.fixRedMain, repos: was.fixRedMainRepos } }));
+    }
     if (rows.length) await addAudit(db, rows);
     // The snapshot embeds the settings: the person's next claim and the room follow the change.
     if (changed.length) db.afterCommit(() => dropSnapshotCache(db));
     return next;
+  });
+}
+
+/** The key of the setup banner's dismissal: a dashboard preference, not a Task Runner setting, so `USER_SETTING_KEYS` leaves it out. */
+const SETUP_DISMISSED = "setup_dismissed";
+
+/** Whether the login dismissed the dashboard's setup banner. */
+export async function loadSetupDismissed(db: Db, login: string): Promise<boolean> {
+  const q = queryDb(db);
+  const row = await q.get(q.k.selectFrom("main.user_settings").select("value").where("key", "=", SETUP_DISMISSED)
+    .where((eb) => kx.inList(db, eb.fn<string>("lower", ["login"]), [login.toLowerCase()])));
+  return row?.value === "1";
+}
+
+/** Stores the dismissal (false removes the row). Not audited: it changes only what the person's own pages show. */
+export async function saveSetupDismissed(db: Db, login: string, on: boolean): Promise<void> {
+  const q = queryDb(db);
+  await db.write(async () => {
+    if (!on) {
+      await q.run(q.k.deleteFrom("main.user_settings").where("login", "=", login).where("key", "=", SETUP_DISMISSED));
+      return;
+    }
+    await q.run(q.k.insertInto("main.user_settings").values({ login, key: SETUP_DISMISSED, value: "1", updated_at: new Date().toISOString() })
+      .onConflict((oc) => oc.columns(["login", "key"]).doUpdateSet(kx.excluded(["value", "updated_at"]))));
   });
 }

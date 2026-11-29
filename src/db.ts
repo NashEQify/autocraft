@@ -1,5 +1,5 @@
 import { isBotCommand, isBotLogin } from "./review/bots.ts";
-import { loadOwners, type OwnerRow } from "./owners.ts";
+import { HOME_OWNER_KEY, loadOwners, type OwnerRow, type OwnerTable } from "./owners.ts";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -22,8 +22,19 @@ import { splitStageTripsSqlite } from "./db/trip-split.ts";
 import { retireFixAttemptsSqlite } from "./db/fix-retire.ts";
 import { featuresRepoOnlySqlite } from "./db/feature-repo-only.ts";
 import { pingsSettledSqlite } from "./db/pings-settled.ts";
+import { fixupDiffHeldSqlite } from "./db/fixup-diff-held.ts";
+import { sonarOptionalSqlite } from "./db/sonar-optional.ts";
+import { repoSwitchSqlite } from "./db/repo-switch.ts";
+import { postmergeHeldSqlite } from "./db/postmerge-held.ts";
+import { switchOffUnapprovedSqlite } from "./db/switch-off-unapproved.ts";
+import { runsRecheckSqlite } from "./db/runs-recheck.ts";
+import { workflowsRefusalsSqlite } from "./db/workflows-refusals.ts";
+import { unsureRereviewSqlite } from "./db/unsure-rereview.ts";
+import { ownersExplicitSqlite } from "./db/owners-explicit.ts";
+import { DEFAULT_OPTIONAL_CHECKS } from "./core/rules.ts";
 import { holdsToItemsSqlite } from "./db/holds-to-items.ts";
 import { backfillRefusalsSqlite } from "./db/refused-runs.ts";
+import { backfillRunTokensSqlite } from "./db/run-tokens.ts";
 import { chatBackfillSqlite } from "./db/chat-backfill.ts";
 import { ACTIVE_LEG_INDEX, ACTIVE_LEG_STATES, builtAfterCopy, copyStateSqlite, oneActiveLegSqlite } from "./db/state-copy.ts";
 
@@ -45,6 +56,8 @@ export function dataDir(env: NodeJS.ProcessEnv = process.env): string {
 
 // Columns added to existing tables before the module state (ADDED_COLUMNS joins the lists).
 const BASE_COLUMNS: [table: string, column: string, type: string][] = [
+  // GitHub's merge state status at the head (BEHIND: the base has commits the head lacks, where branches must be up to date), src/core/facts.ts behind.
+  ["pr_checks", "merge_state", "TEXT"],
   ["opus_reviews", "base_ref", "TEXT"],
   ["fast_track", "weight", "INTEGER NOT NULL DEFAULT 5"],
   ["items", "reactions_count", "INTEGER"],
@@ -60,7 +73,8 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["user_token_revocations", "kind", "TEXT NOT NULL DEFAULT 'grant'"],
   ["user_token_revocations", "aad", "TEXT"],
   ["user_token_revocations", "attempts", "INTEGER NOT NULL DEFAULT 0"],
-  ["repos", "owner", "TEXT NOT NULL DEFAULT 'storytold'"],
+  // Nullable only where it is added to a table of before owners: the owners-explicit migration fills it (src/db/owners-explicit.ts).
+  ["repos", "owner", "TEXT"],
   ["security_calls", "agent_run_id", "INTEGER"],
   ["security_calls", "resumed", "INTEGER NOT NULL DEFAULT 0"],
   ["security_findings", "fix_patch", "TEXT"],
@@ -164,6 +178,16 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["merge_batches", "build_tries", "INTEGER NOT NULL DEFAULT 0"],
   ["merge_batches", "ci_reruns", "INTEGER NOT NULL DEFAULT 0"],
   ["merge_batches", "ci_rerun_at", "TEXT"],
+  // When the first batch PR of the batch's lineage opened (its upstream CI started; a rebuild carries its parent's), and 1 for a top-up and every rebuild of one.
+  ["merge_batches", "opened_at", "TEXT"],
+  ["merge_batches", "topped_up", "INTEGER NOT NULL DEFAULT 0"],
+  // Merge train: the car a batch is built on, the default branch head under the train, and 1 for a car built beside it.
+  ["merge_batches", "below_id", "INTEGER"],
+  ["merge_batches", "root_sha", "TEXT"],
+  ["merge_batches", "side", "INTEGER NOT NULL DEFAULT 0"],
+  // Merge train depth of a repo (null: 1), and why it runs one car at a time.
+  ["merge_repo_state", "train_depth", "INTEGER"],
+  ["merge_repo_state", "train_note", "TEXT"],
   ["fixups", "source", "TEXT"],
   // A model patch waiting for its lint task: the patch, the task, the lint round and the lint state (pending, requeued).
   ["fixups", "patch", "TEXT"],
@@ -200,6 +224,7 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["decisions", "prepared_discussion", "TEXT"],
   ["decisions", "prepare_failed_head", "TEXT"],
   ["decisions", "prepare_requested_at", "TEXT"],
+  // The repo's switch (src/data/control/repos.ts): it gates automatic work, on items nobody started.
   ["tracked_repos", "pipeline", "INTEGER NOT NULL DEFAULT 0"],
   ["conversation_turns", "seq", "INTEGER"],
   ["conversation_turns", "claim", "TEXT"],
@@ -315,6 +340,8 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["workspaces", "prepared", "TEXT"],
   ["workspaces", "warm", "TEXT"],
   ["workspaces", "warm_commit", "TEXT"],
+  // Why a workspace failed, where it matters to a fix session's start count (src/fixsession/workspace.ts): capacity, or null.
+  ["workspaces", "fail_kind", "TEXT"],
   ["remote_calls", "base_stdin", "TEXT"],
   // A call only this user's own Task Runners take: a maintainer's conversation turn runs on their own inference.
   ["remote_calls", "for_login", "TEXT COLLATE NOCASE"],
@@ -369,6 +396,10 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["item_workflows", "review_asked_at", "TEXT"],
   // A row the automatic merge rule started: the person whose answer last ran on it (src/workflow/asked.ts).
   ["item_workflows", "taken_by", "TEXT"],
+  // The waits whose questions closed by themselves at one head (JSON {head, waits}, src/workflow/advance.ts): each closes so once there.
+  ["item_workflows", "closed_waits", "TEXT"],
+  // The PR head a person last started, approved, answered or commanded the workflow at: fork CI runs are approved there only.
+  ["item_workflows", "person_head", "TEXT"],
   ["workflow_events", "seen_at", "TEXT"],
   // Why the token endpoint refused the login's refresh token ("<error>: <error_description>"), kept while the row is refresh-failed.
   ["user_tokens", "refresh_error", "TEXT"],
@@ -382,7 +413,12 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   // The question of a status comment whose asked people were last pinged in a reply (src/prstatus/ping.ts).
   ["pr_status_comments", "pinged", "TEXT"],
   ["pr_status_comments", "ping_failures", "INTEGER NOT NULL DEFAULT 0"],
-  // A regression pass whose base result does not show the regression (src/verify/results.ts verdictOf). Earlier rows keep 0.
+  // Model replies at a red default-branch head that sorted none of its failed checks (src/mainfix): the third gives the head up.
+  ["main_fixes", "tries", "INTEGER NOT NULL DEFAULT 0"],
+  // Who last flipped the repo's switch (tracked_repos.pipeline), and when.
+  ["tracked_repos", "switched_by", "TEXT"],
+  ["tracked_repos", "switched_at", "TEXT"],
+  // A regression pass whose base result does not show the regression. Earlier rows keep 0.
   ["verifications", "inconclusive", "INTEGER NOT NULL DEFAULT 0"],
 ];
 
@@ -413,6 +449,8 @@ const BASE_INDEXES = [
   "CREATE INDEX IF NOT EXISTS main.comments_author_item ON comments(author, repo, number)",
   // Operators' comments and conversation turns by login without letter case: the owner-statement candidates (src/data/conversations/statements.ts).
   "CREATE INDEX IF NOT EXISTS main.comments_author_nocase ON comments(author COLLATE NOCASE)",
+  // The conversations a person wrote in, by login without letter case (src/data/chat/mine.ts loadSaidRefs: the inbox's asked items).
+  "CREATE INDEX IF NOT EXISTS main.chat_messages_author_nocase ON chat_messages(author COLLATE NOCASE, kind)",
   "CREATE INDEX IF NOT EXISTS main.conversation_turns_operator ON conversation_turns(login COLLATE NOCASE) WHERE kind = 'operator'",
   "CREATE INDEX IF NOT EXISTS main.dupe_carries_item ON dupe_carries(repo, number)",
   "CREATE INDEX IF NOT EXISTS main.classifications_alone ON classifications(at) WHERE classifier = 'haiku' AND input_hash IS NOT NULL",
@@ -465,6 +503,10 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // The lowest (repo, number) of a model call's items.
   ["agent_runs", "first_repo", "TEXT"],
   ["agent_runs", "first_number", "INTEGER"],
+  // The Task Runner credential whose lease ran the call (user-local mode), so the Agents page filters by runner.
+  ["agent_runs", "token_id", "INTEGER"],
+  // A default-branch head's last result (red, green or optional), kept while a rerun of its checks runs (mainci/classify.ts derive).
+  ["main_ci", "settled_state", "TEXT"],
   // A Task Runner's idle claim and machine, kept with its status row (copied from mcp_tokens).
   ["remote_helpers", "idle_claim_at", "INTEGER"],
   ["remote_helpers", "idle_tiers", "TEXT"],
@@ -475,6 +517,37 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // A workflow alert's workflow and recommendation time (decision_id `wf:<workflow_id>:<rec_at>`).
   ["discord_alert_msgs", "workflow_id", "INTEGER"],
   ["discord_alert_msgs", "rec_at", "TEXT"],
+  // The model that wrote a question's answer, named in the answer's note line.
+  ["github_commands", "model", "TEXT"],
+  // When a person's turn was answered or failed: a question's lost answer is swept a while after it.
+  ["conversation_turns", "ended_at", "TEXT"],
+  // Review calls at the fail head that ended without a reply (a lost Task Runner, an outage): counted apart from the model's failures.
+  ["review_state", "lost_count", "INTEGER NOT NULL DEFAULT 0"],
+  ["review_state", "lost_at", "TEXT"],
+  // Pre-merge review calls in a row at the head that ended without a reply: they use no try.
+  ["premerge_reviews", "lost", "INTEGER NOT NULL DEFAULT 0"],
+  // Runs of the verification of the head made over an errored one: AutoCraft's own retries of an error.
+  ["verifications", "errors", "INTEGER NOT NULL DEFAULT 0"],
+  // The diff size cap a too-large review hold was made under: a higher cap reviews the head again.
+  ["opus_reviews", "size_cap", "INTEGER"],
+  // The fix session turn (fix_session_turns.id) that wrote a step's stored patch: lint findings go back to that turn's session.
+  ["fixups", "session_turn", "INTEGER"],
+  ["ci_fixes", "session_turn", "INTEGER"],
+  ["conflict_merges", "session_turn", "INTEGER"],
+  ["security_fix_rounds", "session_turn", "INTEGER"],
+  ["main_fixes", "session_turn", "INTEGER"],
+  // Whether a fix session turn's task was a quiet one: a turn whose quiet differs from the last one starts a fresh harness session.
+  ["fix_session_turns", "quiet", "INTEGER NOT NULL DEFAULT 0"],
+  // JSON {kind, question, options}: the one question a review leaves to a person (null: none, and `sure` / `unsure` says so).
+  ["opus_reviews", "decision", "TEXT"],
+  ["opus_review_history", "decision", "TEXT"],
+  ["premerge_reviews", "decision", "TEXT"],
+  // JSON [{doubt, tried}]: correctness questions a review could not settle, filed as follow-ups when a PR approved for merge merges.
+  ["opus_reviews", "doubts", "TEXT"],
+  ["opus_review_history", "doubts", "TEXT"],
+  ["premerge_reviews", "doubts", "TEXT"],
+  // When a history row's unsure no longer sticks to its head: set once for the unsure reviews of the old rules that were reviewed again (src/db/unsure-rereview.ts).
+  ["opus_review_history", "lifted_at", "TEXT"],
 ];
 
 const STATE_INDEXES = [
@@ -488,6 +561,9 @@ const STATE_INDEXES = [
   // The calls that ended lately (the live board's workers), and a repo's newest calls (the activity feed of one repo).
   "CREATE INDEX IF NOT EXISTS main.agent_runs_ended ON agent_runs(ended_at)",
   "CREATE INDEX IF NOT EXISTS main.agent_runs_first ON agent_runs(first_repo, started_at)",
+  // One Task Runner's or one person's calls, newest first (the Agents page's runner and person filters).
+  "CREATE INDEX IF NOT EXISTS main.agent_runs_token ON agent_runs(token_id, id) WHERE token_id IS NOT NULL",
+  "CREATE INDEX IF NOT EXISTS main.agent_runs_login ON agent_runs(user_login, id) WHERE user_login IS NOT NULL",
   // The implementation a PR belongs to.
   "CREATE INDEX IF NOT EXISTS main.implementations_pr ON implementations(repo, pr_number) WHERE pr_number IS NOT NULL",
   // The implement workflows linked to a PR.
@@ -505,12 +581,12 @@ export const ADDED_INDEXES: string[] = [...BASE_INDEXES, ...STATE_INDEXES];
 export const DROPPED_COLUMNS: [table: string, column: string][] = [["classifications", "topics"], ["classifications", "area"], ["mcp_tokens", "cooloff_until"]];
 
 /** Appends the stored review rows that the history does not hold yet. */
-export const HISTORY_COPY_SQL = `INSERT INTO main.opus_review_history (repo, number, head_oid, at, model, mode, verdict, sure, reason, risks, fixes, summary, why, public_review, claims, blocked_by, trigger, job_id)
-  SELECT repo, number, head_oid, at, model, mode, verdict, sure, reason, risks, fixes, summary, why, public_review, claims, blocked_by, NULL, NULL FROM main.opus_reviews o
+export const HISTORY_COPY_SQL = `INSERT INTO main.opus_review_history (repo, number, head_oid, at, model, mode, verdict, sure, reason, risks, fixes, summary, why, public_review, claims, blocked_by, decision, doubts, trigger, job_id)
+  SELECT repo, number, head_oid, at, model, mode, verdict, sure, reason, risks, fixes, summary, why, public_review, claims, blocked_by, decision, doubts, NULL, NULL FROM main.opus_reviews o
   WHERE NOT EXISTS (SELECT 1 FROM main.opus_review_history h WHERE h.repo = o.repo AND h.number = o.number AND h.head_oid = o.head_oid AND h.at = o.at)`;
 
 // Bump when migrateValues() or backfill() change what they do.
-const MIGRATION_VERSION = 23;
+const MIGRATION_VERSION = 31;
 
 // Rows written before their column existed.
 function backfill(db: DatabaseSync): void {
@@ -555,8 +631,18 @@ function backfill(db: DatabaseSync): void {
   featuresRepoOnlySqlite(db);
   holdsToItemsSqlite(db);
   backfillRefusalsSqlite(db);
+  backfillRunTokensSqlite(db);
   chatBackfillSqlite(db);
   pingsSettledSqlite(db);
+  fixupDiffHeldSqlite(db);
+  sonarOptionalSqlite(db);
+  repoSwitchSqlite(db);
+  postmergeHeldSqlite(db);
+  switchOffUnapprovedSqlite(db);
+  runsRecheckSqlite(db);
+  unsureRereviewSqlite(db);
+  ownersExplicitSqlite(db);
+  workflowsRefusalsSqlite(db);
   // Reviews made before snapshots existed count as having read everything up to now: no wave of re-reviews.
   const now = new Date().toISOString();
   db.prepare("UPDATE main.opus_reviews SET seen_at = ? WHERE seen_at IS NULL").run(now);
@@ -740,10 +826,10 @@ function migrateValues(db: DatabaseSync): void {
     try { files = JSON.parse(h.files ?? "[]"); } catch { continue; }
     if (Array.isArray(files) && files.length && files.every((f) => typeof f === "string" && fixupEditable(f))) db.prepare("UPDATE main.fixups SET state = 'superseded' WHERE rowid = ?").run(h.id);
   }
-  // Every tracked repo starts with SonarCloud's scan as an optional check, once: an operator's later removal stays.
+  // Every tracked repo starts with SonarCloud's checks as optional, once: an operator's later removal stays.
   if (!db.prepare("SELECT 1 FROM main.settings WHERE key = 'optional_checks_seeded'").get()) {
     const put = db.prepare("INSERT OR IGNORE INTO main.settings (key, value) VALUES (?, ?)");
-    for (const r of db.prepare("SELECT name FROM main.tracked_repos").all() as { name: string }[]) put.run(`optional_checks:${r.name}`, JSON.stringify(["sonarcloud / SonarCloud Scan"]));
+    for (const r of db.prepare("SELECT name FROM main.tracked_repos").all() as { name: string }[]) put.run(`optional_checks:${r.name}`, JSON.stringify(DEFAULT_OPTIONAL_CHECKS));
     put.run("optional_checks_seeded", new Date().toISOString());
   }
   // Whole-repo pilot entries became the repo's pipeline flag.
@@ -906,7 +992,10 @@ function stampOf(db: DatabaseSync): string | null {
   }
 }
 
-const ownerRows = (db: DatabaseSync): OwnerRow[] => db.prepare("SELECT name, owner FROM main.repos").all() as OwnerRow[];
+const ownerRows = (db: DatabaseSync): OwnerTable => ({
+  rows: db.prepare("SELECT name, owner FROM main.repos").all() as OwnerRow[],
+  home: (db.prepare("SELECT value FROM main.settings WHERE key = ?").get(HOME_OWNER_KEY) as { value: string } | undefined)?.value ?? null,
+});
 
 /**
  * Opens the database and brings its schema up to date. `busyTimeoutMs` replaces the 30-second busy timeout once the

@@ -5,19 +5,19 @@ import * as kx from "../../db/kx.ts";
 import { addAudit } from "./audit.ts";
 import type { TrackedRepo } from "./types.ts";
 
-/** A refused change of a repo's Pipeline switch; `status` is the HTTP status the dashboard answers with. */
-export class PipelineFlagError extends Error {
+/** A refused flip of a repo's switch; `status` is the HTTP status the dashboard answers with. */
+export class RepoSwitchError extends Error {
   status = 400;
 }
 
 const NAME = /^[A-Za-z0-9._-]{1,100}$/;
 
-/** All rows, or the named ones. Names, owners and pipeline flags are fields (the owner join is `mirror.loadRepos` in a `together`). */
+/** All rows, or the named ones. Names, owners and switches are fields (the owner join is `mirror.loadRepos` in a `together`). */
 export async function loadTrackedRepos(db: Db, names?: string[]): Promise<Map<string, TrackedRepo>> {
   const q = queryDb(db);
-  let s = q.k.selectFrom("main.tracked_repos").select(["name", "pipeline", "added_by", "added_at"]).orderBy("name");
+  let s = q.k.selectFrom("main.tracked_repos").select(["name", "pipeline", "switched_by", "switched_at", "added_by", "added_at"]).orderBy("name");
   if (names) s = s.where(kx.inList(db, "name", names));
-  return new Map((await q.all(s)).map((r) => [r.name, { name: r.name, pipeline: r.pipeline === 1, addedBy: r.added_by, addedAt: r.added_at }]));
+  return new Map((await q.all(s)).map((r) => [r.name, { name: r.name, on: Number(r.pipeline) === 1, switchedBy: r.switched_by, switchedAt: r.switched_at, addedBy: r.added_by, addedAt: r.added_at }]));
 }
 
 /** Names the dashboard hides from non-operators. */
@@ -37,7 +37,7 @@ export async function addTrackedRepo(db: Db, o: { name: string; by: string; at?:
   });
 }
 
-/** Delete plus the `repo-untrack` audit row; approval rows stay. */
+/** Delete plus the `repo-untrack` audit row. */
 export async function removeTrackedRepo(db: Db, name: string, by: string): Promise<boolean> {
   const q = queryDb(db);
   return await db.write(async () => {
@@ -47,24 +47,28 @@ export async function removeTrackedRepo(db: Db, name: string, by: string): Promi
   });
 }
 
-/** Compare-and-set (`WHERE pipeline <> :on`), one `repo-pipeline` audit row per changed repo; throws `PipelineFlagError("<repo> is not tracked")` for an untracked name. */
-export async function setPipelineFlags(db: Db, rows: { repo: string; on: boolean }[], by: string): Promise<{ changed: string[] }> {
+/**
+ * Flips repo switches: compare-and-set (`WHERE pipeline <> :on`) that records who flipped each and when, one `repo-pipeline` audit row per
+ * changed repo; throws `RepoSwitchError("<repo> is not tracked")` for an untracked name.
+ */
+export async function setRepoSwitches(db: Db, rows: { repo: string; on: boolean }[], by: string): Promise<{ changed: string[] }> {
   const want = new Map(rows.map((r) => [r.repo, r.on]));
   if (!want.size) return { changed: [] };
   const q = queryDb(db);
   return await db.write(async () => {
     const names = [...want.keys()];
     const known = new Set((await q.all(q.k.selectFrom("main.tracked_repos").select("name").where(kx.inList(db, "name", names)))).map((r) => r.name));
-    for (const n of names) if (!NAME.test(n) || !known.has(n)) throw new PipelineFlagError(`${n} is not tracked`);
+    for (const n of names) if (!NAME.test(n) || !known.has(n)) throw new RepoSwitchError(`${n} is not tracked`);
     const changed = new Set<string>();
+    const at = new Date().toISOString();
     for (const on of [true, false]) {
       const group = names.filter((n) => want.get(n) === on);
       if (!group.length) continue;
       const v = on ? 1 : 0;
-      for (const r of await q.all(q.k.updateTable("main.tracked_repos").set({ pipeline: v }).where(kx.inList(db, "name", group)).where("pipeline", "<>", v).returning("name"))) changed.add(r.name);
+      for (const r of await q.all(q.k.updateTable("main.tracked_repos").set({ pipeline: v, switched_by: by, switched_at: at }).where(kx.inList(db, "name", group)).where("pipeline", "<>", v).returning("name"))) changed.add(r.name);
     }
     const out = names.filter((n) => changed.has(n));
-    if (out.length) await addAudit(db, out.map((n) => ({ login: by, action: "repo-pipeline", target: n, details: { on: want.get(n) } })));
+    if (out.length) await addAudit(db, out.map((n) => ({ login: by, action: "repo-pipeline", target: n, at, details: { on: want.get(n) } })));
     return { changed: out };
   });
 }

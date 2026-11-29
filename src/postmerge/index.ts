@@ -1,5 +1,6 @@
 // CLI of the post-merge review stage: `autocraft-server postmerge review <repo>#<n> [--again]`,
-// `autocraft-server postmerge file <repo>#<n> <finding>` and `autocraft-server postmerge backfill --since <ISO date> [--yes]`.
+// `autocraft-server postmerge file <repo>#<n> <finding>`, `autocraft-server postmerge backfill --since <ISO date> [--yes]` and
+// `autocraft-server postmerge followup-implement [on | off]`.
 // Operator only: the box's shell is the operator's.
 import { addAudit } from "../data/control/index.ts";
 import { isRunning } from "../data/jobs/index.ts";
@@ -9,7 +10,7 @@ import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
 
 const ACTOR = "cli";
-const USAGE = "postmerge review <repo>#<n> [--again] | postmerge file <repo>#<n> <finding> | postmerge backfill --since <ISO date> [--yes]";
+const USAGE = "postmerge review <repo>#<n> [--again] | postmerge file <repo>#<n> <finding> | postmerge backfill --since <ISO date> [--yes] | postmerge followup-implement [on | off]";
 
 /** Reviews one merged PR now; refuses a PR the pipeline did not merge, and one that has a review unless `again`. */
 export async function reviewOne(db: Db, ref: string, again: boolean, log: (line: string) => void = console.log): Promise<void> {
@@ -47,6 +48,11 @@ export const commands = {
         const { queueBackfill } = await import("./review.ts");
         const n = await queueBackfill(await openDb(), ACTOR, a[1]!, { yes });
         console.log(`${n} merged PRs wait for a post-merge review; the postmerge step reviews them`);
+      } else if (sub === "followup-implement" && rest.length <= 1 && (rest[0] === undefined || rest[0] === "on" || rest[0] === "off")) {
+        const { followupImplementOn, setFollowupImplement } = await import("./fix-followups.ts");
+        const db = await openDb();
+        if (rest[0] !== undefined) await setFollowupImplement(db, rest[0] === "on", ACTOR);
+        console.log(`postmerge_followup_implement ${await followupImplementOn(db) ? "on" : "off"}`);
       } else throw new Error(`usage: autocraft ${USAGE}`);
     },
   },

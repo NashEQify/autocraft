@@ -6,8 +6,8 @@ import type { Ambiguity, Refusal, Resolved, Run } from "./resolve.ts";
 import type { Blocker, Entry, ItemWorkflow, Recommendation } from "./types.ts";
 import { clipText } from "../prose.ts";
 import { asksNobody } from "./asked.ts";
-import { heldWork, openRecommendation, RULE_STARTER } from "./types.ts";
-import { COMMANDS, ENTRY_LABEL, weightWord } from "./vocab.ts";
+import { authorAsk, heldWork, openRecommendation, RULE_STARTER } from "./types.ts";
+import { ASK, COMMANDS, ENTRY_LABEL, weightWord } from "./vocab.ts";
 import type { RunnerRoom } from "../core/runner-room.ts";
 
 export type StepName = "implement" | "review" | "fix-up" | "review again" | "update from main" | "fix CI and conflicts" | "batch" | "merge" | "recommend" | "review new commits";
@@ -101,11 +101,8 @@ export const stepLines = (steps: readonly Step[]): string[] =>
 export const currentStep = (steps: readonly Step[]): Step | undefined => steps.find((s) => s.state === "running" || s.state === "waiting" || s.state === "stopped");
 
 const BLOCKER_LABEL: Record<Blocker, string> = {
-  "major-finding": tk("a major finding in the review"),
   "author-commits": tk("new commits from the author beyond what was approved"),
-  "failed-twice": tk("a step failed twice"),
-  "beyond-agreed": tk("work beyond what was agreed"),
-  "outside-purpose": tk("a change outside the pull request's purpose"),
+  "failed-twice": tk("a step failed twice or a fix could not be made"),
   other: tk("a stop the review or merge step reported"),
 };
 export const blockerLabel = (b: Blocker): string => t(BLOCKER_LABEL[b] ?? BLOCKER_LABEL.other);
@@ -138,12 +135,21 @@ export const ruleStopLine = (rec: Recommendation): string =>
  * follow-ups a merge filed (waits.ts legWait). `veiled`: a quiet pull request's reader, who sees no recommendation, so a rule row's line says only that it stopped.
  */
 export function stateLine(wf: ItemWorkflow, current?: Step, clock: Clock = utcClock, wait: string | null = null, veiled = false): string {
-  if (wait && (wf.state === "running" || wf.state === "waiting" || wf.state === "closed" || wf.state === "done")) return wait;
+  if (wait && (wf.state === "running" || (wf.state === "waiting" && !authorAsk(wf)) || wf.state === "closed" || wf.state === "done")) return wait;
   const ruleRec = asksNobody(wf) ? openRecommendation(wf) : null;
   if (ruleRec) return veiled ? t("Stopped") : ruleStopLine(ruleRec);
   switch (wf.state) {
     case "running": return current ? t("Running: {step}", { step: stepLabel(current) }) : t("Running");
-    case "waiting": return current ? t("Waiting: {step}", { step: stepLabel(current) }) : t("Waiting");
+    case "waiting": {
+      const ask = authorAsk(wf);
+      if (ask) {
+        const who = ask.login ?? t("the author");
+        if (ask.unsent) return t("Waiting to ask {author}: {reason}", { author: who, reason: ask.unsent });
+        if (!ask.posted) return t("Asking {author}: {line}", { author: who, line: ask.line });
+        return ask.auto ? t("Waiting for {author}, asked after the review: {line}", { author: who, line: ask.line }) : t("Waiting for {author}: {line}", { author: who, line: ask.line });
+      }
+      return current ? t("Waiting: {step}", { step: stepLabel(current) }) : t("Waiting");
+    }
     case "blocked": return wf.blocker ? t("Stopped at a blocker: {blocker}", { blocker: blockerLabel(wf.blocker) }) : t("Stopped at a blocker");
     case "recommending": return t("Waiting for an answer");
     case "done": return t("Done");
@@ -161,8 +167,9 @@ function yesWhat(rec: Recommendation): string | null {
   const fix = rec.parts.fix;
   if (rec.close && !fix.length) return t("close it");
   if (rec.issue?.action === "implement") return t("implement it");
-  if (rec.issue?.action === "backlog") return t("put it in the backlog");
+  if ((rec.backlog || rec.issue?.action === "backlog") && !fix.length) return t("put it in the backlog");
   if (rec.issue?.action === "ask") return t("ask the reporter");
+  if (rec.author && !fix.length) return t("ask the author");
   if (rec.answer && !fix.length) return rec.answer.label ? t("go with “{option}”", { option: rec.answer.label }) : t("go on with the implementation");
   if (rec.waits && !rec.again) return t("approve the merge and wait");
   if (rec.goes === "look") return t("look again");
@@ -176,31 +183,32 @@ function yesWhat(rec: Recommendation): string | null {
  */
 export function yesClause(rec: Recommendation): string | null {
   const fix = rec.parts.fix;
-  if (rec.close && !fix.length) return t("Reply yes to close it.");
-  if (rec.issue?.action === "backlog") return t("Reply yes to put it in the backlog.");
-  if (rec.issue?.action === "ask") return t("Reply yes to ask the reporter; the issue is reviewed again after their answer.");
+  if (rec.close && !fix.length) return t("Reply to go ahead and close it.");
+  if ((rec.backlog || rec.issue?.action === "backlog") && !fix.length) return t("Reply to go ahead and put it in the backlog.");
+  if (rec.issue?.action === "ask") return t("Reply to go ahead and ask the reporter; the issue is reviewed again after their answer.");
+  if (rec.author && !fix.length) return rec.merges ? t("Reply to go ahead and ask the author; their new commits are reviewed, then it merges ({checks}).", { checks: AFTER_CHECKS() }) : t("Reply to go ahead and ask the author; their new commits are reviewed, and it comes back to you after.");
   if (rec.answer && !fix.length) {
     const what = yesWhat(rec)!;
-    return rec.merges ? t("Reply yes to {what}, then merge ({checks}).", { what, checks: AFTER_CHECKS() }) : t("Reply yes to {what}; it comes back to you after.", { what });
+    return rec.merges ? t("Reply to go ahead: {what}, then merge ({checks}).", { what, checks: AFTER_CHECKS() }) : t("Reply to go ahead: {what}; it comes back to you after.", { what });
   }
-  if (rec.waits && !rec.again) return t("Reply yes to approve the merge and wait; new commits come back to you.");
-  if (rec.goes === "look") return rec.merges ? t("Reply yes to look again, then merge ({checks}).", { checks: AFTER_CHECKS() }) : t("Reply yes to look again.");
-  if (rec.goes === "on" && !fix.length && !rec.again) return rec.merges ? t("Reply yes to go on in your name, then merge ({checks}).", { checks: AFTER_CHECKS() }) : t("Reply yes to go on in your name.");
+  if (rec.waits && !rec.again) return t("Reply to go ahead: the merge is approved and waits; new commits come back to you.");
+  if (rec.goes === "look") return rec.merges ? t("Reply to go ahead: look again, then merge ({checks}).", { checks: AFTER_CHECKS() }) : t("Reply to go ahead and look again.");
+  if (rec.goes === "on" && !fix.length && !rec.again) return rec.merges ? t("Reply to go ahead in your name, then merge ({checks}).", { checks: AFTER_CHECKS() }) : t("Reply to go ahead in your name.");
   const what = yesWhat(rec);
-  if (what) return rec.merges ? t("Reply yes to {what}, then merge ({checks}).", { what, checks: AFTER_CHECKS() }) : t("Reply yes to {what}; it comes back to you after.", { what });
-  return rec.merges ? t("Reply yes to merge it ({checks}).", { checks: AFTER_CHECKS() }) : null;
+  if (what) return rec.merges ? t("Reply to go ahead: {what}, then merge ({checks}).", { what, checks: AFTER_CHECKS() }) : t("Reply to go ahead: {what}; it comes back to you after.", { what });
+  return rec.merges ? t("Reply to go ahead and merge it ({checks}).", { checks: AFTER_CHECKS() }) : null;
 }
 
 /** What a yes to the recommendation runs, as the item header's next step ("fix 1, then merge"); null when it runs nothing. */
 export function yesNext(rec: Recommendation): string | null {
   const what = yesWhat(rec);
-  if ((rec.close && !rec.parts.fix.length) || (rec.waits && !rec.again) || rec.issue) return what;
+  if (((rec.close || rec.backlog || rec.author) && !rec.parts.fix.length) || (rec.waits && !rec.again) || rec.issue) return what;
   return what ? (rec.merges ? t("{what}, then merge", { what }) : what) : rec.merges ? t("merge") : null;
 }
 
 /** A recommendation's sentence and what a yes runs; the sentence alone, with a request for words, when a yes runs nothing. */
 export const recommendationText = (rec: Recommendation): string =>
-  `${rec.text} ${yesClause(rec) ?? t("Reply yes, or write what to do instead.")}`;
+  `${rec.text} ${yesClause(rec) ?? t("Reply with what to do.")}`;
 
 /** The open recommendation and how to answer it, or null when none is open. */
 export const recommendationLine = (rec: Recommendation | null): string | null =>
@@ -268,6 +276,12 @@ export function confirmLine(r: Run, by: string, at: string, clock: Clock = utcCl
     return r.close.as === "completed" ? t("Closing as completed {by}.", { by: who }) : t("Closing as not planned {by}.", { by: who });
   }
   if (r.end === "backlog") return t("In the backlog: open, no work planned {by}. Any command starts it again.", { by: who });
+  if (r.asksAuthor !== null) {
+    const then = r.merges ? t("their new commits are reviewed, then it merges when CI is green") : t("their new commits are reviewed, then it comes back with a recommendation");
+    return r.asksAuthor.words
+      ? t("Asking the author: “{words}”, with the review's findings. Nothing runs until they push; {then} {by}. Reply hold to halt.", { words: clipText(r.asksAuthor.words, INSTRUCTION_SHOWN), then, by: who })
+      : t("Asking the author to address the review's findings. Nothing runs until they push; {then} {by}. Reply hold to halt.", { then, by: who });
+  }
   if (r.asks !== null) return t("Asking the reporter: “{question}” The issue is reviewed again after their answer {by}. Reply hold to halt.", { question: clipText(r.asks, INSTRUCTION_SHOWN), by: who });
   if (r.autorepin !== null) {
     return r.autorepin.toLowerCase() === "off"
@@ -276,8 +290,12 @@ export function confirmLine(r: Run, by: string, at: string, clock: Clock = utcCl
   }
   const did: string[] = [];
   if (r.drop.length) did.push(t("dropping {parts}", { parts: listText(r.drop) }));
-  if (r.start === "review") did.push(t("reviewing"));
-  else if (r.start === "fixup" && r.instruction && !waits) did.push(t("fixing “{instruction}”", { instruction: clipText(r.instruction.text, INSTRUCTION_SHOWN) }), t("reviewing the fix"));
+  const said = r.instruction && !r.instruction.review ? clipText(r.instruction.text, INSTRUCTION_SHOWN) : null;
+  if (r.start === "review" && said !== null && !waits) did.push(t("fixing “{instruction}”", { instruction: said }), t("reviewing"));
+  else if (r.start === "review") did.push(t("reviewing"));
+  else if (r.start === "fixup" && said !== null && !waits) did.push(t("fixing “{instruction}”", { instruction: said }), t("reviewing the fix and fixing what the review finds"));
+  else if (r.start === "merge" && said !== null && !waits) did.push(t("fixing “{instruction}”", { instruction: said }));
+  else if (r.start === "implement" && said !== null) did.push(t("implementing with your instructions “{instruction}”, reviewing, fixing what the review finds, reviewing again", { instruction: said }));
   else if (r.start === "fixup") did.push(waits ? t("reviewing") : t("reviewing, fixing what the review finds, reviewing again"));
   else if (r.start === "implement" || r.implements) did.push(t("implementing, reviewing, fixing what the review finds, reviewing again"));
   else if (r.again === "review") did.push(t("reviewing again"));
@@ -293,6 +311,7 @@ export function confirmLine(r: Run, by: string, at: string, clock: Clock = utcCl
   }
   const end = waits
     ? waits === "contributor" ? t("keeping the merge approved until the contributor resolves the conflict with the base branch") : t("keeping the merge approved until someone resolves the conflict with the base branch")
+    : r.start === "merge" && said !== null ? t("merging when CI is green")
     : r.start === "merge"
       ? r.replaces ? t("updating from main, then merging without the review when CI is green") : t("updating from main, then merging in the next batch when CI is green")
     : r.merges
@@ -344,14 +363,19 @@ export function approvedNowLine(wf: ItemWorkflow, clock: Clock = utcClock): stri
   return next.length ? t("{state}. Next: {steps}.", { state: now, steps: listText(next) }) : t("{state}.", { state: now });
 }
 
-/** The reply when nothing ran: what was understood, and why it waits. `proposed`: a command a model read in text the parser could not read. */
-export function replyLine(r: Exclude<Resolved, { kind: "run" }>, clock: Clock = utcClock, mention?: string, proposed?: string): string {
+/** The reply when nothing ran: what was understood, and why it waits. `proposed`: one or two commands a model read in text the parser could not read, likeliest first. */
+export function replyLine(r: Exclude<Resolved, { kind: "run" }>, clock: Clock = utcClock, mention?: string, proposed?: string | readonly string[]): string {
   return r.kind === "ambiguous" ? ambiguityText(r.understood, r.ambiguity, mention, proposed) : refusalText(r.refusal, clock);
 }
 
-/** The sentence that proposes a command to send. */
-const proposalLine = (command: string, mention?: string): string =>
-  t("I read this as `{command}`. Reply `{reply}` to run it.", { command, reply: mention ? `@${mention} ${command}` : command });
+/** The sentence that proposes a command to send, or two to pick from. */
+function proposalLine(proposed: string | readonly string[], mention?: string): string {
+  const [command, other] = typeof proposed === "string" ? [proposed] : proposed;
+  const reply = (c: string): string => (mention ? `@${mention} ${c}` : c);
+  return other === undefined
+    ? t("I read this as `{command}`. Reply `{reply}` to run it.", { command: command!, reply: reply(command!) })
+    : t("I read this as `{command}` or `{other}`. Reply `{reply}` or `{otherReply}` to run one.", { command: command!, other, reply: reply(command!), otherReply: reply(other) });
+}
 
 /** Words that reverse or postpone a command: a reply holding one is never read back as that command. */
 export const MEANING_WORDS = /(?<![\w-])(?:don't|dont|do not|not|no|never|wait|hold|stop|pause|later|unless|but|if|instead|n't)(?![\w-])|n't(?![\w-])/i;
@@ -369,10 +393,16 @@ function partHint(rest: string): string | null {
   return COMMANDS.some((x) => x.answer && [x.word, ...x.aliases].includes(word)) ? t("“{word}” names a part of the plan, as in “{example}”.", { word, example: `${word} 1` }) : null;
 }
 
-function ambiguityText(understood: string, a: Ambiguity, mention?: string, proposed?: string): string {
+function ambiguityText(understood: string, a: Ambiguity, mention?: string, proposed?: string | readonly string[]): string {
   switch (a.why) {
     case "unreadable":
-      if (proposed) {
+      if (a.ends && !proposed?.length) {
+        const say = (command: string) => (mention ? `@${mention} ${command}` : command);
+        return t("I understood “{understood}” but not whether the work should end in a merge (“{rest}”). Nothing runs. Reply `{merge}` to merge it when CI is green, or `{back}` to have it come back to you.", {
+          understood, rest: a.rest, merge: say(`${a.ends}, then merge`), back: say(`${a.ends}, but don't merge`),
+        });
+      }
+      if (proposed?.length) {
         const unread = understood && a.rest ? t("I understood “{understood}” but not “{rest}”.", { understood, rest: a.rest }) : a.rest ? t("I couldn't read “{rest}” as a command.", { rest: a.rest }) : null;
         return [unread, proposalLine(proposed, mention)].filter((x) => x !== null).join(" ");
       }
@@ -387,7 +417,7 @@ function ambiguityText(understood: string, a: Ambiguity, mention?: string, propo
         if (one) return proposalLine(one, mention);
         const hint = partHint(a.rest);
         if (hint) return t("{hint} Nothing runs until the instruction is clear.", { hint });
-        return t("I couldn't read “{rest}” as a command. Nothing runs until the instruction is clear. Commands: {commands}.", { rest: a.rest, commands: COMMANDS.filter((c) => !c.answer || c.word === "drop").map((c) => c.usage).join(", ") });
+        return t("I couldn't read “{rest}” as a command. Nothing runs until the instruction is clear. Commands: {commands}.", { rest: a.rest, commands: [...COMMANDS.filter((c) => !c.answer || c.word === "drop"), ASK].map((c) => c.usage).join(", ") });
       }
       if (understood) return t("I understood “{understood}” but not which items. Nothing runs until the instruction is clear.", { understood });
       return t("There was no command. Nothing runs.");
@@ -403,8 +433,6 @@ function ambiguityText(understood: string, a: Ambiguity, mention?: string, propo
       : t("Every option is dropped. Nothing runs: name one to go with, or answer in a comment on the issue.");
     case "needs-words": return t("A yes can't answer this. {text} Nothing runs until then.", { text: a.text });
     case "nothing-to-fix": return t("The review names nothing to fix. Nothing runs until you say what to fix, as in “fix the export normals, then merge”.");
-    case "merge-skips-fixes": if (a.verdict) return earlierReview(a.parts, a.verdict) + " " + t("“merge” does not pass over that. Nothing runs: reply yes for the recommendation.");
-      return t("“merge” could mean merging without fixing {parts}, or the recommendation. Nothing runs: reply yes for the recommendation, or “drop {parts}, merge” to merge without them.", { parts: listText(a.parts) });
   }
 }
 
@@ -415,14 +443,15 @@ function refusalText(r: Refusal, clock: Clock): string {
     case "issue-merge-queue": return t("An issue can't go in the merge queue. Use implement and merge.");
     case "issue-review-merge": return t("An issue's review merges nothing. Approve the merge with implement: implement and merge.");
     case "autorepin-not-pr": return t("autorepin is for pull requests.");
+    case "ask-author-not-pr": return t("ask author is for pull requests.");
     case "no-live-work": return r.word === "take" ? t("Nothing to take: no work runs on this item.") : t("Nothing to release: no work runs on this item.");
     case "already-held": return t("Already held by {login}, {time}. Reply resume to go on.", { login: r.by, time: clock(r.at) });
     case "not-held": return t("This item is not held.");
     case "already-started": return t("Already started: {entry}, by {login}, {time}.", { entry: t(ENTRY_LABEL[r.entry]), login: r.by, time: clock(r.at) });
     case "implement-running": return t("Implement already runs, started by {login}, {time}. Send review alone to review its pull request again.", { login: r.by, time: clock(r.at) });
     case "implement-part": return t("Part {parts} belongs to the plan the implementation is built from. Fix or drop parts of its review, or hold it.", { parts: listText(r.parts) });
-    case "red-ci": return r.approved ? t("CI fails on the head; it merges when CI is green.") : t("CI fails on the head, and nothing merges on red CI. Send merge again when it is green.");
-    case "premerge-defects": return t("The pre-merge review found defects, and nothing merges past them as they are.");
     case "already-approved": return t("Already approved for merge by {login}, {time}.", { login: r.by, time: clock(r.at) });
+    case "too-long": return t("The instructions are {chars} characters; the most AutoCraft takes is {max}. Nothing runs. Send them shorter.", { chars: r.chars.toLocaleString("en-US"), max: r.max.toLocaleString("en-US") });
+    case "merge-approved": return t("The merge was approved by {login}, {time}, so the work would still end in a merge. Nothing runs. Reply hold first to keep it from merging.", { login: r.by, time: clock(r.at) });
   }
 }

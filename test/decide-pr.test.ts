@@ -81,7 +81,7 @@ const rows: Row[] = [
   { name: "a CI fix that could not push waits on a person", facts: { ...CI_FAIL, cifix: cifix({ states: ["push-denied"] }) }, expect: { actions: [], wait: "a person to fix CI: the CI fix could not push", code: "ci-fix-failed" } },
   { name: "a formatter run is waited for", facts: { ...CI_FAIL, cifix: cifix({ states: ["formatting"], formattingTask: 4, formatterEnded: false }) }, expect: { actions: [], wait: "the formatter or lint run of the CI fix", code: "ci-running" } },
   { name: "a conflict of a batch member waits for its batch", facts: { ...conflicting(), inActiveBatch: true }, expect: { actions: [], wait: "its batch", code: "batch" } },
-  { name: "without merge approval the pre-merge review waits for it", facts: { ...UNSTARTED, premerge: null, may: { repoMerge: null } }, expect: { state: "waiting-premerge", actions: [], wait: "merge approval for the repo", code: "repo-approval" } },
+  { name: "in a repo that is off the pre-merge review waits for its switch", facts: { ...UNSTARTED, premerge: null, repoOn: false }, expect: { state: "waiting-premerge", actions: [], wait: "a maintainer to start it, or automatic work to be switched on for the repo", code: "repo-off" } },
 
   // ---- unsure heads and operator answers
   { name: "unsure head does not merge by rule", facts: { review: { unsure: true } }, expect: { state: "needs-decision", path: null, actions: [], reasons: [UNSURE_REASON] } },
@@ -113,15 +113,17 @@ const rows: Row[] = [
 
   // ---- pre-merge review
   { name: "no pre-merge review yet", facts: { ...UNSTARTED, premerge: null }, expect: { state: "waiting-premerge", path: "rule", actions: ["premerge"] } },
-  { name: "no pre-merge review, merging not approved in the repo", facts: { ...UNSTARTED, premerge: null, may: { repoMerge: null } }, expect: { state: "waiting-premerge", actions: [] } },
+  { name: "no pre-merge review, the repo is off", facts: { ...UNSTARTED, premerge: null, repoOn: false }, expect: { state: "waiting-premerge", actions: [] } },
   { name: "pre-merge review with an unverified claim goes to a person, not the rule", facts: { premerge: premerge({ unsure: true }) }, expect: { state: "needs-decision", reasons: [PREMERGE_UNSURE_REASON], actions: [] } },
   { name: "failed try waits for its backoff", facts: { premerge: premerge({ hasFindings: false, tries: 1, at: new Date(NOW - 600_000).toISOString() }) }, expect: { state: "waiting-premerge", actions: [] } },
   { name: "failed try is due after the backoff", facts: { premerge: premerge({ hasFindings: false, tries: 1, at: new Date(NOW - 3_700_000).toISOString() }) }, expect: { state: "waiting-premerge", actions: ["premerge"] } },
-  { name: "three failed tries: outside the rule", facts: { premerge: premerge({ hasFindings: false, tries: 3 }) }, expect: { state: "needs-decision", reasons: [PREMERGE_FAILED_REASON], actions: [] } },
+  { name: "after the quick tries the next one waits 6 hours", facts: { premerge: premerge({ hasFindings: false, tries: 3, at: new Date(NOW - 3_700_000).toISOString() }) }, expect: { state: "waiting-premerge", actions: [] } },
+  { name: "a call without a reply uses no try and waits apart", facts: { premerge: premerge({ hasFindings: false, tries: 6, lost: 1, at: new Date(NOW - 700_000).toISOString() }) }, expect: { state: "waiting-premerge", actions: ["premerge"] } },
+  { name: "seven failed tries: outside the rule", facts: { premerge: premerge({ hasFindings: false, tries: 7 }) }, expect: { state: "needs-decision", reasons: [PREMERGE_FAILED_REASON], actions: [] } },
   { name: "fixable defects go to fix-up", facts: { ...UNSTARTED, premerge: premerge({ defects: 2 }) }, expect: { state: "needs-fix-up", path: "rule", actions: ["fixup:premerge"], note: "pre-merge review: 2 defects to fix" } },
   { name: "one fixable defect is singular", facts: { premerge: premerge({ defects: 1 }) }, expect: { state: "needs-fix-up", note: "pre-merge review: 1 defect to fix" } },
   { name: "fix-up already used: defect", facts: { premerge: premerge({ defects: 1 }), premergeFixUsed: true }, expect: { state: "needs-decision", reasons: [PREMERGE_DEFECT_REASON] } },
-  { name: "no push approval: defect", facts: { ...UNSTARTED, premerge: premerge({ defects: 1 }), may: { repoPush: null } }, expect: { state: "needs-decision", reasons: [PREMERGE_DEFECT_REASON] } },
+  { name: "the repo is off: defect", facts: { ...UNSTARTED, premerge: premerge({ defects: 1 }), repoOn: false }, expect: { state: "needs-decision", reasons: [PREMERGE_DEFECT_REASON] } },
   { name: "branch not pushable: defect", facts: { premerge: premerge({ defects: 1 }), pushable: false }, expect: { state: "needs-decision", reasons: [PREMERGE_DEFECT_REASON] } },
   { name: "minor findings do not block", facts: { ...UNSTARTED, premerge: premerge({ minor: 3 }) }, expect: { state: "ready", actions: ["merge"] } },
   { name: "a PR outside the rule skips the pre-merge review", facts: { ...SIZE_L, premerge: null }, expect: { state: "needs-decision", actions: [] } },
@@ -138,9 +140,8 @@ const rows: Row[] = [
   { name: "a failed batch, verification or merge is the leg's to carry on until it hands the merge over", facts: { batch: "batch-failed" }, expect: { state: "batch-failed", actions: [], code: "leg", who: "system" } },
   { name: "batch does not take a rule PR without a clean pre-merge review", facts: { batch: "in-batch", premerge: null }, expect: { state: "waiting-premerge" } },
   { name: "batch takes a handed-over PR", facts: { ...SIZE_L, ...HANDED, batch: "in-batch", premerge: null }, expect: { state: "in-batch" } },
-  { name: "red main holds a ready PR", facts: { repoFacts: { mainRed: true } }, expect: { state: "waiting-main-ci", actions: [] } },
-  { name: "red main does not hold the PR that fixes it", facts: { ...UNSTARTED, repoFacts: { mainRed: true }, mainFix: true }, expect: { state: "ready", actions: ["merge"] } },
-  { name: "batch members keep the batch state while main is red", facts: { repoFacts: { mainRed: true }, batch: "in-batch" }, expect: { state: "in-batch" } },
+  { name: "CI failing only where main fails merges and says so", facts: { ...UNSTARTED, vsMain: { passing: ["gate / test"] } }, expect: { state: "ready", actions: ["merge"], note: "CI fails only where main fails (gate / test)" } },
+  { name: "red CI waits for its comparison with a red main", facts: { ci: "pending", vsMain: { comparing: true, at: null } }, expect: { state: "waiting-ci", actions: [], code: "ci", who: "system" } },
   { name: "main fix merges alone", facts: { ...UNSTARTED, mainFix: true }, expect: { state: "ready", actions: ["merge"] } },
 
   // ---- changes requested, held, merged
@@ -167,7 +168,7 @@ const rows: Row[] = [
   { name: "outside the scope", facts: { inScope: false }, expect: { state: "out-of-scope", actions: [] } },
   { name: "integration PR with runs to read", facts: { integration: true, runs: runs({ reread: true }) }, expect: { state: "integration", actions: ["approve-ci"] } },
   { name: "integration PR of a repo out of scope", facts: { integration: true, inScope: false, runs: runs({ reread: true }) }, expect: { state: "out-of-scope", actions: [] } },
-  { name: "runs wait at the reviewed head but the PR moved on: not approved", facts: { head: "h2", runs: runs() }, expect: { actions: ["review"] } },
+  { name: "runs wait at the reviewed head but the PR moved on: not approved", facts: { ...UNSTARTED, head: "h2", runs: runs() }, expect: { actions: ["review"] } },
   { name: "integration PR without runs", facts: { integration: true }, expect: { state: "integration", actions: [] } },
 
   // ---- other actions
@@ -178,7 +179,11 @@ const rows: Row[] = [
   { name: "waiting runs of a fork PR are approved", facts: { runs: runs(), ci: "pending" }, expect: { state: "ci-approval", actions: ["approve-ci"], code: "ci-approval", who: "system" } },
   { name: "runs that failed twice are left to a person", facts: { runs: runs({ approvable: 0, blocked: "failed" }) }, expect: { state: "ci-approval", actions: [], code: "ci-approval-failed", who: "person" } },
   { name: "runs of a same-repo PR are not approved", facts: { runs: runs({ crossRepo: false, blocked: "unsupported" }) }, expect: { state: "ci-approval", actions: [], code: "ci-approval-failed", who: "person" } },
-  { name: "runs wait for the repo's CI approval while it is off", facts: { runs: runs({ blocked: "off" }), repoFacts: { ciApproved: false } }, expect: { state: "ci-approval", code: "repo-approval", who: "person" } },
+  { name: "runs of a PR a person started are approved in a repo that is off", facts: { runs: runs({ waiting: 2 }), repoOn: false }, expect: { state: "ci-approval", actions: ["approve-ci"] } },
+  { name: "runs of a started PR are approved before its review", facts: { review: null, runs: runs({ waiting: 2 }) }, expect: { actions: ["approve-ci", "review"] } },
+  { name: "runs at an author's head no person saw wait for a review of the new commits", facts: { review: null, personSawHead: false, runs: runs({ waiting: 2 }) }, expect: { actions: ["review"] } },
+  { name: "runs of an unstarted PR are not approved before its review", facts: { ...UNSTARTED, review: null, runs: runs({ waiting: 2 }) }, expect: { actions: ["review"] } },
+  { name: "runs of a PR nobody started wait for the repo to be switched on", facts: { ...UNSTARTED, runs: runs({ blocked: "off" }), repoOn: false }, expect: { state: "ci-approval", code: "repo-off", who: "person" } },
   { name: "checks of another head: nothing to approve", facts: { runs: runs(), checksHere: false, ci: "unknown" }, expect: { state: "ci-approval", actions: [] } },
   { name: "failing CI is not verified", facts: { ci: "failure", verification: null }, expect: { state: "ci-failed", actions: [] } },
   // ---- operator Hold and Close decline on the rule path too
@@ -186,18 +191,18 @@ const rows: Row[] = [
 
   // ---- fix-up of a take-fix review
   { name: "fix-up: pushable branch with approval", facts: { ...TAKE_FIX, fixup: fixup() }, expect: { state: "needs-fix-up", actions: ["fixup:fix"] } },
-  { name: "fix-up: no push approval waits", facts: { ...UNSTARTED, ...TAKE_FIX, fixup: fixup(), may: { repoPush: null } }, expect: { state: "needs-fix-up", actions: [] } },
+  { name: "fix-up: the repo is off, it waits", facts: { ...UNSTARTED, ...TAKE_FIX, fixup: fixup(), repoOn: false }, expect: { state: "needs-fix-up", actions: [] } },
   { name: "fix-up: branch not pushable, comments approved: ask", facts: { ...FIXUP_ONLY, ...TAKE_FIX, fixup: fixup(), pushable: false }, expect: { state: "needs-fix-up", actions: ["fixup:ask"] } },
-  { name: "fix-up: branch not pushable, no comment approval: cannot-push row due", facts: { ...FIXUP_ONLY, ...TAKE_FIX, fixup: fixup(), pushable: false, repoFacts: { commentApproved: false } }, expect: { state: "needs-fix-up", actions: ["fixup:cannot-push"] } },
+  { name: "fix-up: branch not pushable, a PR nobody started in a repo that is off: cannot-push row due", facts: { ...UNSTARTED, ...TAKE_FIX, fixup: fixup(), pushable: false, repoOn: false }, expect: { state: "needs-fix-up", actions: ["fixup:cannot-push"] } },
   { name: "fix-up: a PR approved for merge is not handed to its contributor", facts: { ...TAKE_FIX, fixup: fixup(), pushable: false }, expect: { state: "needs-fix-up", actions: [] } },
   { name: "fix-up: already asked at this head", facts: { ...TAKE_FIX, fixup: fixup({ recorded: ["asked"] }), pushable: false }, expect: { actions: [] } },
   { name: "fix-up: asked earlier but now pushable: pushed instead", facts: { ...TAKE_FIX, fixup: fixup({ recorded: ["asked"] }) }, expect: { actions: ["fixup:fix"] } },
   { name: "fix-up: pushed head is held", facts: { ...TAKE_FIX, fixup: fixup({ recorded: ["pushed"] }) }, expect: { actions: [] } },
   { name: "fix-up: recorded cannot-push becomes an ask once comments are approved", facts: { ...FIXUP_ONLY, ...TAKE_FIX, fixup: fixup({ recorded: ["cannot-push"] }), pushable: false }, expect: { actions: ["fixup:ask"] } },
-  { name: "fix-up: recorded cannot-push without comment approval is final", facts: { ...TAKE_FIX, fixup: fixup({ recorded: ["cannot-push"] }), pushable: false, repoFacts: { commentApproved: false } }, expect: { actions: [] } },
+  { name: "fix-up: recorded cannot-push in a repo that is off is final", facts: { ...TAKE_FIX, fixup: fixup({ recorded: ["cannot-push"] }), pushable: false, repoOn: false }, expect: { actions: [] } },
   { name: "fix-up: too-large becomes an ask once comments are approved", facts: { ...FIXUP_ONLY, ...TAKE_FIX, fixup: fixup({ recorded: ["too-large"] }) }, expect: { actions: ["fixup:ask"] } },
   { name: "fix-up: too-large and asked is final", facts: { ...TAKE_FIX, fixup: fixup({ recorded: ["too-large", "asked"] }) }, expect: { actions: [] } },
-  { name: "fix-up: too-large without comment approval is final", facts: { ...TAKE_FIX, fixup: fixup({ recorded: ["too-large"] }), repoFacts: { commentApproved: false } }, expect: { actions: [] } },
+  { name: "fix-up: too-large in a repo that is off is final", facts: { ...TAKE_FIX, fixup: fixup({ recorded: ["too-large"] }), repoOn: false }, expect: { actions: [] } },
   { name: "a label settled by an unsure referee keeps a clean PR off the rule", facts: { labelUnsure: true }, expect: { state: "needs-decision", path: null, actions: [], reasons: ["label settled by an unsure referee"] } },
   { name: "fix-up: two tries used are followed by an ask", facts: { ...FIXUP_ONLY, ...TAKE_FIX, fixup: fixup({ attempts: 2 }) }, expect: { actions: ["fixup:ask"] } },
   { name: "fix-up: two tries used on a PR approved for merge go back to its approver", facts: { ...TAKE_FIX, fixup: fixup({ attempts: 2 }) }, expect: { actions: [] } },
@@ -211,7 +216,7 @@ const rows: Row[] = [
   { name: "lint: a task still running is waited for", facts: { ...TAKE_FIX, fixup: fixup({ recorded: ["linting"] }), lint: [{ step: "fixup", source: "review", ended: false }] }, expect: { actions: [] } },
   { name: "lint: a stored patch is not pushed while a maintainer requested changes", facts: { ...TAKE_FIX, fixup: fixup({ recorded: ["linting"] }), lint: [{ step: "fixup", source: "review", ended: true }], changesRequested: { why: "w", live: false } }, expect: { state: "changes-requested", actions: [] } },
   { name: "lint: a patch a person asked for is pushed while a maintainer requested changes", facts: { lint: [{ step: "fixup", source: "operator", ended: true }], operator: { fix: { attempts: 0 }, hold: true, premerge: false }, changesRequested: { why: "w", live: false } }, expect: { state: "changes-requested", actions: ["lint:fixup"] } },
-  { name: "lint: revoked push approval drops the stored patch's push", facts: { ...UNSTARTED, ...TAKE_FIX, fixup: fixup({ recorded: ["linting"] }), lint: [{ step: "fixup", source: "review", ended: true }], may: { repoPush: null } }, expect: { actions: [] } },
+  { name: "lint: a repo switched off drops the stored patch's push", facts: { ...UNSTARTED, ...TAKE_FIX, fixup: fixup({ recorded: ["linting"] }), lint: [{ step: "fixup", source: "review", ended: true }], repoOn: false }, expect: { actions: [] } },
   { name: "lint: a stored CI fix patch whose task ended is collected", facts: { ...CI_FAIL, cifix: cifix({ states: ["linting"] }), lint: [{ step: "cifix", source: "review", ended: true }] }, expect: { actions: ["lint:cifix"] } },
   { name: "lint: a stored CI fix patch of our own breakage is collected at the pushed head", facts: { head: "pushed1", ci: "unknown", brokeByUs: true, cifix: cifix({ states: ["linting"] }), lint: [{ step: "cifix", source: "review", ended: true }] }, expect: { actions: ["lint:cifix", "review"] } },
   { name: "lint: a stored pre-merge patch is collected and the pre-merge fix-up waits", facts: { premerge: premerge({ defects: 1 }), lint: [{ step: "fixup", source: "premerge", ended: true }] }, expect: { state: "needs-fix-up", actions: ["lint:fixup"] } },
@@ -232,7 +237,7 @@ const rows: Row[] = [
   { name: "conflict: a stored resolution is collected while the PR still conflicts, and waits for its lint task", facts: { ...conflicting({ bucket: "linting" }), lint: [{ step: "conflict", source: "review", ended: true }] }, expect: { state: "conflict", actions: ["lint:conflict"] } },
   { name: "conflict: a resolution whose lint task still runs is waited for", facts: { ...conflicting({ bucket: "linting" }), lint: [{ step: "conflict", source: "review", ended: false }] }, expect: { actions: [] } },
   { name: "conflict: already asked, held or unapproved", facts: conflicting({ bucket: "asked" }), expect: { actions: [] } },
-  { name: "conflict: held bucket", facts: { ...FIXUP_ONLY, ...conflicting({ bucket: "held" }), repoFacts: { commentApproved: false } }, expect: { actions: [], wait: "comment approval for the repo", code: "repo-approval" } },
+  { name: "conflict: held bucket, nobody started it, the repo is off", facts: { ...UNSTARTED, ...conflicting({ bucket: "held" }), repoOn: false }, expect: { actions: [], wait: "a maintainer to start it, or automatic work to be switched on for the repo", code: "repo-off" } },
   { name: "conflict: asked waits on the contributor", facts: { ...FIXUP_ONLY, ...conflicting({ bucket: "asked" }) }, expect: { wait: "the contributor to resolve the conflict", code: "conflict-contributor" } },
   { name: "conflict: asked on a PR approved for merge waits on a person", facts: conflicting({ bucket: "asked" }), expect: { code: "conflict-person", who: "person" } },
   { name: "conflict: unapproved bucket", facts: conflicting({ bucket: "unapproved" }), expect: { actions: [] } },
@@ -247,9 +252,9 @@ const rows: Row[] = [
 
   // ---- CI fixes
   { name: "cifix: failing CI is worked on", facts: { ...CI_FAIL, cifix: cifix() }, expect: { state: "ci-failed", actions: ["cifix:work"] } },
-  { name: "cifix: no push approval", facts: { ...UNSTARTED, ...CI_FAIL, cifix: cifix(), may: { repoPush: null } }, expect: { actions: [], wait: "push approval for the repo", code: "repo-approval" } },
+  { name: "cifix: the repo is off", facts: { ...UNSTARTED, ...CI_FAIL, cifix: cifix(), repoOn: false }, expect: { actions: [], wait: "a maintainer to start it, or automatic work to be switched on for the repo", code: "repo-off" } },
   { name: "cifix: not pushable, comments approved: work (comment route)", facts: { ...CI_FAIL, cifix: cifix(), pushable: false }, expect: { actions: ["cifix:work"] } },
-  { name: "cifix: not pushable, no comment approval", facts: { ...CI_FAIL, cifix: cifix(), pushable: false, repoFacts: { commentApproved: false } }, expect: { actions: [] } },
+  { name: "cifix: not pushable, nobody started it, the repo is off", facts: { ...UNSTARTED, ...CI_FAIL, cifix: cifix(), pushable: false, repoOn: false }, expect: { actions: [] } },
   { name: "cifix: formatter task running", facts: { ...CI_FAIL, cifix: cifix({ states: ["formatting"], formattingTask: 7, formatterEnded: false, tries: 1 }) }, expect: { actions: [] } },
   { name: "cifix: formatter task ended is collected", facts: { ...CI_FAIL, cifix: cifix({ states: ["formatting"], formattingTask: 7, formatterEnded: true, tries: 1 }) }, expect: { actions: ["cifix:collect"] } },
   { name: "cifix: PR at its push limit goes back to the person who approved the merge", facts: { ...CI_FAIL, cifix: cifix({ totalPushes: 2 }) }, expect: { actions: ["cifix:capped"], wait: "a person to look at the red CI", code: "ci-fix-failed" } },
@@ -257,19 +262,21 @@ const rows: Row[] = [
   { name: "cifix: a quiet PR at its push limit asks nobody", facts: { ...CI_FAIL, cifix: cifix({ totalPushes: 2 }), quiet: true }, expect: { actions: ["cifix:capped"] } },
   { name: "cifix: a quiet PR with both tries used waits for a person", facts: { ...CI_FAIL, cifix: cifix({ tries: 2, states: ["failed", "failed"] }), quiet: true }, expect: { actions: [], wait: "a person to look at the red CI", code: "ci-fix-failed" } },
   { name: "cifix: a quiet PR whose branch is closed to us gets no patch as a comment", facts: { ...CI_FAIL, cifix: cifix(), pushable: false, quiet: true }, expect: { actions: [], wait: "a person to look at the red CI", code: "ci-fix-failed" } },
-  { name: "cifix: PR at its push limit, no comment approval: a capped note", facts: { ...CI_FAIL, cifix: cifix({ totalPushes: 2 }), repoFacts: { commentApproved: false } }, expect: { actions: ["cifix:capped"] } },
+  { name: "cifix: PR at its push limit, the repo is off: a capped note", facts: { ...CI_FAIL, cifix: cifix({ totalPushes: 2 }), repoOn: false }, expect: { actions: ["cifix:capped"] } },
   { name: "cifix: PR at its try limit", facts: { ...CI_FAIL, cifix: cifix({ totalTries: 4 }) }, expect: { actions: ["cifix:capped"] } },
   { name: "cifix: two tries at this head", facts: { ...CI_FAIL, cifix: cifix({ tries: 2, states: ["failed", "failed"] }) }, expect: { actions: [], wait: "a person to look at the red CI", code: "ci-fix-failed" } },
   { name: "cifix: two tries at this head of a PR nobody approved for merge", facts: { ...CI_FAIL, ...FIXUP_ONLY, cifix: cifix({ tries: 2, states: ["failed", "failed"] }) }, expect: { actions: ["cifix:ask"] } },
   { name: "cifix: the checks of the head still run", facts: { ...CI_FAIL, cifix: cifix({ running: true }) }, expect: { actions: [], code: "ci-running" } },
-  { name: "cifix: two tries at this head, no comment approval: waits on approval", facts: { ...CI_FAIL, ...FIXUP_ONLY, cifix: cifix({ tries: 2, states: ["failed", "failed"] }), repoFacts: { commentApproved: false } }, expect: { actions: [], wait: "comment approval for the repo", code: "repo-approval" } },
+  { name: "cifix: two tries at this head, nobody started it, the repo is off: waits", facts: { ...CI_FAIL, ...UNSTARTED, cifix: cifix({ tries: 2, states: ["failed", "failed"] }), repoOn: false }, expect: { actions: [], wait: "a maintainer to start it, or automatic work to be switched on for the repo", code: "repo-off" } },
   { name: "cifix: our own breakage is not asked", facts: { ...CI_FAIL, brokeByUs: true, cifix: cifix({ totalTries: 4 }) }, expect: { actions: ["cifix:capped"] } },
   { name: "cifix: asked at this head: waits on the contributor", facts: { ...CI_FAIL, ...FIXUP_ONLY, cifix: cifix({ tries: 2, states: ["failed", "failed", "asked"] }) }, expect: { actions: [], wait: "the contributor to fix CI", code: "ci-contributor" } },
   { name: "cifix: a contributor asked on a PR approved for merge: the approver is asked instead", facts: { ...CI_FAIL, cifix: cifix({ tries: 2, states: ["failed", "failed", "asked"] }) }, expect: { actions: [], wait: "a person to look at the red CI", code: "ci-fix-failed" } },
   { name: "cifix: infra failure is rerun once", facts: { ...CI_FAIL, cifix: cifix({ states: ["infra"], infraRuns: [11] }) }, expect: { actions: ["cifix:rerun"] } },
-  { name: "cifix: rerun needs CI run approval in the repo", facts: { ...CI_FAIL, cifix: cifix({ states: ["infra"], infraRuns: [11] }), repoFacts: { ciApproved: false } }, expect: { actions: [] } },
-  { name: "cifix: rerun done, checks not read since", facts: { ...CI_FAIL, cifix: cifix({ states: ["infra", "rerun"], infraRuns: [11], rerunAt: "2026-11-04T11:30:00.000Z" }) }, expect: { actions: [] } },
-  { name: "cifix: rerun done, checks read after it: fix", facts: { ...CI_FAIL, cifix: cifix({ states: ["infra", "rerun"], infraRuns: [11], rerunAt: "2026-11-04T10:30:00.000Z" }) }, expect: { actions: ["cifix:work"] } },
+  { name: "cifix: a PR a person started is rerun in a repo that is off", facts: { ...CI_FAIL, cifix: cifix({ states: ["infra"], infraRuns: [11] }), repoOn: false }, expect: { actions: ["cifix:rerun"] } },
+  { name: "cifix: a rerun of a PR nobody started needs the repo on", facts: { ...UNSTARTED, ...CI_FAIL, cifix: cifix({ states: ["infra"], infraRuns: [11] }), repoOn: false }, expect: { actions: [] } },
+  { name: "cifix: rerun done, checks not read since", facts: { ...CI_FAIL, cifix: cifix({ states: ["infra", "rerun"], infraRuns: null, reruns: 1, rerunRuns: [11], rerunAt: "2026-11-04T11:30:00.000Z" }) }, expect: { actions: [] } },
+  // A transient failure read again after the rerun is due the next one (infraRuns set again); the rows above have none read since.
+  { name: "cifix: rerun done, checks read after it: fix", facts: { ...CI_FAIL, cifix: cifix({ states: ["infra", "rerun"], infraRuns: null, reruns: 1, rerunRuns: [11], rerunAt: "2026-11-04T10:30:00.000Z" }) }, expect: { actions: ["cifix:work"] } },
   { name: "cifix: a push or comment at this head ends the work", facts: { ...CI_FAIL, cifix: cifix({ states: ["pushed"], tries: 1 }) }, expect: { actions: [] } },
   { name: "cifix: not while a maintainer requested changes", facts: { ...CI_FAIL, cifix: cifix(), changesRequested: { why: "w", live: false } }, expect: { state: "changes-requested", actions: [] } },
   { name: "cifix: a take-fix PR goes through the fix-up first", facts: { ...CI_FAIL, ...TAKE_FIX, fixup: fixup(), cifix: cifix() }, expect: { actions: ["fixup:fix"] } },
@@ -307,7 +314,7 @@ const rows: Row[] = [
   { name: "a reviewed auto-path PR whose diff the rule leaves to a person asks for an answer", facts: { ...UNSTARTED, sensitive: ["changes the README"], ruledOut: ["changes the README"] }, expect: { state: "needs-decision", actions: [] } },
   { name: "our push that broke CI on an auto-path PR is repaired, whatever its diff holds", facts: { ...UNSTARTED, head: "pushed1", ci: "unknown", brokeByUs: true, cifix: cifix(), reviewHold: { kind: "ci", wait: "CI", red: true }, ruledOut: ["changes the README"] }, expect: { actions: ["cifix:work"] } },
   { name: "an auto-eligible PR merges by rule", facts: UNSTARTED, expect: { state: "ready", path: "rule", actions: ["merge"], eligible: true } },
-  { name: "merge entry is verified without a review", facts: { ...SIZE_L, workflow: MERGE_ENTRY, review: null, verification: null, premerge: null }, expect: { state: "waiting-verify", path: "maintainer", actions: ["verify:plan"] } },
+  { name: "merge entry is verified without a review, with its pre-merge review beside Verify", facts: { ...SIZE_L, workflow: MERGE_ENTRY, review: null, verification: null, premerge: null }, expect: { state: "waiting-verify", path: "maintainer", actions: ["premerge", "verify:plan"] } },
   { name: "merge entry gets its pre-merge review, not an Opus review", facts: { ...SIZE_L, workflow: MERGE_ENTRY, review: null, premerge: null }, expect: { state: "waiting-premerge", path: "maintainer", actions: ["premerge"], eligible: false } },
 ];
 
@@ -369,7 +376,6 @@ test("a PR in a batch keeps the batch state", () => {
   for (const batch of ["batch-checking", "in-batch", "batch-failed"] as const) {
     assert.equal(decidePr(prFacts({ batch })).state, batch);
     assert.equal(decidePr(prFacts({ batch, ci: "pending" })).state, batch);
-    assert.equal(decidePr(prFacts({ batch, repoFacts: { mainRed: true } })).state, batch);
     assert.equal(merges(prFacts({ batch })), false);
   }
 });
@@ -377,11 +383,11 @@ test("a PR in a batch keeps the batch state", () => {
 test("a PR in needs-fix-up with no action due names who it waits on", () => {
   const cases: Over[] = [
     { ...TAKE_FIX, fixup: fixup({ recorded: ["too-large", "asked"] }) },
-    { ...TAKE_FIX, fixup: fixup({ recorded: ["too-large"] }), repoFacts: { commentApproved: false } },
+    { ...TAKE_FIX, fixup: fixup({ recorded: ["too-large"] }), repoOn: false },
     { ...TAKE_FIX, fixup: fixup({ attempts: 2, recorded: ["asked"] }) },
-    { ...TAKE_FIX, fixup: fixup({ attempts: 2 }), repoFacts: { commentApproved: false } },
+    { ...TAKE_FIX, fixup: fixup({ attempts: 2 }), repoOn: false },
     { ...TAKE_FIX, fixup: fixup({ recorded: ["pushed"] }) },
-    { ...UNSTARTED, ...TAKE_FIX, fixup: fixup(), may: { repoPush: null } },
+    { ...UNSTARTED, ...TAKE_FIX, fixup: fixup(), repoOn: false },
     { ...TAKE_FIX, fixup: fixup(), mergeable: "CONFLICTING", conflict: { bucket: "held", base: "main", baseOk: true } },
   ];
   for (const over of cases) {
@@ -407,10 +413,9 @@ test("every plan state is one of the declared states", () => {
   assert.equal(REVIEW_AT.length > 0, true);
 });
 
-test("a started PR nobody approved waits for a green main while main is red too; what its review asks for is a person's at once", () => {
+test("a started PR nobody approved with red CI, or with fixes its review asks for, is a person's at once", () => {
   const started = { workflow: { entry: "review", approved: false, startedBy: "maint", startedAt: "2026-11-04T09:00:00.000Z", own: true } } as const;
-  const red = { ...started, ...CI_FAIL, cifix: cifix(), repoFacts: { mainRed: true } };
+  const red = { ...started, ...CI_FAIL, cifix: cifix() };
   const wait = (o: Over) => { const p = decidePr(prFacts(o)); return [p.wait, p.waitKind]; };
-  assert.deepEqual(wait(red), ["a green main", "system"]);
-  for (const o of [{ ...red, repoFacts: { mainRed: false } }, { ...red, ...TAKE_FIX, fixup: fixup() }, { ...red, mainFix: true }]) assert.deepEqual(wait(o), [MAINTAINER_ANSWER_WAIT, "person"], JSON.stringify(o));
+  for (const o of [red, { ...red, ...TAKE_FIX, fixup: fixup() }, { ...red, mainFix: true }]) assert.deepEqual(wait(o), [MAINTAINER_ANSWER_WAIT, "person"], JSON.stringify(o));
 });

@@ -21,6 +21,7 @@ import { isUnsent, rateLimited } from "../github/unsent.ts";
 import { ghComment, WritePacedError, type Writer } from "../github/write.ts";
 import { unsentAsk } from "../core/rules.ts";
 import { ownerOf } from "../owners.ts";
+import { leaseItem } from "../runner/leases.ts";
 import { CLAUDE_PROMPTS } from "../prompts/index.ts";
 import { discussionOf } from "../review/discussion.ts";
 import { REPO_PATH } from "../sandbox/command.ts";
@@ -81,14 +82,23 @@ async function inputOf(db: Db, repo: string, number: number, openPr: { number: n
 /** Reviews every due issue of the repo (or the one named), or with `post` posts their stored reviews and questions to reporters. */
 export async function runIssueReviews(db: Db, p: IssueReviewParams, log: (l: string) => void = console.log, deps?: IssueReviewDeps): Promise<IssueReviewSummary> {
   const d = deps ?? defaultIssueReviewDeps();
-  const runId = `issue-review-${new Date().toISOString().replace(/[-:]/g, "").slice(0, 15)}`;
+  const runId = `issue-review-${p.number === undefined ? "" : `${p.repo}-${p.number}-`}${new Date().toISOString().replace(/[-:]/g, "").slice(0, 15)}`;
   const s: IssueReviewSummary = { runId, reviewed: 0, posted: 0, asked: 0, failed: 0, waiting: 0 };
   const kind = p.post ? "issue-review-post" : "issue-review";
   const due = (await plannedItems(db, kind, { repo: p.repo, by: p.by })).filter((x) => p.number === undefined || x.facts.number === p.number);
   if (!due.length) { log(`${kind} ${p.repo}: nothing due`); return s; }
   let checkout: Promise<Awaited<ReturnType<IssueReviewDeps["checkout"]>>> | undefined;
   let handled = 0;
+  // Each issue's lease keeps a job without a lane (all due issues) off the issue an issue's own job works.
   await pool(due.map((x) => async () => {
+    const release = await leaseItem(db, `${kind}:${x.facts.repo}#${x.facts.number}`, log);
+    if (!release) return;
+    try { await one(x); } finally { await release(); }
+  }), Math.min(AT_ONCE, due.length));
+  log(p.post ? `${kind} ${p.repo}: ${s.posted} reviews posted, ${s.asked} questions posted, ${s.failed} failed, ${s.waiting} waiting` : `${kind} ${p.repo}: ${s.reviewed} reviewed, ${s.failed} failed, ${s.waiting} waiting`);
+  return s;
+
+  async function one(x: (typeof due)[number]): Promise<void> {
     const { repo, number } = x.facts, ref = `${repo}#${number}`;
     const g = await guardItem(db, { repo, number }, { kind }, p.by);
     if ("refused" in g) { s.waiting++; log(`  ${g.refused}`); return; }
@@ -122,9 +132,7 @@ export async function runIssueReviews(db: Db, p: IssueReviewParams, log: (l: str
     }
     p.onHandled?.(++handled);
     await record(db, row, got, co, { log, summary: s, jobId: p.jobId ?? null });
-  }), Math.min(AT_ONCE, due.length));
-  log(p.post ? `${kind} ${p.repo}: ${s.posted} reviews posted, ${s.asked} questions posted, ${s.failed} failed, ${s.waiting} waiting` : `${kind} ${p.repo}: ${s.reviewed} reviewed, ${s.failed} failed, ${s.waiting} waiting`);
-  return s;
+  }
 }
 
 type Outcome = { log: (l: string) => void; summary: IssueReviewSummary };

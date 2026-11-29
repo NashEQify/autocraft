@@ -11,6 +11,7 @@ import type { Req } from "../src/dash/types.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { excluded } from "../src/db/kx.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "discord-signals-"));
@@ -41,7 +42,7 @@ const signalled = () => db.k.selectFrom("discord_mentions").select((eb) => eb.fn
 describe("attention signals", () => {
   before(async () => {
     await db.run(db.k.insertInto("tracked_repos").values({ name: "photocraft" }).onConflict((oc) => oc.doNothing()));
-    await db.run(db.k.insertInto("repos").values({ name: "photocraft", owner: "storytold" }).onConflict((oc) => oc.doNothing()));
+    await putRepos(db, { name: "photocraft", owner: "storytold" });
     await db.run(db.k.insertInto("discord_channels").values({ channel_id: "c1", guild_id: "g1", guild_name: "Guild", name: "dev", watched: 1 }));
     for (const n of [1, 2, 3, 4]) await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: n, kind: "issue", state: "OPEN", title: `Item ${n}`, updated_at: "2026-01-01" }));
   });

@@ -77,7 +77,8 @@ export async function queueLintFor(db: Db, j: LintJob, fetch: CratesFetcher = gh
 }
 
 export type Finding = { level: "warning" | "error"; code: string | null; message: string; file: string; line: number; rendered: string };
-export type LintRead = { kind: "pending" } | { kind: "infra-failed"; reason: string } | { kind: "result"; formatDiff: string | null; findings: Finding[]; /** Why the tests gave no verdict (timeout, flake, environment); never blocks the push. */ testsNote?: string };
+/** `infra-failed` with `infra`: the task ended before any of its steps ran (its pod was lost or never ran), the cluster's failure. */
+export type LintRead = { kind: "pending" } | { kind: "infra-failed"; reason: string; infra?: "workspace" } | { kind: "result"; formatDiff: string | null; findings: Finding[]; /** Why the tests gave no verdict (timeout, flake, environment); never blocks the push. */ testsNote?: string };
 
 /** Lines each file's patch adds or changes, by new-side line number. */
 export function patchLines(patch: string): Map<string, Set<number>> {
@@ -165,7 +166,7 @@ export async function readLint(db: Db, taskId: number, o: { /** A diff whose add
   if (t.state === "queued" || t.state === "claimed" || t.state === "running") return { kind: "pending" };
   // A tests step that timed out fails the task, but everything before it finished: its output is read as an inconclusive test run.
   const testsTimedOut = t.state === "failed" && t.plan.some((p) => p.name === TESTS_STEP) && t.results.some((r) => r.step === TESTS_STEP && r.timedOut) && t.results.filter((r) => r.step !== TESTS_STEP).every((r) => r.exitCode === 0 && !r.timedOut);
-  if (t.state !== "done" && !testsTimedOut) return { kind: "infra-failed", reason: `the lint task ${t.state}${t.summary ? `: ${t.summary.slice(0, 200)}` : ""}` };
+  if (t.state !== "done" && !testsTimedOut) return { kind: "infra-failed", reason: `the lint task ${t.state}${t.summary ? `: ${t.summary.slice(0, 200)}` : ""}`, ...(t.results.length === 0 && { infra: "workspace" as const }) };
   const patch = (await loadTasks(db, [taskId], { patch: true })).get(taskId)?.patch ?? "";
   const fmt = await artifactText(db, taskId, FORMAT_ARTIFACT);
   const clippy = await artifactText(db, taskId, CLIPPY_ARTIFACT);

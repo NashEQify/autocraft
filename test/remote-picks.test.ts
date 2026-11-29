@@ -26,11 +26,13 @@ import { takerTest } from "../src/remote/takers.ts";
 import { insertWorkflow, updateWorkflow } from "../src/workflow/store.ts";
 import { releaseItemRunner, takeItemRunner } from "../src/data/workflow/index.ts";
 import { STARTED_HOLD_MS } from "../src/remote/started.ts";
+import { setMainFixApproval } from "../src/mainfix/approval.ts";
 import { allocation, poolRoom, repoBatches } from "../src/agents/call.ts";
 import { pool } from "../src/classify/run.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { excluded, like } from "../src/db/kx.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 /** A started item: the workflow row a maintainer's start command writes. */
 const startedItem = async (db: Db, by: string, repo: string, number: number): Promise<void> => {
@@ -49,7 +51,7 @@ const dir = mkdtempSync(join(SCRATCH, "remote-picks-"));
 describe("picks and Manual only", async () => {
   const db = await connectDb(join(dir, "t.db"));
   await db.run(db.k.insertInto("tracked_repos").values({ name: "photocraft" }).onConflict((oc) => oc.doNothing()));
-  await db.run(db.k.insertInto("repos").values({ name: "photocraft", visibility: "public" }).onConflict((oc) => oc.column("name").doUpdateSet(excluded(["visibility"]))));
+  await putRepos(db, { name: "photocraft", visibility: "public" });
   const callers: Record<string, Caller> = {};
   for (const [login, role] of [["alice", "maintainer"], ["bob", "maintainer"], ["olga", "operator"], ["eve", "viewer"]] as const) {
     await db.run(db.k.insertInto("access").values({ login, role }));
@@ -68,7 +70,7 @@ describe("picks and Manual only", async () => {
   const yes = async () => true;
   const leased = async (login: string, extra: Partial<Claim> = {}, canWrite = yes) => (await claimCall(db, callers[login]!, claim(extra), canWrite)).lease?.id ?? null;
   const user = (login: string, role: Role = "maintainer") => ({ login, role, canWrite: yes, canRead: yes });
-  const req = (login: string, role: Role, extra: Partial<Req> = {}) => ({ user: user(login, role), params: {}, ...extra }) as unknown as Req;
+  const req = (login: string, role: Role, extra: Partial<Req> = {}) => ({ user: user(login, role), params: {}, query: new URLSearchParams(), ...extra }) as unknown as Req;
   const q = async (opts: { tier?: Tier; ageMs?: number; items?: { repo: string; number: number }[]; promptId?: string; forLogin?: string; boundSlot?: boolean; parentId?: number } = {}) => {
     const tier = opts.tier ?? "top", promptId = opts.promptId ?? "review.opus";
     const id = await enqueueCall(db, { promptId, promptVersion: "1", tier, effort: "medium", askedModel: tier === "top" ? "opus" : "haiku", items: opts.items ?? [{ repo: "photocraft", number: 2 }], level: 0, maxAttempts: 2,
@@ -548,6 +550,52 @@ describe("picks and Manual only", async () => {
     assert.equal(await takerTest(db, Date.now())({ ...premerge, refs: [{ repo: "photocraft", number: 10 }] }), false, "a PR nobody started has no taker");
     await setUserRepos(db, "alice", []);
     await updateWorkflow(db, wf, { state: "done" });
+    for (const login of ["alice", "bob", "olga"]) await ready(login);
+    await clear();
+  });
+
+  test("a repo's Fix red main approval makes its main-fix calls the approver's: their runner takes them outside its repos, others pass them over", async () => {
+    await setUserRepos(db, "alice", ["deckcraft"]);
+    const call = await q({ items: [], promptId: "mainfix.classify" });
+    await db.run(db.k.updateTable("remote_calls").set({ repo: "photocraft" }).where("id", "=", call));
+    dropQueueCache(db);
+    assert.equal(await leased("alice"), null, "no approval: photocraft is outside her repos");
+    await setMainFixApproval(db, "alice", "photocraft", true);
+    dropQueueCache(db);
+    assert.equal(await leased("bob"), null, "bob's runner passes the approver's call over");
+    assert.equal(await leased("alice"), call, "her runner takes it outside her repos");
+    await setMainFixApproval(db, "alice", "photocraft", false);
+    await setUserRepos(db, "alice", []);
+    await clear();
+  });
+
+  test("Fix red main on a Manual only runner takes the main-fix calls of the chosen repos and nothing else; the approver's runner comes first", async () => {
+    const mainFix = async () => {
+      const id = await q({ items: [], promptId: "mainfix.classify" });
+      await db.run(db.k.updateTable("remote_calls").set({ repo: "photocraft" }).where("id", "=", id));
+      dropQueueCache(db);
+      return id;
+    };
+    await setMainFixApproval(db, "alice", "photocraft", true);
+    await unfresh("alice");
+    await setManualOnly(db, "bob", true);
+    await setManualOnly(db, "olga", true);
+    const call = await mainFix();
+    await q();
+    assert.equal(await leased("olga"), null, "Manual only without the opt-in: no main-fix call");
+    await userSettings.setSettings(db, req("bob", "maintainer", { json: { fixRedMain: true, fixRedMainRepos: ["photocraft"] } }));
+    assert.equal(await leased("bob"), call, "the opt-in takes the main-fix call while the approver's runner is away, also where automatic work is off");
+    assert.equal(await leased("bob"), null, "and not the ordinary call");
+    await clear();
+    await ready("alice");
+    assert.equal(await leased("alice"), null, "nothing queued: the approver's runner is idle with room");
+    const next = await mainFix();
+    assert.equal(await leased("bob"), null, "the approver's ready runner comes first");
+    assert.equal(await leased("alice"), next);
+    await userSettings.setSettings(db, req("bob", "maintainer", { json: { fixRedMain: false, fixRedMainRepos: [] } }));
+    await setManualOnly(db, "bob", false);
+    await setManualOnly(db, "olga", false);
+    await setMainFixApproval(db, "alice", "photocraft", false);
     for (const login of ["alice", "bob", "olga"]) await ready(login);
     await clear();
   });

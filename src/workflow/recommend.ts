@@ -5,10 +5,13 @@
 // always agree. A blocker the review cannot speak for (author commits, a failing step, files beyond the plan, a merge
 // leg that stopped) gets a sentence built here from its facts.
 import { t } from "../i18n/index.ts";
-import { byHand, type ConflictPath, type HeldPush } from "../core/decide.ts";
-import { PREMERGE_DEFECT_REASON, PREMERGE_FAILED_REASON, PREMERGE_UNSURE_REASON, PUSHES_PER_APPROVAL, UNSURE_REASON } from "../core/rules.ts";
+import { byHand, conflictPath, mergeOwned, settlesConflict, type ConflictPath } from "../core/decide.ts";
+import type { PrFacts } from "../core/plan.ts";
+import { CIFIX_INFRA_AGAIN_REASON, PREMERGE_DEFECT_REASON, PREMERGE_FAILED_REASON, PREMERGE_UNSURE_REASON, UNSURE_REASON } from "../core/rules.ts";
+import { notBlocking, type Blocking } from "../premerge/types.ts";
 import { asSentence, clipText } from "../prose.ts";
-import type { ReviewFix, ReviewRecommendation } from "../review/opus-parse.ts";
+import type { ReviewRecommendation } from "../data/review/types.ts";
+import type { ReviewDecision, ReviewFix } from "../review/opus-parse.ts";
 import type { Found } from "./blockers.ts";
 import { listText } from "./status.ts";
 import type { PlanPart, Recommendation } from "./types.ts";
@@ -24,15 +27,33 @@ export function planOf(fixes: readonly ReviewFix[], before: readonly PlanPart[])
   const parts: PlanPart[] = fixes.map((f, i) => {
     const title = partTitle(f);
     const was = before.find((p) => p.state === "dropped" && p.title.toLowerCase() === title.toLowerCase());
-    return { n: i + 1, title, source: "review" as const, file: f.file, ...(f.major ? { major: true } : {}), ...(was?.droppedBy ? { droppedBy: was.droppedBy } : {}), state: dropped.has(title.toLowerCase()) ? "dropped" as const : "planned" as const };
+    return { n: i + 1, title, source: "review" as const, file: f.file, ...(f.major ? { major: true } : {}), ...(notBlocking(f) ? { minor: true as const } : {}), ...(was?.droppedBy ? { droppedBy: was.droppedBy } : {}), state: dropped.has(title.toLowerCase()) ? "dropped" as const : "planned" as const };
   });
   const titles = new Set(parts.map((p) => p.title.toLowerCase()));
   const overruled = before.filter((p) => p.premerge && p.state === "dropped" && !titles.has(p.title.toLowerCase()));
   return [...parts, ...overruled.map((p, i) => ({ ...p, n: parts.length + i + 1 }))];
 }
 
-/** `finding`: what the review found, in the words it wrote for the PR (its public summary, which is posted anyway); null when it wrote none. */
-export type ReviewView = { verdict: string; sure: boolean; rec: ReviewRecommendation | null; finding?: string | null };
+/**
+ * `finding`: what the review found, in the words it wrote for the PR (its public summary, which is posted anyway); null when it wrote none.
+ * `blockedBy`: the open items a hold names as its reason (`repo#number`).
+ */
+export type ReviewView = {
+  verdict: string; sure: boolean; rec: ReviewRecommendation | null; finding?: string | null; blockedBy?: readonly string[]; /** A hold's blocking class; null: it blocks nothing an approval merges. */ hold?: Blocking | null;
+  /** The question the review leaves to a person (the pre-merge review's, where it stopped the rule): the recommendation asks it first. */
+  decision?: ReviewDecision | null;
+};
+
+/** The question as a sentence: one without an end mark gets a question mark. */
+const asQuestion = (q: string): string => (/[.!?…]$/.test(q) ? q : `${q}?`);
+
+/** "The review asks: <question> Options: <a>; <b>." */
+export const decisionText = (d: ReviewDecision): string => (d.options.length
+  ? t("The review asks: {question} Options: {options}.", { question: asQuestion(d.question), options: d.options.join("; ") })
+  : t("The review asks: {question}", { question: asQuestion(d.question) }));
+
+/** The recommendation with the review's question before it: the person answers the question, and the sentence after it says what a yes runs. */
+const withDecision = (rec: Recommendation, d: ReviewDecision | null | undefined): Recommendation => (d ? { ...rec, text: `${decisionText(d)} ${rec.text}` } : rec);
 
 /** Characters of a review's finding a recommendation quotes. */
 const FINDING_CHARS = 300;
@@ -45,22 +66,57 @@ const fixText = (fix: readonly number[], merges: boolean): string => (merges
   ? t("Fix {parts}, then merge.", { parts: listText(fix) })
   : t("Fix {parts}, then come back with the result.", { parts: listText(fix) }));
 
+/** A list with at least one entry. */
+export type Some<T> = readonly [T, ...T[]];
+export const some = <T>(a: readonly T[]): a is Some<T> => a.length > 0;
+
+/** What a yes runs, for its sentence: each shape runs something, so there is no sentence for a yes that runs nothing. */
+export type TextOf = { close: true } | { backlog: true } | { author: true } | { again: "review"; merges: boolean } | { fix: Some<number>; merges: boolean } | { fix: readonly number[]; merges: true };
+
 /** The sentence for what a yes runs, when the review's own sentence does not say it. */
-export function textFor(r: { fix: readonly number[]; merges: boolean; close?: boolean; again?: "review" | "fixup" }): string {
-  if (r.close) return t("Close it, as the review recommends.");
-  if (r.fix.length) return fixText(r.fix, r.merges);
-  if (r.again === "review") return r.merges ? t("Review it again, then merge.") : t("Review it again, then come back with the result.");
-  return r.merges ? t("Merge it.") : t("Review it again, then come back with the result.");
+export function textFor(r: TextOf): string {
+  if ("close" in r) return t("Close it, as the review recommends.");
+  if ("backlog" in r) return t("Put it in the backlog.");
+  if ("author" in r) return t("Ask the author to address the review's findings.");
+  if ("again" in r) return r.merges ? t("Review it again, then merge.") : t("Review it again, then come back with the result.");
+  return r.fix.length ? fixText(r.fix, r.merges) : t("Merge it.");
 }
 
-/** The planned parts of the review's fixes that nobody makes, dropped: the merge goes on without them. */
-export function without(parts: readonly number[], protectedFiles: boolean): Recommendation {
-  const vars = { parts: listText(parts) };
-  return {
-    text: protectedFiles ? t("The review asks for changes to files AutoCraft may not touch. Drop {parts}, then merge.", vars)
-      : t("The review asks for fixes that AutoCraft's fix-up cannot make and nobody else is asked for. Drop {parts}, then merge.", vars),
-    parts: { fix: [], drop: [...parts] }, merges: true,
-  };
+/** Characters of a part's title a sentence names. */
+const TITLE_CHARS = 100;
+
+/** "fix 1 (the alt text box regression) and fix 2 (...)": the parts with their titles. */
+const namedFixes = (plan: readonly PlanPart[], parts: readonly number[]): string =>
+  listText(parts.map((n) => { const title = plan.find((p) => p.n === n)?.title; return title ? t("fix {n} ({title})", { n, title: clipText(title, TITLE_CHARS) }) : t("fix {n}", { n }); }));
+
+/**
+ * Why AutoCraft's fix-up made none of the review's fixes at the head, as a clause ("the pull request's diff is over AutoCraft's size limit for
+ * a fix-up"). `author`: only the author can make them (they change files AutoCraft may not edit, or AutoCraft cannot push to the branch).
+ */
+export type Unmade = { why: string; author: boolean; /** Nobody can be asked on the PR (AutoCraft's own, or quiet): a person makes the fix on its branch. */ byHand?: boolean };
+
+/**
+ * The recommendation where AutoCraft's fix-up could not make planned fixes of the review. A fix that stops the merge (`blocking`: major, or a
+ * regression, a break of the build or tests, security, data loss, the PR not doing what it says) is never dropped to merge: on a PR approved for
+ * merge a yes makes it again, unless only the author can make it; otherwise the author is asked, or, where nobody can be asked on the PR, a
+ * person makes it on its branch. Fixes that stop nothing (`minor`) go to a follow-up issue once the merge is approved, and the merge goes on.
+ * `cause`: the hold that stopped the fix-up, which may lift by itself.
+ */
+export function unmade(plan: readonly PlanPart[], fixes: { blocking: readonly number[]; minor: readonly number[] }, u: Unmade, approved: boolean, cause?: Recommendation["cause"]): Recommendation {
+  const { blocking, minor } = fixes, drop = droppedOf(plan), on = cause ? { cause } : {};
+  const said = t("AutoCraft could not make {fixes}: {why}.", { fixes: namedFixes(plan, blocking.length ? blocking : minor), why: u.why });
+  if (!blocking.length) {
+    const then = minor.length > 1 ? t("They do not block the merge, so they go to a follow-up issue. Merge it.") : t("It does not block the merge, so it goes to a follow-up issue. Merge it.");
+    return { text: `${said} ${then}`, parts: { fix: [], drop }, merges: true, ...on };
+  }
+  if (u.byHand && (u.author || !approved)) {
+    const made = blocking.length > 1 ? t("Make them on the pull request's branch and reply once they are there.") : t("Make it on the pull request's branch and reply once it is there.");
+    const then = approved ? `${made} ${t("The merge stays approved, and AutoCraft reviews the new commits before it merges.")}` : made;
+    return { text: `${said} ${then}`, parts: { fix: [], drop }, merges: approved, goes: "look", ...on };
+  }
+  if (u.author || !approved) return { text: `${said} ${textFor({ author: true })}`, parts: { fix: [], drop }, merges: approved, author: "ask", ...on };
+  const then = blocking.length > 1 ? t("Make them again, then merge.") : t("Make it again, then merge.");
+  return { text: `${said} ${then}`, parts: { fix: [...blocking], drop }, merges: true, ...on };
 }
 
 const STOPS = {
@@ -68,23 +124,45 @@ const STOPS = {
   ci: (text: string) => t("CI fails at its latest commit. {text}", { text }),
 };
 
-/** A conflict with the base branch, and who settles it once the merge is approved (src/core/decide.ts conflictPath). */
-export type Conflict = { path: ConflictPath | null };
+/**
+ * A conflict with the base branch, and who settles it once the merge is approved (src/core/decide.ts conflictPath). `held`: a review of the
+ * head holds the PR (so `path` is null), with who could settle the conflict were it wanted.
+ */
+export type Conflict = { path: ConflictPath | null; held?: ConflictPath };
+
+/** The conflict of a PR that conflicts with its base branch at its head; null when it does not. */
+export function conflictOf(f: PrFacts): Conflict | null {
+  if (f.mergeable !== "CONFLICTING") return null;
+  const r = f.review, settles = settlesConflict(f);
+  const held = !!r && r.verdict === "hold" && r.head === f.head && !r.stale;
+  return { path: conflictPath(f), ...(held ? { held: settles === "contributor" && mergeOwned(f) ? "person" as const : settles } : {}) };
+}
 
 const ON_CONFLICT: Record<Exclude<ConflictPath, "merge">, (text: string) => string> = {
   contributor: (text) => t("It conflicts with its base branch, which the contributor has to resolve first. {text}", { text }),
   person: (text) => t("It conflicts with its base branch, which AutoCraft cannot resolve: someone has to do that on its branch first. {text}", { text }),
 };
 
+/** A held PR whose fixes a yes makes, with the base branch AutoCraft merges in first: its sentence says so (onConflict). */
+const mergedFirst = (rec: Recommendation, c: Conflict | null): boolean =>
+  !!c && c.path === null && c.held === "merge" && !(rec.close || rec.backlog || rec.author || rec.answer) && (rec.parts.fix.length > 0 || rec.again === "fixup");
+
 /**
  * The recommendation on a PR that conflicts with its base branch, where no fix-up can be made before that merge. Where the pipeline merges the
  * base in, a yes approves the merge and the fixes follow that merge. Where a person has to resolve the conflict, a yes approves the
- * merge and waits for them: it runs nothing that could ask the same again. A PR with no review to go on from is reviewed again.
+ * merge and waits for them: it runs nothing that could ask the same again. A PR with no review to go on from is reviewed again. One whose
+ * review of the head holds it gets no merge of the base (decide.ts plans the conflict step only for a wanted PR), so its fixes cannot be
+ * made: it goes to the backlog, and a new review of the same head would only hold it again.
  */
 export function onConflict(rec: Recommendation, conflict: Conflict | null): Recommendation {
-  if (!conflict || rec.close || rec.answer) return rec;
+  if (!conflict || rec.close || rec.backlog || rec.author || rec.answer) return rec;
   const { path } = conflict, fixes = rec.parts.fix.length > 0 || rec.again === "fixup";
-  if (path === null) return fixes ? { text: textFor({ fix: [], merges: rec.merges, again: "review" }), parts: { fix: [], drop: rec.parts.drop }, merges: rec.merges, again: "review" } : rec;
+  if (path === null && fixes && conflict.held) {
+    // A person's fix of a held PR also lets AutoCraft merge the base branch in first (decide.ts); one that only its contributor or a person can settle goes to the author.
+    if (conflict.held === "merge") return { ...rec, text: t("It conflicts with its base branch, which AutoCraft merges in first. {text}", { text: rec.text }) };
+    return { text: ON_CONFLICT[conflict.held](t("Ask the author to resolve it and address the review's findings.")), parts: { fix: [], drop: rec.parts.drop }, merges: false, author: "scope" };
+  }
+  if (path === null) return fixes ? { text: textFor({ again: "review", merges: rec.merges }), parts: { fix: [], drop: rec.parts.drop }, merges: rec.merges, again: "review" } : rec;
   if (!fixes && !rec.merges) return rec;
   if (byHand(path)) {
     if (!fixes) return { ...rec, text: ON_CONFLICT[path](rec.text), waits: path };
@@ -97,34 +175,51 @@ export function onConflict(rec: Recommendation, conflict: Conflict | null): Reco
 /**
  * What the item comes back with when its steps are done and the merge is not approved: the review's recommendation when it gave
  * one (without the parts a person dropped; its sentence written again when the parts changed), else one built from its verdict: fix
- * the planned parts then merge, merge, close, or review again. A yes always runs something. `stop`: what the PR ran into besides the
+ * the planned parts then merge, merge, close, or, for a hold that plans no fix, the backlog. The review covers the head, so the item
+ * never comes back with a review of that head again. A yes always runs something. `stop`: what the PR ran into besides the
  * review (unapprovedStop), which the sentence names.
  */
 export function afterSteps(review: ReviewView | null, plan: readonly PlanPart[], stop: keyof typeof STOPS | null = null, conflict: Conflict | null = null): Recommendation {
-  const rec = onConflict(withFinding(recommended(review, plan), review?.finding ?? null), conflict);
+  const base = withFinding(recommended(review, plan), review?.finding ?? null), rec = onConflict(base, conflict);
   // Where the sentence is already about the conflict and who settles it, it is not said twice.
-  const said = stop === "conflict" && !!conflict?.path && conflict.path !== "merge" && rec.merges;
-  return stop && !rec.close && !said ? { ...rec, text: STOPS[stop](rec.text) } : rec;
+  const said = stop === "conflict" && ((!!conflict?.path && conflict.path !== "merge" && rec.merges) || mergedFirst(base, conflict));
+  return withDecision(stop && !rec.close && !rec.backlog && !rec.author && !said ? { ...rec, text: STOPS[stop](rec.text) } : rec, review?.decision);
 }
 
 function recommended(review: ReviewView | null, plan: readonly PlanPart[]): Recommendation {
   const drop = droppedOf(plan);
   const rec = review?.rec;
   if (rec) {
-    if (rec.close) return { text: rec.text || textFor({ fix: [], merges: false, close: true }), parts: { fix: [], drop }, merges: false, close: true };
+    if (rec.close) return { text: rec.text || textFor({ close: true }), parts: { fix: [], drop }, merges: false, close: true };
+    if (rec.backlog) return { text: rec.text || textFor({ backlog: true }), parts: { fix: [], drop }, merges: false, backlog: true };
+    if (rec.author) return { text: rec.text || textFor({ author: true }), parts: { fix: [], drop }, merges: false, author: rec.scope ? "scope" : "ask" };
     const fix = rec.fix.filter((n) => !drop.includes(n));
+    const said = (text: string): Recommendation => ({ text: rec.text && fix.length === rec.fix.length ? rec.text : text, parts: { fix, drop }, merges: rec.merge });
     // A person dropped every part the review wanted fixed: the rule below decides what is left.
-    if (!rec.fix.length || fix.length) {
-      const out: Recommendation = { text: "", parts: { fix, drop }, merges: rec.merge, ...(fix.length || rec.merge ? {} : { again: "review" as const }) };
-      return { ...out, text: rec.text && fix.length === rec.fix.length ? rec.text : textFor({ fix, merges: rec.merge, ...(out.again ? { again: out.again } : {}) }) };
-    }
+    if (some(fix)) return said(textFor({ fix, merges: rec.merge }));
+    if (!rec.fix.length && rec.merge) return said(textFor({ fix, merges: true }));
   }
   const fix = planned(plan);
-  if (review?.verdict === "close") return { text: textFor({ fix: [], merges: false, close: true }), parts: { fix: [], drop }, merges: false, close: true };
-  if (review && (review.verdict === "hold" || !review.sure) && !fix.length) {
-    return { text: textFor({ fix: [], merges: false, again: "review" }), parts: { fix: [], drop }, merges: false, again: "review" };
-  }
+  if (review?.verdict === "close") return { text: textFor({ close: true }), parts: { fix: [], drop }, merges: false, close: true };
+  if (review?.verdict === "hold" && !fix.length) return held(review.finding ?? null, review.blockedBy ?? [], review.hold, drop);
+  // A take that leaves a decision to a person, with nothing to fix, asks it (afterSteps withDecision); a yes merges it.
   return { text: textFor({ fix, merges: true }), parts: { fix, drop }, merges: true };
+}
+
+/**
+ * A hold that plans no fix, where the review gave no recommendation of its own. One that waits for the other items it names goes to the
+ * backlog: nothing of the PR's own can settle it, and once none of them blocks any more the question closes and the PR is reviewed again. Otherwise its author finishes it: a hold the review classed as blocking the merge
+ * (`hold`: a regression, the PR not doing what it says, security, data loss) asks the author at once; one that blocks nothing an
+ * approval would merge may be a question of scope, and one with no class says neither, so a person answers first. A bare fix makes the fix-up build what the review found (withFinding).
+ */
+function held(finding: string | null, blockedBy: readonly string[], hold: Blocking | null | undefined, drop: number[]): Recommendation {
+  const said = finding?.trim() ? asSentence(clipText(finding.trim(), FINDING_CHARS)) : null;
+  const holds = (then: string) => (said ? t("The review holds it: {finding} {then}", { finding: said, then }) : t("The review holds it. {then}", { then }));
+  if (blockedBy.length) {
+    return { text: holds(t("It waits for {items}. Put it in the backlog.", { items: listText(blockedBy.map((r) => `\`${r}\``)) })), parts: { fix: [], drop }, merges: false, backlog: true, cause: { code: "blocked-by", items: [...blockedBy] } };
+  }
+  // Only a hold the review classed as blocking asks at once; one stored before reviews classed holds (no class) asks a person first.
+  return { text: holds(textFor({ author: true })), parts: { fix: [], drop }, merges: false, author: hold != null && hold.class !== null ? "ask" : "scope" };
 }
 
 /** Characters of a review's finding a bare fix hands the fix-up (the instructions take at most INSTRUCTIONS_MAX). */
@@ -136,32 +231,29 @@ function withFinding(rec: Recommendation, finding: string | null): Recommendatio
   return text && !rec.parts.fix.length && !rec.close ? { ...rec, finding: clipText(text, FINDING_FIX_CHARS) } : rec;
 }
 
+/**
+ * A recommendation to ask the author, where AutoCraft does not ask them (`why`, effects.ts authorUnaskable): a yes puts the item in the
+ * backlog, and the sentence keeps what the review found.
+ */
+export function withoutAuthor(rec: Recommendation, why: string, finding: string | null): Recommendation {
+  const said = finding?.trim() ? asSentence(clipText(finding.trim(), FINDING_CHARS)) : null;
+  const then = t("AutoCraft does not ask the author, since {why}. Put it in the backlog.", { why });
+  return { text: said ? t("The review found: {finding} {then}", { finding: said, then }) : then, parts: { fix: [], drop: rec.parts.drop }, merges: false, backlog: true };
+}
+
 /** A question that takes the place of one the author pushed past. */
 export const afterPush = (rec: Recommendation): Recommendation => ({ ...rec, text: t("The author pushed commits after the last question. {text}", { text: rec.text }) });
 
 /**
- * What an item stopped at a blocker comes back with. A yes resumes the plan with the merge still approved:
+ * What an item approved for merge stopped at a blocker comes back with. A yes resumes the plan with the merge still approved:
  * - a failing step runs again (the fix-up of the planned parts, a new review for a failing CI fix; a stuck implementation comes back through question.ts);
- * - findings of the pre-merge review (`params.premerge`: their plan parts) are fixed first, never merged as they are;
- * - a major finding or a change outside the purpose takes the review's own recommendation when it gave one;
  * - the author's commits that the review round found beyond what was approved are kept; where the round had no review, they are reviewed;
  * - for the rest, what the blocker was about is accepted as it is.
  */
-export function atBlocker(found: Found, review: ReviewView | null, plan: readonly PlanPart[], mergeEntry = false): Recommendation {
+export function atBlocker(found: Found, _review: ReviewView | null, plan: readonly PlanPart[], mergeEntry = false): Recommendation {
   const drop = droppedOf(plan);
   const go = (text: string, extra: Partial<Recommendation> = {}): Recommendation => ({ text, parts: { fix: [], drop }, merges: true, ...extra });
   const p = found.params;
-  const premerge = (p.premerge as number[] | undefined) ?? null;
-  if (premerge) {
-    if (premerge.length) {
-      // A finding that blocks the merge is overruled by dropping it: the merge then goes on with green CI and no new pre-merge review.
-      const blocking = premerge.filter((n) => plan.find((x) => x.n === n)?.major);
-      const fix = t("Fix the pre-merge review's findings {parts}, then merge.", { parts: listText(premerge) });
-      const overrule = blocking.length ? ` ${t("To overrule them instead, write drop {parts}: the merge then goes on once CI is green.", { parts: listText(blocking) })}` : "";
-      return { text: `${fix}${overrule}`, parts: { fix: premerge, drop }, merges: true };
-    }
-    return go(t("Review it again, then merge."), { again: "review" });
-  }
   switch (found.blocker) {
     case "author-commits": {
       // The day's review rounds of the author's commits are used up (advance.ts): a yes reviews the new ones too.
@@ -178,47 +270,28 @@ export function atBlocker(found: Found, review: ReviewView | null, plan: readonl
       return go(t("Review the new commits, then merge."), { newCommits: true, ...(mergeEntry ? { again: "review" } : {}) });
     }
     case "failed-twice": {
+      // Jobs of the step that failed in a row at this commit, before they recorded a try: a yes goes on, and the step runs again.
+      if (typeof p.lane === "string") return go(t("Its {step} failed {n} times in a row at this commit. Run it again, then merge.", { step: String(p.step), n: Number(p.count ?? 0) }), { goes: "on" });
       if (p.step === "fix-up") {
-        const fix = planned(plan);
-        return fix.length ? { text: t("Try the fix-up of {parts} again, then merge.", { parts: listText(fix) }), parts: { fix, drop }, merges: true } : go(t("Try the fix-up again, then merge."), { again: "fixup" });
+        // Minor parts are filed as follow-ups on an approved PR, never fixed (ask.ts withoutFixes).
+        const fix = planned(plan).filter((n) => !plan.find((x) => x.n === n)?.minor);
+        const why = typeof p.reason === "string" && p.reason ? `${asSentence(clipText(p.reason, FINDING_CHARS))} ` : "";
+        return fix.length ? { text: `${why}${t("Try the fix-up of {parts} again, then merge.", { parts: listText(fix) })}`, parts: { fix, drop }, merges: true } : go(`${why}${t("Try the fix-up again, then merge.")}`, { again: "fixup" });
+      }
+      // A failure that still looks transient after the reruns is nothing a review changes: a person fixes it, and CI passing closes the question.
+      if (p.step === "CI fix" && p.last === CIFIX_INFRA_AGAIN_REASON) {
+        return go(`${ciFixFailed({ ...p, last: null })} ${t("It still looks like an infrastructure error (a lost runner, a network or runner error) after AutoCraft reran the failed jobs twice. Fix it on the pull request's branch or on GitHub; AutoCraft goes on once CI passes.")}`, { goes: "look", cause: { code: "red-ci" } });
       }
       const again = t("Review it again with the failing checks, then merge.");
       return go(p.step === "CI fix" ? `${ciFixFailed(p)} ${again}` : again, { again: "review" });
     }
-    // The fix-up a leg stopped at pushed nothing.
-    case "beyond-agreed": return go(t("Keep the changes to {files}, then merge.", { files: listText((p.files as string[] | undefined) ?? []) }));
-    case "outside-purpose":
-    case "major-finding": {
-      if (review?.rec) return afterSteps(review, plan);
-      const fix = planned(plan).filter((n) => plan.find((x) => x.n === n)?.major);
-      if (fix.length) return { text: fixText(fix, true), parts: { fix, drop }, merges: true };
-      if (found.blocker === "outside-purpose") return go(t("Keep the {lines} lines outside the purpose, then merge.", { lines: Number(p.lines ?? 0) }));
-      // A review that says hold or close and recommends nothing never said to merge: the question says what it found and offers only what it says.
-      const verdict = review?.verdict ?? p.verdict;
-      if (verdict === "hold" || verdict === "close") return holdOrClose(verdict, review?.finding ?? null, drop);
-      return go(t("Merge it as it is."));
-    }
     case "other": {
-      if (p.limit === "pushes") return go(limitText(p));
       // The review of the author's new commits failed for good: a yes asks for it again.
       if (p.round === "review-failed") return go(t("Review the author's new commits again, then merge."), { newCommits: true, again: "review" });
       return afterStop(String(p.reason ?? ""), go);
     }
   }
 }
-
-/** What our steps did on the approved PR, as `blockers.ts` limits stop it (`params.limit`), and what a yes lets them do. */
-function limitText(p: Record<string, unknown>): string {
-  const step = PUSH_STEP[p.step as HeldPush]?.() ?? t("the next fix");
-  return t("AutoCraft pushed {count} changes to this pull request since it was approved, and stops before the next one, {step}. Yes lets it go on: {step} runs, and AutoCraft may push up to {limit} more changes before it asks again.", { count: Number(p.count ?? 0), step, limit: PUSHES_PER_APPROVAL });
-}
-
-const PUSH_STEP: Record<HeldPush, () => string> = {
-  fixup: () => t("the fix-up of the review's fixes"),
-  premerge: () => t("the fix-up of the pre-merge review's findings"),
-  cifix: () => t("the CI fix"),
-  conflict: () => t("the merge of its base branch"),
-};
 
 /** What a CI fix that failed twice says: the failing checks (`params.failing`) and its last try (`params.last`), where the blocker names them. */
 function ciFixFailed(p: Record<string, unknown>): string {
@@ -228,24 +301,14 @@ function ciFixFailed(p: Record<string, unknown>): string {
   return last ? `${what} ${t("Its last try: {reason}", { reason: last })}` : what;
 }
 
-/** The question of a review that says hold or close with no recommendation of its own: its finding, then a new review (hold) or the close. */
-function holdOrClose(verdict: "hold" | "close", finding: string | null, drop: number[]): Recommendation {
-  const said = finding ? clipText(finding, FINDING_CHARS) : null;
-  const found = verdict === "hold"
-    ? said ? t("The review says to hold it: {finding}", { finding: asSentence(said) }) : t("The review says to hold it and recommends nothing.")
-    : said ? t("The review says to close it: {finding}", { finding: asSentence(said) }) : t("The review says to close it.");
-  if (verdict === "close") return { text: `${found} ${textFor({ fix: [], merges: false, close: true })}`, parts: { fix: [], drop }, merges: false, close: true };
-  return withFinding({ text: `${found} ${textFor({ fix: [], merges: false, again: "review" })}`, parts: { fix: [], drop }, merges: false, again: "review" }, finding);
-}
-
 const afterStop = (reason: string, go: (text: string) => Recommendation): Recommendation =>
   go(reason ? t("Go on with the merge after this stop: {reason}", { reason: asSentence(reason) }) : t("Go on with the merge."));
 
 /** The merge rule's reasons (core/decide.ts queueEntry) as a person reads them; a reason of its own wording is shown as it is. */
 const RULE_REASONS: readonly (readonly [(r: string) => boolean, () => string])[] = [
-  [(r) => r === UNSURE_REASON, () => t("the review is unsure")],
+  [(r) => r === UNSURE_REASON, () => t("the review leaves a decision to a person")],
   [(r) => r === PREMERGE_DEFECT_REASON, () => t("the pre-merge review found a defect")],
-  [(r) => r === PREMERGE_UNSURE_REASON, () => t("the pre-merge review could not verify a claim of the description")],
+  [(r) => r === PREMERGE_UNSURE_REASON, () => t("the pre-merge review leaves a decision to a person")],
   [(r) => r === PREMERGE_FAILED_REASON, () => t("the pre-merge review failed")],
   [(r) => r.startsWith("conflicts with "), () => t("it goes against an earlier statement of the owners")],
   [(r) => r.startsWith("verification failed") || r.startsWith("verification errored"), () => t("verification failed")],

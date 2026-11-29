@@ -26,8 +26,8 @@ const row = (tokenId: number, login: string, o: Partial<RunnerRow> = {}): Runner
 });
 const view = (runners: RunnerRow[], settings: Record<string, Partial<UserSettings>> = {}): RemoteView => ({
   now: NOW, accepted: ACCEPTED, snapshot: {
-    at: NOW, runners, cooled: new Map(), denied: new Set(), leasedByLogin: new Map(), started: { live: [], prs: [], merged: [] },
-    settings: new Map(Object.entries(settings).map(([l, s]) => [l as never, { reserve: { fiveHour: 20, weekly: 20 }, repos: [], maxCalls: null, interactiveSlots: null, manualOnly: false, skipTasks: [], taskItems: "all", runnerPrivate: false, ...s }])),
+    at: NOW, runners, cooled: new Map(), denied: new Set(), leasedByLogin: new Map(), started: { live: [], prs: [], merged: [], mainfix: [] },
+    settings: new Map(Object.entries(settings).map(([l, s]) => [l as never, { reserve: { fiveHour: 20, weekly: 20 }, repos: [], maxCalls: null, interactiveSlots: null, manualOnly: false, skipTasks: [], taskItems: "all", runnerPrivate: false, fixRedMain: false, fixRedMainRepos: [], ...s }])),
   } satisfies RunnerSnapshot,
 });
 
@@ -99,6 +99,8 @@ test("the sweep tells the person whose started work waits for their offline or h
     // Past the hold her runner has gone quiet: one notice about her runner, though the approver has none, naming her role, and not again
     // on the next pass. The implementation bound to her says the same.
     const t1 = t0 + STARTED_HOLD_MS + STATUS_FRESH_MS + 1000;
+    // Its last report is recent enough that it still holds her work (started.ts OWNER_GONE_MS).
+    await report("ready", t0 + STARTED_HOLD_MS - 1000);
     await sweep(t1);
     await sweep(t1 + 60_000);
     assert.deepEqual(await notices(7), ["No Task Runner can take this right now (the starter's Task Runner is not connected). It starts when one is free."]);

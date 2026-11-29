@@ -19,13 +19,14 @@ import { CHECK_COLUMNS, checkCells, Size, SIZE_COLUMN } from "./checks";
 import { PENDING_STEP } from "./pendingStep";
 import { RowMenu } from "./RowMenu";
 import { usePage } from "./usePage";
+import { AuthorName } from "../../ui/molecules/AuthorName";
 
 type StepId = "verify" | "ci" | "premerge" | "ready" | "batch";
 
 /** The steps before a merge, in the order a PR passes them. */
 const STEPS: { id: StepId; label: string; hint: string; dot: string; states: QueueState[] }[] = [
   { id: "verify", label: "Verify", hint: "Build and tests run at the reviewed head", dot: "bg-c1", states: ["waiting-verify"] },
-  { id: "ci", label: "CI", hint: "Upstream CI at the head, a red default branch, or CI runs waiting for approval", dot: "bg-c2", states: ["waiting-ci", "waiting-main-ci", "ci-approval"] },
+  { id: "ci", label: "CI", hint: "Upstream CI at the head, or CI runs waiting for approval", dot: "bg-c2", states: ["waiting-ci", "ci-approval"] },
   { id: "premerge", label: "Pre-merge review", hint: "Opus reviews the head commit once more before it merges", dot: "bg-c3", states: ["waiting-premerge"] },
   { id: "ready", label: "Ready", hint: "Covered by the merge rule or approved by a maintainer; merges on the next run", dot: "bg-ok", states: ["ready", "decision-answered-merge"] },
   { id: "batch", label: "In a batch", hint: "Lands with its integration batch once the batch's checks are green", dot: "bg-accent", states: ["batch-checking", "in-batch"] },
@@ -95,9 +96,9 @@ function PrRow({ r, next }: { r: Row; next: Next }) {
         ...checkCells(r),
         size: <Size size={r.size} />,
         author: (
-          <span className="block truncate text-xs text-ink/70" title={`${r.author || "unknown"}, ${TIER[r.tier]}`}>
-            {r.author || "unknown"}
-            {r.tier === "whitelisted" && <span className="ml-1 text-2xs text-ok">●</span>}
+          <span className="block truncate text-xs text-ink/70">
+            {r.author ? <AuthorName login={r.author} /> : "unknown"}
+            {r.tier === "whitelisted" && <span role="img" aria-label={TIER[r.tier]} title={TIER[r.tier]} className="ml-1 text-2xs text-ok">●</span>}
           </span>
         ),
         added: <Added r={r} />,
@@ -138,7 +139,7 @@ function PendingRow({ r }: { r: QueuePendingRow }) {
         ),
         ...checkCells(null),
         size: r.size ? <Size size={r.size} /> : null,
-        author: <span className="block truncate text-xs text-ink/70">{r.author || "unknown"}</span>,
+        author: <span className="block truncate text-xs text-ink/70">{r.author ? <AuthorName login={r.author} /> : "unknown"}</span>,
         added: <Added r={r} />,
         actions: <RowMenu repo={r.repo} number={r.number} inBatch={false} backlog />,
       }}

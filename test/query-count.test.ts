@@ -143,7 +143,7 @@ test("the lanes of repos with the write steps on, and the queueing of a pass's p
     await addRepos(w, repos(n).slice(1));
     const k = w.db.k as unknown as Kysely<Record<string, Record<string, unknown>>>;
     await w.db.write(async () => { for (const repo of repos(n)) {
-      for (const step of ["prstatus", "labels"]) await w.db.run(k.insertInto("repo_step_approvals").values({ repo, step, by: "op", at: iso(60) }));
+      await w.db.run(k.insertInto("repo_step_approvals").values({ repo, step: "mainfix", by: "op", at: iso(60) }));
       await w.db.run(k.insertInto("settings").values({ key: `build_feature:pr-builds:${repo}`, value: "on" }));
       for (const pr of numbers(POINTS.length)) {
         await w.db.run(k.insertInto("item_stage").values({ repo, number: pr, stage: "reviewed", at: iso(90), reviewed: 1 }));
@@ -162,7 +162,9 @@ test("the lanes of repos with the write steps on, and the queueing of a pass's p
     // The steps' own request checks read per proposal (in shared waves); the rest of queueing does not.
     const steps = await loadSteps(), free = (await detectAutopilot(w.db)).proposals.filter((p) => !steps.get(p.step)!.check);
     assert.ok(free.length > 1, "several proposals, or the count below says nothing");
-    return () => applyProposals(w.db, n === 2 ? free.slice(0, 1) : free, {});
+    // The small size queues one proposal of each step, so both sizes take the same paths (a per-item job's fingerprint prune runs once per apply).
+    const onePerStep = [...new Map(free.map((p) => [p.step, p])).values()];
+    return () => applyProposals(w.db, n === 2 ? onePerStep : free, {});
   }), 2, 5);
 });
 
@@ -423,13 +425,13 @@ test("an item's pages read its history in sets", async () => {
   await expectFlat(page((w) => trace(w.db, req({}, at))), 2, 12);
 });
 
-/** `n` more repos the pipeline works, each with an approval, an optional check and an open PR. */
+/** `n` more repos that are on, each with the Fix red main approval, an optional check and an open PR. */
 const seedRepos = ({ db }: World, n: number): Promise<string[]> => db.write(async () => {
   const names = numbers(n).map((i) => `r${i}`);
   for (const r of names) {
     await db.prepare("INSERT INTO tracked_repos (name, pipeline) VALUES (?, 1)").run(r);
-    await db.prepare("INSERT INTO repos (name, visibility) VALUES (?, 'private')").run(r);
-    await db.prepare("INSERT INTO repo_step_approvals (repo, step, by, at) VALUES (?, 'labels', 'op', ?)").run(r, iso(1));
+    await db.prepare("INSERT INTO repos (name, owner, visibility) VALUES (?, 'storytold', 'private')").run(r);
+    await db.prepare("INSERT INTO repo_step_approvals (repo, step, by, at) VALUES (?, 'mainfix', 'op', ?)").run(r, iso(1));
     await db.prepare("INSERT INTO settings (key, value) VALUES (?, 'on')").run(`build_feature:implement:${r}`);
     await db.prepare("INSERT INTO items (repo, number, kind, state, title, author, created_at, updated_at) VALUES (?, 1, 'pr', 'OPEN', 't', 'dev', ?, ?)").run(r, iso(9), iso(9));
     await db.prepare("INSERT INTO pr_checks (repo, number, head_oid, overall, checks, fetched_at) VALUES (?, 1, 'h', 'success', '[{\"name\":\"build\",\"state\":\"success\"}]', ?)").run(r, iso(5));
@@ -444,7 +446,7 @@ test("the Repos page reads every repo's settings in sets", async () => {
     return async () => {
       const rows = (await allRepos(w.db, req())).filter((r) => r.name.startsWith("r"));
       assert.equal(rows.length, n);
-      assert.ok(rows.every((r) => r.labels?.approved && r.labels.skipped === 1 && !r.merging?.approved && r.seenChecks[0] === "build" && r.buildFeatures.some((f) => f.feature === "implement" && f.on)));
+      assert.ok(rows.every((r) => r.on && r.mainFixing?.approved && r.labels?.skipped === 1 && r.seenChecks[0] === "build" && r.buildFeatures.some((f) => f.feature === "implement" && f.on)));
     };
   }), 2, 20);
 });

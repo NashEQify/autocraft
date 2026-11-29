@@ -19,13 +19,19 @@ export const shownWorkflow = (history: readonly ItemWorkflow[]): ItemWorkflow | 
   return w?.state === "superseded" ? null : w;
 };
 
-/** The six blockers that bring an approved item back to a person, and `other` for a stop outside them (its reason shown as given). */
-export type Blocker = "major-finding" | "author-commits" | "failed-twice" | "beyond-agreed" | "outside-purpose" | "other";
+/** The blockers that bring an approved item back to a person, and `other` for a stop only a person can settle (its reason shown as given). */
+export type Blocker = "author-commits" | "failed-twice" | "other";
 
 export const WEIGHT_MIN = 1;
 export const WEIGHT_MAX = 10;
 export const WEIGHT_NORMAL = 5;
 export const WEIGHT_WORDS = { urgent: 10, high: 8, low: 2 } as const;
+
+/**
+ * The longest command text any surface takes, and so the longest instructions after fix: 6,000 characters, the most Discord's slash
+ * command lets a person type into one option. Every surface uses it, so the same instructions can be sent from any of them.
+ */
+export const COMMAND_TEXT_MAX = 6000;
 export type WeightWord = keyof typeof WEIGHT_WORDS;
 
 /** A finding or a separate change, numbered from 1 in the order the review listed it. */
@@ -41,6 +47,8 @@ export type PlanPart = {
   /** The question whose option the part is. */
   question?: QuestionRef;
   major?: boolean;
+  /** A review fix whose blocking class says it does not block (src/core/review-blocking.ts): on a PR approved for merge it is filed as a follow-up, not made. */
+  minor?: true;
   /** A finding of the pre-merge review: a person who drops it overrules it, and it stays dropped in the plan while it is the workflow's. */
   premerge?: true;
   /** Who dropped it from the plan. */
@@ -60,6 +68,13 @@ export type Recommendation = {
   merges: boolean;
   /** A yes closes the item (the review says close); no parts are fixed and nothing merges. */
   close?: boolean;
+  /** A yes sends the item to the backlog: it stays open with no work planned (a hold that waits for other items). */
+  backlog?: true;
+  /**
+   * The next step is the author's: AutoCraft posts the review's findings to the PR's author and waits for their push. `ask`: it does so
+   * without a question, right after the review; `scope`: the review raises a scope question, so a person answers first and a yes asks the author.
+   */
+  author?: "ask" | "scope";
   /** How a yes closes the item, where the review says (an issue review's close). */
   closeAs?: CloseReason;
   /** An issue review's recommendation other than a close (src/issuereview): a yes implements the issue, sends it to the backlog, or asks its reporter `question`. */
@@ -73,7 +88,25 @@ export type Recommendation = {
   /** A yes runs no step of its own: the work goes on in the name of the person who says it, or AutoCraft looks again at what they settled on GitHub. */
   goes?: "on" | "look";
   /** What the question is about, which may clear without an answer: the question closes then and the item goes on. `lane`: the merge itself was refused for its approver's access. */
-  cause?: { code: "actor-gone"; lane?: true } | { code: "base-off-default" | "no-ci" | "mergeable-stuck" | "ci-approval-failed" | "red-ci" };
+  cause?: { code: "actor-gone"; lane?: true } | { code: "base-off-default" | "no-ci" | "mergeable-stuck" | "ci-approval-failed" | "ci-approval-denied" | "red-ci" }
+    /** The fix-up made nothing at the head for a hold row in `state` (too-large, cannot-push, push-denied); it clears once that row is superseded. */
+    | { code: "fix-unmade"; state: string }
+    /** The merge leg ended because the try of its fix-up request `fix` ended in `state`; it clears once that try is superseded. */
+    | { code: "leg"; fix: number; state: string }
+    /** The plan's wait `wait` asked it; it clears once the plan of the item, with the question closed, no longer stops at that wait. */
+    | { code: "wait"; wait: string }
+    /** The merge was refused for a reason nothing changed since; it clears once something did, and the merge is tried again. */
+    | { code: "merge-refused" }
+    /** The PR conflicts with its base branch; it clears once GitHub says it can be merged. */
+    | { code: "conflict" }
+    /** The review holds it for the open items `items` (`repo#number`); it clears once none of them blocks any more. */
+    | { code: "blocked-by"; items: string[] }
+    /** The day's review rounds of the author's commits are used up; it clears at `until`, the next 00:00 UTC. */
+    | { code: "daily-cap"; until: string }
+    /** Jobs of the lane step `lane` failed in a row at `head`; it clears once a job of that step runs through there, or the PR has a new head. */
+    | { code: "lane-failed"; lane: string; head: string }
+    /** The head's review is a hold made without a model call, as the PR is over the diff size cap; it clears once that hold is gone (a raised cap, src/review/too-large.ts, or Review again). */
+    | { code: "too-large" };
   /** The review failed for good at this head: the word merge starts the PR at the merge queue, without it. Not past what an earlier review there asks: its planned parts, or its verdict. */
   skipsReview?: { parts: number[]; verdict?: "hold" | "close" };
   /** A yes answers this question of the implementation with this option, as the person (a stuck implementation's Try again). */
@@ -84,6 +117,11 @@ export type Recommendation = {
   finding?: string;
   /** The pre-merge review failed for good at the head: a yes gives it one more try there, the word merge goes on without it. */
   retriesPremerge?: true;
+  /**
+   * The fix-up tries are used up on a finding that stops the merge: a yes makes the fix again, told `instruction` (what the review or check
+   * found) besides its parts; the word merge merges it as it is, past the pre-merge parts it would fix.
+   */
+  triedFix?: { instruction?: { text: string; review?: true } };
 };
 
 /** A question an implementation attempt asked: the attempt and the round that asked it (answers are recorded on that attempt). */
@@ -117,8 +155,31 @@ export const asksForApprover = (wf: Pick<ItemWorkflow, "state" | "blockerParams"
 export const openRecommendation = (wf: Pick<ItemWorkflow, "state" | "rec"> | null): Recommendation | null =>
   (wf && (ASKING_STATES as readonly WorkflowState[]).includes(wf.state) ? wf.rec : null);
 
+/**
+ * A PR's workflow that waits for its author (state `waiting`, kept in `blockerParams.author`): the comment AutoCraft posts to them, at the
+ * head it was asked at. Their push ends the wait; nothing else of AutoCraft's runs on the item meanwhile. `by`: who asked; `auto`: the
+ * review's recommendation asked, with nobody's question first.
+ */
+/**
+ * `posted`: the comment is on GitHub. `unsent`: why AutoCraft has not posted it yet, while that clears by itself (the pipeline is off,
+ * GitHub has not answered on access); it posts once it does.
+ */
+export type AuthorAsk = { login: string | null; head: string; text: string; line: string; by: string; at: string; auto?: true; posted?: true; unsent?: string };
+
+/** The author ask of a workflow that waits for its PR's author; null for any other. */
+export const authorAsk = (wf: Pick<ItemWorkflow, "kind" | "state" | "blockerParams"> | null): AuthorAsk | null => {
+  const a = wf?.kind === "pr" && wf.state === "waiting" ? (wf.blockerParams?.author as AuthorAsk | undefined) : undefined;
+  return a && typeof a.head === "string" && typeof a.text === "string" ? a : null;
+};
+
 /** What the held workflow goes back to. */
 export const heldWork = (wf: Pick<ItemWorkflow, "blockerParams">): HeldWork => (wf.blockerParams?.held ?? {}) as HeldWork;
+
+/**
+ * `at`: when the last of `waits` closed its question by itself; `last.at`: the time of the last question of its chain that was delivered
+ * (src/workflow/quiet.ts questionAt), so the question that comes back for the same cause within a day of it pings nobody again.
+ */
+export type ClosedWaits = { head: string; waits: string[]; at?: string; last?: { at: string } };
 
 export type ItemWorkflow = {
   id: number;
@@ -142,6 +203,10 @@ export type ItemWorkflow = {
   stoppedAt: string | null;
   /** A row the automatic merge rule started: the person whose answer last ran on it. Its questions go to them (asked.ts). */
   takenBy: string | null;
+  /** The plan waits whose questions closed by themselves at `head`: one that comes back there does not close by itself again for a while (src/workflow/advance.ts closedUntil). */
+  closedWaits: ClosedWaits | null;
+  /** A PR's: the head a person last started, approved, answered or commanded it at; a review that accepts an author's commits does not move it. Null for a row only the automatic merge rule started, and for rows written before it was kept (`baseHead` stands in for a person's). */
+  personHead: string | null;
   blocker: Blocker | null;
   blockerParams: Record<string, unknown> | null;
   rec: Recommendation | null;
@@ -170,9 +235,16 @@ export type CloseReason = { as: "completed" | "not-planned" } | { as: "duplicate
 /** One command word with its arguments, as the parser understood it. */
 export type CommandPart =
   | { word: "review" | "fix-up" | "implement" | "merge" | "backlog" | "hold" | "resume" | "take" | "release" | "autorepin"; args?: string }
+  /** `args`: the person's own words for the author, as written. */
+  | { word: "ask-author"; args?: string }
   | { word: "close"; reason?: CloseReason }
-  | { word: "drop" | "fix"; part: number | string; /** A fix's words as written, which the fix-up carries out when they name no part of the plan. */ text?: string }
-  | { word: "weight"; weight: number };
+  | {
+    word: "drop" | "fix"; part: number | string; /** A fix's words as written, which the fix-up carries out when they name no part of the plan. */ text?: string;
+    /** The words followed an entry word's colon (`merge: X`): that word says how the work starts, not where it ends. */ colon?: true;
+  }
+  | { word: "weight"; weight: number }
+  /** "don't merge", "review only", "hold after": beside instructions, the work comes back to the person instead of merging. */
+  | { word: "no-merge" };
 
 /**
  * `items` is the list after a colon; empty means the item the text was written on. `understood` is the canonical text of what was
@@ -181,7 +253,14 @@ export type CommandPart =
 export type Parsed =
   | { kind: "yes"; items?: ItemRef[]; weight?: number }
   | { kind: "commands"; items: ItemRef[]; parts: CommandPart[]; /** A yes-word stood beside the commands ("yes, merge"). */ yes?: true }
-  | { kind: "ambiguous"; understood: string; rest: string };
+  | {
+    kind: "ambiguous"; understood: string; rest: string;
+    /**
+     * Instructions that leave open whether the work ends in a merge: the fix to offer with each end, or the usage. A model reading
+     * (read.ts) may settle the end instead.
+     */
+    ends?: string;
+  };
 
 /** A registered control: a state change a panel needs that is not one of the command words. */
 export type Control = "resume-breaker" | "release-outside" | "set-automatic" | "runner-settings";

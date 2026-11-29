@@ -21,6 +21,7 @@ import { checkoutHeld } from "../src/sandbox/checkout.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import * as kx from "../src/db/kx.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "security-test-"));
@@ -38,10 +39,10 @@ let base = "";
 let close: () => Promise<void>;
 
 before(async () => {
-  await db.run(db.k.insertInto("repos").values([
+  await putRepos(db, [
     { name: "photocraft", visibility: "public", default_branch: "main", open_prs: 0, open_issues: 0 },
     { name: "secret", visibility: "private", default_branch: "main", open_prs: 0, open_issues: 0 },
-  ]));
+  ]);
   await addLogin(db, "cli", "boss", "operator", null);
   await addLogin(db, "cli", "viewer1", "viewer", null);
   await addLogin(db, "cli", "maint", "maintainer", null);

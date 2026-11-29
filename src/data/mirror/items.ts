@@ -75,15 +75,15 @@ export async function loadPrMirror(db: Db, keys: KeySource): Promise<Map<RefKey,
       .select((eb) => [
         ...qualified("i", itemCols).map((c) => eb.ref(c as "i.repo").as(`i_${c.slice(2)}`)),
         eb.ref("pc.head_oid").as("c_head_oid"), eb.ref("pc.state").as("c_state"), eb.ref("pc.is_draft").as("c_is_draft"), eb.ref("pc.overall").as("c_overall"),
-        eb.case().when("pc.overall", "=", "failure").then(eb.ref("pc.checks")).end().as("c_checks"),
-        eb.ref("pc.mergeable").as("c_mergeable"), eb.ref("pc.maintainer_can_modify").as("c_mcm"), eb.ref("pc.fetched_at").as("c_fetched_at"),
+        eb.case().when("pc.overall", "in", ["failure", "pending"]).then(eb.ref("pc.checks")).end().as("c_checks"),
+        eb.ref("pc.mergeable").as("c_mergeable"), eb.ref("pc.merge_state").as("c_merge_state"), eb.ref("pc.maintainer_can_modify").as("c_mcm"), eb.ref("pc.fetched_at").as("c_fetched_at"),
       ]), { label: "mirror.loadPrMirror" })));
   const out = new Map<RefKey, PrMirror>();
   for (const rows of parts) for (const r of rows as Record<string, any>[]) {
     const item = Object.fromEntries(itemCols.map((c) => [c, r[`i_${c}`]])) as unknown as ItemOf<"pr">;
     const checks = r.c_overall === null || r.c_overall === undefined ? null
       : { repo: item.repo, number: item.number, head_oid: r.c_head_oid, state: r.c_state, is_draft: r.c_is_draft, overall: r.c_overall, checks: r.c_checks ?? null,
-          mergeable: r.c_mergeable, maintainer_can_modify: r.c_mcm, fetched_at: r.c_fetched_at };
+          mergeable: r.c_mergeable, merge_state: r.c_merge_state ?? null, maintainer_can_modify: r.c_mcm, fetched_at: r.c_fetched_at };
     out.set(refKey(item.repo, item.number), { item, checks });
   }
   return out;
@@ -184,4 +184,13 @@ export async function loadRecentRefs(db: Db, repos: readonly string[], limit: nu
   const rows = await q.all(q.k.selectFrom("main.items as i").select(["i.repo", "i.number"]).where(kx.inList(db, "i.repo", repos))
     .orderBy("i.updated_at", "desc").orderBy("i.repo").orderBy("i.number", "desc").limit(limit), { label: "mirror.loadRecentRefs" });
   return rows.map((r) => ({ repo: r.repo, number: Number(r.number) }));
+}
+
+/** Merged PRs of `repos` whose title starts with "Revert", with their title and body, for finding which PRs they revert. 1 statement. */
+export async function loadRevertPrs(db: Db, repos: readonly string[]): Promise<{ repo: string; number: number; title: string; body: string }[]> {
+  if (!repos.length) return [];
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.items").select(["repo", "number", "title", "body"])
+    .where(kx.inList(db, "repo", [...repos])).where("kind", "=", "pr").where("state", "=", "MERGED").where("title", "like", "Revert%"));
+  return rows.map((r) => ({ repo: r.repo, number: Number(r.number), title: r.title ?? "", body: r.body ?? "" }));
 }

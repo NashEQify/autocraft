@@ -4,6 +4,7 @@ import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import { resolveKeys, type KeySource } from "../keys.ts";
+import { storedDecision, storedDoubts } from "../../review/opus-parse.ts";
 import type { HeadKey, HeadRef, HistoryRow, ReviewFinding, ReviewRow, ReviewWorkflow, RefKey, StoredReview, Verdict } from "./types.ts";
 
 export const refKey = (repo: string, number: number): RefKey => `${repo}#${number}`;
@@ -19,7 +20,7 @@ const objectOf = <T>(s: string | null | undefined): T | null => {
 export const refsOf = (s: string | null | undefined): RefKey[] => listOf<unknown>(s).filter((x): x is string => typeof x === "string");
 
 /** The `opus_reviews` columns of a `ReviewRow`, without the heavy texts. */
-const REVIEW_COLS = ["repo", "number", "head_oid", "at", "run_id", "model", "mode", "base_head", "base_ref", "verdict", "sure", "reason", "fixes", "risks", "conflicts", "blocked_by", "seen_at", "disc_hash", "workflow"] as const;
+const REVIEW_COLS = ["repo", "number", "head_oid", "at", "run_id", "model", "mode", "base_head", "base_ref", "verdict", "sure", "reason", "fixes", "risks", "conflicts", "blocked_by", "seen_at", "disc_hash", "workflow", "decision", "doubts"] as const;
 
 /** The select list of `ReviewRow` for `opus_reviews` named `alias`; `public_summary` reads as `r_public` of core/facts.ts does. */
 export function reviewSelect(db: Db, eb: kx.AnyEb, alias: string) {
@@ -40,7 +41,7 @@ export function parseReview(r: any): ReviewRow {
     verdict: r.verdict as Verdict, sure: sureOf(r.sure), reason: r.reason ?? "",
     fixes: listOf<ReviewFinding>(r.fixes), risks: listOf<string>(r.risks), conflicts: listOf<{ id: number; reason: string }>(r.conflicts),
     blocked_by: refsOf(r.blocked_by), seen_at: r.seen_at ?? null, disc_hash: r.disc_hash ?? null, public_summary: r.public_summary ?? null,
-    workflow: objectOf<ReviewWorkflow>(r.workflow),
+    workflow: objectOf<ReviewWorkflow>(r.workflow), decision: storedDecision(r.decision), doubts: storedDoubts(r.doubts),
   };
 }
 

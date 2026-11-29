@@ -4,31 +4,50 @@
 // what they write; the command core (apply.ts) writes that in one transaction with the workflow row, so no check reads state the
 // command itself creates and a refusal leaves nothing behind. Nothing here touches item_workflows.
 import { endWorkspace } from "../build/workspaces.ts";
-import { resumeStage, setPipelineFlags } from "../data/control/index.ts";
+import { resumeStage, setRepoSwitches } from "../data/control/index.ts";
 import { cancelUnopened } from "../data/implement/index.ts";
 import { releaseHeld } from "../data/intake/index.ts";
 import { loadChecks, loadItems, loadRepoCiSignals, loadRepos } from "../data/mirror/index.ts";
 import { queueIssueReviews } from "../data/issuereview/index.ts";
 import { withdrawItemCalls, withdrawUnownedItemCalls } from "../data/runners/index.ts";
-import { adoptLegs, endFixupRequests, listWorkflowLegs, listWorkflows, loadActions, loadFixupRequests, loadLegs, saveActions, type CloseAs, type Preapproval } from "../data/workflow/index.ts";
+import { adoptLegs, endFixupRequests, endParkedLegs, endParkedWorkflowLegs, listWorkflowLegs, listWorkflows, loadActions, loadFixupRequests, loadLegs, queueActions, saveActions, type CloseAs, type Preapproval } from "../data/workflow/index.ts";
+import { loadOwnLogins } from "../data/access/index.ts";
+import { loadQuiet } from "../data/security/index.ts";
+import { headRef, loadReviewsAt, type ReviewRow } from "../data/review/index.ts";
+import { authorAskComment } from "../act/templates.ts";
+import { REFERENCE_LEAK } from "../review/opus-parse.ts";
+import { clipText, firstSentence } from "../prose.ts";
 import type { Db } from "../db/index.ts";
 import type { Exec } from "../fixup/git.ts";
 import { queueLaneActions } from "../github/user-lane.ts";
 import { t } from "../i18n/index.ts";
 import { removeFromBatch } from "../merge/controls.ts";
 import { conflictAhead } from "../core/conflict-ahead.ts";
-import { PARTS_ONLY, partLine } from "../core/evidence.ts";
-import { byHand, conflictPath, type ConflictPath } from "../core/decide.ts";
+import { PARTS_ONLY, PARTS_TOO, partLine } from "../core/evidence.ts";
+import { byHand, conflictPath, fixupConflictPath, type ConflictPath } from "../core/decide.ts";
 import { loadPrFact } from "../core/facts.ts";
-import { cancelPreapproval, checkFixup, checkMergeLeg, inActiveBatch, INSTRUCTIONS_MAX, PreapprovalRefused, type CheckedStep } from "../preapproval/index.ts";
+import { cancelPreapproval, checkFixup, checkMergeLeg, inActiveBatch, INSTRUCTIONS_MAX, NotYet, PreapprovalRefused, type CheckedStep } from "../preapproval/index.ts";
 import { parseBranch, parsePrRef } from "../repin/manifest.ts";
 import { requestRepin } from "../repin/index.ts";
 import { markReviewsStale } from "../review/discussion.ts";
-import { LANE_STEPS } from "./advance.ts";
-import { RULE_STARTER, type ItemKind, type ItemWorkflow, type PlanPart, type Surface } from "./types.ts";
+import { LANE_STEPS } from "./blockers.ts";
+import { authorUnaskable } from "./unaskable.ts";
+import { actBlocked } from "../data/control/index.ts";
+import { RULE_STARTER, type AuthorAsk, type ItemKind, type ItemWorkflow, type PlanPart, type Surface } from "./types.ts";
 
-/** A legacy step refused the command; its message says why, translated (`effectText`). */
-export class EffectError extends Error {}
+/**
+ * A legacy step refused the command; its message says why, translated (`effectText`). `later`: a moment may lift it (src/preapproval NotYet).
+ * `cause`: the step failed with an error that is no refusal of it (a read or write that failed), which a later try may get past.
+ */
+export class EffectError extends Error {
+  readonly later: boolean;
+  readonly unknown: boolean;
+  constructor(message: string, later = false, cause?: unknown) {
+    super(message, cause === undefined ? undefined : { cause });
+    this.later = later;
+    this.unknown = cause !== undefined;
+  }
+}
 
 /**
  * The refusals of the legacy steps a command runs on, as translated text. The steps write English for logs and the classic pages; a
@@ -67,12 +86,14 @@ export type Ctx = { db: Db; by: string; via: Surface; at: string; item: Target; 
 
 const ref = (t: { repo: string; number: number }): string => `${t.repo}#${t.number}`;
 
-/** Turns a refusal of an existing step into an EffectError, so the item's line says why and the other items go on. */
+/** Turns what an existing step throws into an EffectError, so the item's line says why and the other items go on. Only its typed refusals are final. */
 async function step<T>(fn: () => Promise<T>): Promise<T> {
   try {
     return await fn();
   } catch (e) {
-    throw e instanceof EffectError ? e : new EffectError(effectText((e as Error).message));
+    if (e instanceof EffectError) throw e;
+    const refused = e instanceof PreapprovalRefused || e instanceof NotYet;
+    throw new EffectError(effectText((e as Error).message), e instanceof NotYet, refused ? undefined : e);
   }
 }
 
@@ -134,14 +155,17 @@ export async function start(c: Ctx, entry: ItemWorkflow["entry"], approved: bool
   const { db, by, item } = c;
   const merges = approved || entry === "merge";
   if (merges) await checkMerges(c);
+  // The instructions of an implement start are read from its started event (src/implement/start-guidance.ts).
   if (entry === "implement") return { write: nothing };
   // An issue's review is a request row the issue review step takes (src/issuereview).
   if (item.kind === "issue") return { write: (id) => queueIssueReviews(db, [{ workflowId: id, repo: item.repo, number: item.number, by, at: c.at, thenImplement: !!o.thenImplement }]) };
-  // A fix-up start with the person's words makes that fix first; its push is reviewed as any push of ours is, and carries the merge leg.
+  // A start with the person's words makes that fix first, and it carries the merge leg; the entry's steps follow at its head (a merge-queue
+  // entry owes the person's checked fix no review: src/core/evidence.ts neededReview).
   if (instruction && item.kind === "pr") {
     const had = merges ? await activeLeg(db, item) : null;
-    const f = merges ? await loadPrFact(db, item.repo, item.number) : null;
-    const path = conflictPath(f);
+    const f = await loadPrFact(db, item.repo, item.number);
+    // The person's fix-up makes the PR wanted: where the pipeline can merge the base branch in, that merge comes first.
+    const path = fixupConflictPath(f);
     if (byHand(path)) throw new EffectError(t("{ref} conflicts with its base branch, which someone has to resolve before AutoCraft can fix it.", { ref: ref(item) }));
     const fix = writeOf(await step(() => checkFixup(db, { repo: item.repo, number: item.number, by, instructions: fixInstructions([], [], instruction), merge: merges && had === null, afterBase: path !== null })));
     const leg = merges && had !== null ? await mergeLeg(c, had) : nothing;
@@ -171,7 +195,7 @@ export function fixInstructions(plan: readonly PlanPart[], fix: readonly number[
   const said = instruction ? (instruction.review ? `Fix what the latest review of this pull request found:\n${instruction.text}` : instruction.text) : null;
   if (!parts.length) return said ?? "Make the fixes the latest review of this pull request lists.";
   // A request of parts alone is one the review carries over once its check passed (src/review/carry.ts reads it with askedParts).
-  let out = said ? `${said}\n\nAlso fix these findings of the review:` : PARTS_ONLY;
+  let out = said ? `${said}\n\n${PARTS_TOO}` : PARTS_ONLY;
   for (const p of parts) {
     const line = `\n${partLine(p)}`;
     if (out.length + line.length > INSTRUCTIONS_MAX) break;
@@ -205,7 +229,9 @@ export async function again(c: Ctx, o: { again: "review" | "fixup" | null; plan:
   if (o.again === "fixup" && path !== null && f?.review?.verdict === "take-fix" && !major && !o.instruction) return { write: await mergeLeg(c, had), ...note };
   if (o.again === "fixup") {
     const merge = o.merges && had === null;
-    const fix = writeOf(await step(() => checkFixup(db, { repo: item.repo, number: item.number, by, instructions: fixInstructions(o.plan, o.fix, o.instruction ?? null), merge, afterBase: path !== null })));
+    // The fix-up makes the PR wanted, also one the review holds and nobody approved for merge: the pipeline merges the base branch in first.
+    const afterBase = path !== null || fixupConflictPath(f ?? await loadPrFact(db, item.repo, item.number)) === "merge";
+    const fix = writeOf(await step(() => checkFixup(db, { repo: item.repo, number: item.number, by, instructions: fixInstructions(o.plan, o.fix, o.instruction ?? null), merge, afterBase })));
     const leg = o.merges && !merge ? await mergeLeg(c, had) : nothing;
     return { write: async (id) => { await leg(id); await fix(id); }, ...note };
   }
@@ -236,7 +262,7 @@ export async function askFixes(c: Ctx, fixes: readonly { instructions: string; h
   if (!last) return nothing;
   const f = await loadPrFact(db, item.repo, item.number);
   const merge = merges && (await activeLeg(db, item)) === null;
-  return writeOf(await step(() => checkFixup(db, { repo: item.repo, number: item.number, by, instructions: last.instructions, merge, afterBase: conflictPath(f) !== null })));
+  return writeOf(await step(() => checkFixup(db, { repo: item.repo, number: item.number, by, instructions: last.instructions, merge, afterBase: fixupConflictPath(f) !== null })));
 }
 
 /**
@@ -259,6 +285,8 @@ export async function stopAll(c: Ctx): Promise<string[]> {
       activeLeg(db, item), loadFixupRequests(db, { open: true, refs: one, anyMaker: true }), inActiveBatch(db, item.repo, item.number),
     ]));
     if (active !== null && !(batched && c.keepBatch)) await attempt(() => endLeg(c, item));
+    // A leg parked at a blocker carries the approval only while the work goes on.
+    await attempt(() => endParkedLegs(db, one, by, `cancelled by ${by}`, "person"));
     await endFixupRequests(db, requests.filter((r) => r.state === "queued").map((r) => ({ id: r.id, reason: why })));
     if (batched && !c.keepBatch && await inActiveBatch(db, item.repo, item.number)) await attempt(() => removeFromBatch(db, by, item.repo, item.number, c.exec));
   } else {
@@ -271,6 +299,7 @@ export async function stopAll(c: Ctx): Promise<string[]> {
     for (const p of await listWorkflowLegs(db, [c.workflowId])) {
       await attempt(() => endLeg(c, p));
     }
+    await attempt(() => endParkedWorkflowLegs(db, [c.workflowId!], by, `cancelled by ${by}`, "person"));
   }
   await withdrawItemCalls(db, ref(item), why);
   return failed;
@@ -295,10 +324,10 @@ export async function endLeg(c: Ctx, pr: { repo: string; number: number }): Prom
   }
 }
 
-/** Takes back the closes of the item, and those its workflow made of other items, that are still to be made: queued, or waiting for their person's sign-in or access. */
+/** Takes back the closes and the comment to the author of the item, and those its workflow made of other items, that are still to be made: queued, or waiting for their person's sign-in or access. */
 export async function stopCloses(c: Ctx): Promise<void> {
   const open = ["pending", "waiting-token", "waiting-permission"] as const;
-  const of = { kinds: ["close", "comment-close"], states: open } as const;
+  const of = { kinds: ["close", "comment-close", "ask-author"], states: open } as const;
   const maps = await c.db.together(() => Promise.all([
     loadActions(c.db, { refs: [{ repo: c.item.repo, number: c.item.number }], ...of }), ...(c.workflowId === undefined ? [] : [loadActions(c.db, { workflowIds: [c.workflowId], ...of })]),
   ]));
@@ -314,6 +343,60 @@ export async function stopCloses(c: Ctx): Promise<void> {
 export async function queueClose(c: Ctx, workflowId: number, item: Target, closeAs: CloseAs | null = null): Promise<void> {
   const { db, by, at } = c;
   await queueLaneActions(db, [{ workflowId, repo: item.repo, number: item.number, kind: "comment-close", by, head: item.kind === "pr" ? item.head : null, at, closeAs }]);
+}
+
+// ---- the author's turn ---------------------------------------------------------------------------------------------------
+
+/** Characters of the one line the item's status shows for an author ask. */
+const ASK_LINE_CHARS = 160;
+
+/** Why AutoCraft does not ask the author of the PR (authorUnaskable), read from the mirror; null when it may. */
+export async function authorUnaskableOf(db: Db, pr: { repo: string; number: number }): Promise<string | null> {
+  const [items, quiet, own] = await db.together(() => Promise.all([loadItems(db, [pr], "pr"), loadQuiet(db, [`${pr.repo}#${pr.number}`]), loadOwnLogins(db)]));
+  const i = items.get(`${pr.repo}#${pr.number}`);
+  return authorUnaskable({ login: i?.author, type: i?.author_type, quiet: quiet.size > 0, own });
+}
+
+/**
+ * What AutoCraft asks a PR's author (`login`) for, at `head`: the comment, built from the review of that head (its public summary, and its
+ * fixes nobody dropped from `plan`, by title and file) and the person's own `words`, and the line the status shows. Text that points at
+ * the private reference is left out; the rest of the review's text is what passed its reply checks when it was parsed
+ * (review/opus-parse.ts publicTexts), so no model call is needed here. `conflict`: the base branch the PR conflicts with, which the
+ * comment asks the author to merge in or rebase on. `auto`: the review's recommendation asks, with no person's question first.
+ */
+export function authorAskFor(o: { login: string | null; head: string; review: ReviewRow | null; plan: readonly PlanPart[]; words: string | null; by: string; at: string; conflict?: string | null; auto?: boolean; unsent?: string | null }): AuthorAsk {
+  const dropped = new Set(o.plan.filter((p) => p.state === "dropped").map((p) => p.title.toLowerCase()));
+  const clean = (x: string | null | undefined): string | null => (x?.trim() && !REFERENCE_LEAK.test(x) ? x.trim() : null);
+  const summary = clean(o.review?.public_summary);
+  const fixes = (o.review?.fixes ?? []).flatMap((f) => (f.title && clean(f.title) && !dropped.has(f.title.toLowerCase()) ? [{ title: f.title, file: REFERENCE_LEAK.test(f.file) ? "" : f.file }] : []));
+  const words = o.words?.trim() || null;
+  const text = authorAskComment({ login: o.login, summary, fixes, words, from: words && !o.auto ? o.by : null, conflict: o.conflict ?? null });
+  const line = clipText(firstSentence(words ?? summary ?? fixes[0]?.title ?? t("finish the pull request")).replace(/\s+/g, " "), ASK_LINE_CHARS);
+  return { login: o.login, head: o.head, text, line, by: o.by, at: o.at, ...(o.auto ? { auto: true as const } : {}), ...(o.unsent ? { unsent: o.unsent } : {}) };
+}
+
+/** The author ask a person's command makes on the PR `c.item` at its head: its author and its review there are read. */
+export async function authorAskOf(c: Ctx, words: string | null, plan: readonly PlanPart[]): Promise<AuthorAsk> {
+  const { db, item } = c;
+  if (item.kind !== "pr") throw new EffectError(t("ask author is for pull requests."));
+  if (!item.head) throw new EffectError(t("AutoCraft has not read the head commit of {ref} yet.", { ref: `${item.repo}#${item.number}` }));
+  const ref = `${item.repo}#${item.number}`;
+  const [items, reviews, quiet, own] = await db.together(() => Promise.all([
+    loadItems(db, [{ repo: item.repo, number: item.number }], "pr"), loadReviewsAt(db, [{ repo: item.repo, number: item.number, head: item.head! }]), loadQuiet(db, [ref]), loadOwnLogins(db),
+  ]));
+  const i = items.get(ref);
+  const no = authorUnaskable({ login: i?.author, type: i?.author_type, quiet: quiet.size > 0, own });
+  if (no) throw new EffectError(t("AutoCraft does not ask the author of {ref}: {why}.", { ref, why: no }));
+  const conflict = i?.mergeable === "CONFLICTING" ? i.base_ref : null;
+  return authorAskFor({ login: i?.author ?? null, head: item.head, review: reviews.get(headRef(item.repo, item.number, item.head)) ?? null, plan, words, by: c.by, at: c.at, conflict, unsent: await actBlocked(db, item.repo) });
+}
+
+/**
+ * Queues the comment of the workflow's author ask: the act step posts it as the app (src/act), once, while the workflow still waits for
+ * the author at that head. A new ask of the same workflow takes the place of the one before.
+ */
+export async function queueAuthorAsk(db: Db, workflowId: number, pr: { repo: string; number: number }, ask: AuthorAsk): Promise<void> {
+  await queueActions(db, [{ workflowId, repo: pr.repo, number: pr.number, kind: "ask-author", by: ask.by, head: ask.head, at: ask.at }]);
 }
 
 // ---- autorepin -----------------------------------------------------------------------------------------------------------
@@ -336,5 +419,5 @@ export async function autorepin(c: Ctx, args: string, githubId: number | null): 
 
 export const releaseHeldItem = async (c: Ctx): Promise<void> => { await step(() => releaseHeld(c.db, c.by, [{ repo: c.item.repo, number: c.item.number }])); };
 export const resumeBreaker = (db: Db, by: string, key: string): Promise<void> => step(() => resumeStage(db, key, by));
-/** The repo's Automatic switch: whether AutoCraft works its items without a person picking them (the per-repo Pipeline switch). */
-export const setAutomatic = async (db: Db, by: string, repo: string, on: boolean): Promise<boolean> => (await step(() => setPipelineFlags(db, [{ repo, on }], by))).changed.length > 0;
+/** The repo's switch: whether AutoCraft does automatic work there, on items nobody started; what people start runs either way. */
+export const setAutomatic = async (db: Db, by: string, repo: string, on: boolean): Promise<boolean> => (await step(() => setRepoSwitches(db, [{ repo, on }], by))).changed.length > 0;

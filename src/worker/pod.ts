@@ -16,12 +16,12 @@
 //                 admits a new pod's IP a few seconds after the pod starts, and until then connections are refused
 //   warm-copy     fills a build pod's target from its node's warm version (src/worker/warm-copy.ts)
 // Warm phases read AUTOCRAFT_WARM_* (warmOptions below). The store layout is in src/warm/store-client.ts.
-import type { KeyObject } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, type KeyObject } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { isAbsolute, join, relative } from "node:path";
 import type { PodTask } from "../build/tasks.ts";
-import { BadBlobError, clearDir, DEFAULT_EXCLUDES, loadEd25519, removeCargoLocks, WARM_BASE_MARK, type Roots } from "../warm/manifest.ts";
+import { BadBlobError, clearDir, decodeManifest, DEFAULT_EXCLUDES, loadEd25519, parseLatest, removeCargoLocks, verifyLatest, WARM_BASE_MARK, type ManifestHeader, type Previous, type Roots } from "../warm/manifest.ts";
 import { WarmStore } from "../warm/store-client.ts";
 import { markBuildStart, readBuildStart, trimTarget } from "../warm/trim.ts";
 import { readToolchain, toolchainRefusal, type BuiltWith } from "../warm/toolchain.ts";
@@ -32,7 +32,7 @@ import { collectArtifacts, contentTypeOf } from "./executor.ts";
 import { resolveGate } from "./gate.ts";
 import { applyPatch } from "./patch.ts";
 import { downloadAndExtract } from "./tarball.ts";
-import { cargoLockOf, warmCopyPhase, writeChanged } from "./warm-copy.ts";
+import { cargoLockOf, probeReflink, setExtMtimes, setMtimes, warmCopyPhase, writeChanged } from "./warm-copy.ts";
 
 const MAX_SOURCE_BYTES = 300 * 1024 * 1024;
 /** Kubernetes keeps at most 4096 bytes of a termination message. */
@@ -206,7 +206,8 @@ export async function mirrorWaitPhase(e: PodEnv, address: string | undefined, po
  *   SIGNING_KEY      private key PEM file (publish)
  *   TARGET, CARGO_HOME  the dirs to fill or publish; restore skips one that is unset. Publish them at the paths the
  *                    build used: the manifest records them, and cargo's fingerprints only match at the same paths.
- *   CHECKOUT, IMAGE, ENV_HASH  recorded in the manifest header
+ *   CHECKOUT, IMAGE, ENV_HASH  recorded in the manifest header; on a restore, ENV_HASH (the producer's CI env) decides
+ *                    whether the gate's checkouts get old mtimes (restoredMtimes)
  *   TOOLCHAIN_DIR    where the pod's toolchain-id container wrote `rustc -vV` and the image's toolchain file
  *                    (src/warm/toolchain.ts): publish records them, restore matches versions on them
  *   REPO, COMMIT     default to the task file's repo and head
@@ -217,6 +218,7 @@ export async function mirrorWaitPhase(e: PodEnv, address: string | undefined, po
  *   IMAGE            on a restore: a version built with another toolchain image is a cold start, unless its rustc and
  *                    toolchain key match TOOLCHAIN_DIR's
  *   GC_KEEP (3), GC_MIN_AGE_HOURS (24, publish uses it too), GC_CAP_GB (150)
+ *   SOURCE           on a restore: the key's dir in the node's warm store (read-only); files it holds are copied, not fetched
  * A configuration error fails every phase (exit 1); only store and content problems make warm-restore a cold start.
  */
 function warmOptions(env: NodeJS.ProcessEnv, e: PodEnv) {
@@ -285,7 +287,13 @@ async function restorePhase(e: PodEnv, env: NodeJS.ProcessEnv): Promise<number> 
   const verifyKeys = w.verifyKeys();
   const store = w.store(false);
   const dirs = Object.values(roots).filter((d): d is string => d !== undefined);
-  const out = (o: object) => writeFileSync(e.message, JSON.stringify(o).slice(0, MESSAGE_MAX));
+  // The node's own copy (its warm store, mounted read-only when the runner found its volume): files it holds are copied
+  // from it, by reflink where the file system has one, and only the rest are fetched.
+  const source = w.v("SOURCE");
+  const node = source ? nodeVersion(source, key, verifyKeys) : null;
+  if (node && "why" in node) e.log(`warm restore: the node's copy of ${key} is not used (${node.why}); every file is fetched`);
+  const reflink = source ? probeReflink(join(source, "current", "latest.json"), e.work) : null;
+  const out = (o: object) => writeFileSync(e.message, JSON.stringify(reflink === null ? o : { reflink, ...o }).slice(0, MESSAGE_MAX));
   const cold = (summary: string, badBlobs: string[] = []) => {
     e.log(`${summary}; cold start`);
     const badFile = w.v("BAD_BLOBS_FILE");
@@ -342,7 +350,7 @@ async function restorePhase(e: PodEnv, env: NodeJS.ProcessEnv): Promise<number> 
       out({ ok: true, warm: null, badBlobs: [], summary });
       return 0;
     }
-    const r = await store.restore(key, roots, verifyKeys);
+    const r = await store.restore(key, roots, verifyKeys, node && "previous" in node ? node.previous : undefined);
     if (!r) return cold(`warm restore: the store has no version of ${key}`);
     const refused = image ? toolchainRefusal({ image: r.manifest.header.image, rustc: r.manifest.header.rustc, toolchain: r.manifest.header.toolchain ?? null }, now) : null;
     if (refused) {
@@ -353,8 +361,10 @@ async function restorePhase(e: PodEnv, env: NodeJS.ProcessEnv): Promise<number> 
     await dropLocks();
     writeMark();
     const s = r.stats;
-    const summary = `warm restore: ${key}@${r.latest.commit.slice(0, 12)}, ${s.files} files (${(s.bytes / 1024 ** 3).toFixed(2)} GB), ${s.fetched} fetched, ${s.linked + s.copied} linked or copied, in ${((Date.now() - t0) / 1000).toFixed(1)} s`;
+    const summary = `warm restore: ${key}@${r.latest.commit.slice(0, 12)}, ${s.files} files (${(s.bytes / 1024 ** 3).toFixed(2)} GB), ${s.fetched} fetched, ${s.cloned ? `${s.cloned} copied from the node's copy, ` : ""}${s.linked + s.copied} linked or copied, in ${((Date.now() - t0) / 1000).toFixed(1)} s`;
     e.log(summary);
+    const envHash = w.v("ENV_HASH");
+    if (envHash !== undefined) e.log(`warm restore: ${restoredMtimes(e.work, r.latest.commit, r.manifest.header, envHash)}`);
     out({ ok: true, warm: { key, commit: r.latest.commit, stored: r.latest.stored, image: r.manifest.header.image, envHash: r.manifest.header.envHash, files: s.files, bytes: s.bytes, fetched: s.fetched, fetchedBytes: s.fetchedBytes }, summary });
     return 0;
   } catch (err) {
@@ -368,6 +378,41 @@ async function restorePhase(e: PodEnv, env: NodeJS.ProcessEnv): Promise<number> 
       return 1;
     }
     return cold(`warm restore failed: ${(err as Error).message}`, err instanceof BadBlobError ? [err.sha256] : []);
+  }
+}
+
+/** The node's current version of `key` under `source` (its warm store), verified as warm-copy verifies it, as a previous tree to copy from. */
+function nodeVersion(source: string, key: string, keys: KeyObject[]): { previous: Previous } | { why: string } {
+  try {
+    const gen = readlinkSync(join(source, "current"));
+    if (!/^gen-[0-9a-f]{12}(-[0-9]+)?$/.test(gen)) return { why: "it holds no current version" };
+    const cur = join(source, gen);
+    const l = parseLatest(key, readFileSync(join(cur, "latest.json"), "utf8"));
+    if (!l || !verifyLatest(l, keys)) return { why: "its record is not signed by a known key" };
+    const buf = readFileSync(join(cur, "manifest.zst"));
+    if (createHash("sha256").update(buf).digest("hex") !== l.sha256) return { why: "its manifest does not match its signed record" };
+    const st = lstatSync(join(cur, "target"));
+    return { previous: { manifest: decodeManifest(buf), roots: { target: join(cur, "target") }, uid: st.uid, gid: st.gid, copy: true } };
+  } catch (err) {
+    return { why: (err as Error).message.slice(0, 200) };
+  }
+}
+
+/**
+ * A producer's checkout mtimes for a build on the restored version of `commit`, as warm-copy sets a consumer's: unchanged
+ * files to 2001, the gate's checkouts too when the version was built with this CI env. Without it every workspace crate, and
+ * every crate that reads the gate's checkouts, rebuilds on each producer run. A failure part way leaves files at their
+ * unpack time, which counts them as changed.
+ */
+function restoredMtimes(work: string, commit: string, header: ManifestHeader, envHash: string): string {
+  if (!existsSync(join(work, "src"))) return "no checkout in the task's volume; its mtimes stay as unpacked";
+  const trimmed = header.trimmed === true;
+  try {
+    const src = setMtimes(work, commit, trimmed);
+    if (!trimmed || header.envHash !== envHash) return `${src}; the gate's checkouts count as changed (${trimmed ? "built with another CI env" : "untrimmed version"})`;
+    return `${src}; ${setExtMtimes(work)} files of the gate's checkouts set to 2001-01-01`;
+  } catch (err) {
+    return `could not set the checkout's mtimes (${(err as Error).message}); every file not yet set counts as changed`;
   }
 }
 
@@ -420,7 +465,13 @@ export async function podPhase(phase: string | undefined, env: NodeJS.ProcessEnv
     if (phase === "warm-restore") return await warmRestorePhase(e, env);
     if (phase === "warm-publish") return await warmPublishPhase(e, env);
     if (phase === "warm-gc") return await warmGcPhase(e, env);
-    if (phase === "warm-copy") return await warmCopyPhase(e.work, env, e.log);
+    if (phase === "warm-copy") {
+      const rc = await warmCopyPhase(e.work, env, e.log);
+      // What the runner learns about the node: whether its warm store reflinks into this volume (src/data/build/build-state.ts).
+      const reflink = rc === 0 && env.AUTOCRAFT_WARM_SOURCE ? probeReflink(join(env.AUTOCRAFT_WARM_SOURCE, "current", "latest.json"), e.work) : null;
+      if (reflink !== null) writeFileSync(e.message, JSON.stringify({ reflink }));
+      return rc;
+    }
   } catch (err) {
     e.log(`${phase} failed: ${(err as Error).message}`);
     return 1;

@@ -12,13 +12,14 @@ import { openItem } from "../mirror/fragments.ts";
 import { weightOfScore } from "../../core/work-score.ts";
 import { endedByMerge, MERGE_WAYS, goOnAt, isGoOn, linkRows, LIVE_LINKS, LIVE_STATES, MERGED_WORK_MS, notArchived, prIssueWorkflows, seenAt, withLiveLinks, workScore } from "./fragments.ts";
 import { linkWorkflows } from "./link.ts";
+import { asParkedFrom } from "./legs.ts";
 import { patchRows } from "./update.ts";
 import { loadChatBefore, patchTalks, recordWorkflowMessages, retitleConversations } from "../chat/workflow.ts";
 import type {
   Blocker, EndedWorkflow, Entry, ItemKind, ItemWorkflow, NewWorkflow, OperatorWork, PlanPart, Preapproval, PrWorkflows, QueuePosition, Recommendation, RefKey, StartedFilter,
   GoneOn, SaidEvent, StartedWork, StoredEvent, Surface, WorkflowEvent, WorkflowEventKind, WorkflowFact, WorkflowFilter, WorkflowPassFacts, WorkflowPatch, WorkflowRead, WorkflowState,
 } from "./types.ts";
-import { RULE_STARTER, type Parsed } from "../../workflow/types.ts";
+import { authorAsk, RULE_STARTER, type ClosedWaits, type Parsed } from "../../workflow/types.ts";
 
 const ACTIVE_LEGS = ["fixup", "review", "ci", "queued"];
 
@@ -37,7 +38,41 @@ export type WorkflowRow = {
   base_head: string | null; approved_by: string | null; approved_at: string | null; approved_via: string | null; stopped_by: string | null; stopped_at: string | null;
   blocker: string | null; blocker_params: string | null; rec: string | null; rec_at: string | null; rec_head: string | null; plan: string; legacy_preapproval_id: number | null;
   updated_at: string; step: string | null; pr_number: number | string | null; version: number; accepted_head: string | null; review_asked_at: string | null; taken_by: string | null;
+  closed_waits: string | null; person_head: string | null;
 };
+
+/** Blockers earlier releases wrote that no longer exist; a row stopped at one reads as `other` until src/workflow/retired-stops.ts resumes it. */
+export const RETIRED_BLOCKERS: readonly string[] = ["large-fix", "outside-purpose", "major-finding", "beyond-agreed"];
+
+/**
+ * Waits an earlier release asked the approver about as `other` that no longer ask as they did: a failed verification and screenshots that
+ * show a regression, which AutoCraft now fixes itself, and review fixes nobody makes (`answer`, `ask-failed`), whose minor fixes are filed as
+ * follow-ups; a blocking one nobody can make asks again as a fix that could not be made.
+ */
+const RETIRED_WAITS: readonly unknown[] = ["verification-failed", "screenshots", "answer", "ask-failed"];
+
+/**
+ * A stop of an approved item that no longer stops it, as an earlier release stored it (the blocker column and its params): a retired blocker,
+ * the limit of our pushes per approval, or a finding AutoCraft now fixes before the merge.
+ */
+export const retiredStop = (blocker: unknown, params: Record<string, unknown> | null | undefined): boolean =>
+  typeof blocker === "string" && (RETIRED_BLOCKERS.includes(blocker) || (blocker === "other" && (params?.limit === "pushes" || RETIRED_WAITS.includes(params?.code) || retiredRedStop(params))));
+
+/**
+ * Stops of an approved item an earlier release asked about as `other` that this one settles itself or asks about as a step that failed: a merge
+ * batch it failed alone in (its branch is updated from the default branch, and the CI fix works on the failure; the release wrote the wait
+ * "its batch"), and red CI the CI fix had nothing to fix (a cancelled run is rerun now; what is left asks as a failed CI fix).
+ */
+const retiredRedStop = (params: Record<string, unknown> | null | undefined): boolean =>
+  params?.code === "ci-nothing-to-fix" || (params?.code === "batch-failed" && params.reason === "its batch");
+
+/** What a held row goes back to: a question at a retired stop is no question any more, so a resume runs on. */
+function heldParams(p: Record<string, unknown> | null): Record<string, unknown> | null {
+  const held = p?.held as { rec?: unknown; blocker?: unknown; params?: Record<string, unknown> } | undefined;
+  if (!held || !retiredStop(held.blocker, held.params)) return p;
+  const { rec: _rec, blocker: _blocker, params: _params, ...rest } = held;
+  return { ...p, held: rest };
+}
 
 /** An `item_workflows` row as the domain type (the module's one mapper). */
 export function workflowOf(r: WorkflowRow): ItemWorkflow {
@@ -46,7 +81,8 @@ export function workflowOf(r: WorkflowRow): ItemWorkflow {
     startedBy: r.started_by, startedAt: r.started_at, startedVia: r.started_via as Surface, baseHead: r.base_head, acceptedHead: r.accepted_head,
     approvedBy: r.approved_by, approvedAt: r.approved_at, approvedVia: r.approved_via as Surface | null,
     stoppedBy: r.stopped_by, stoppedAt: r.stopped_at, takenBy: r.taken_by ?? null,
-    blocker: (r.blocker === "large-fix" ? "other" : r.blocker) as Blocker | null, blockerParams: parse<Record<string, unknown> | null>(r.blocker_params, null),
+    closedWaits: parse<ClosedWaits | null>(r.closed_waits, null), personHead: r.person_head ?? null,
+    blocker: (r.blocker !== null && RETIRED_BLOCKERS.includes(r.blocker) ? "other" : r.blocker) as Blocker | null, blockerParams: heldParams(parse<Record<string, unknown> | null>(r.blocker_params, null)),
     rec: parse<Recommendation | null>(r.rec, null), recAt: r.rec_at, recHead: r.rec_head,
     plan: parse<PlanPart[]>(r.plan, []), step: r.step, prNumber: r.pr_number === null ? null : Number(r.pr_number), reviewAskedAt: r.review_asked_at, legacyPreapprovalId: r.legacy_preapproval_id === null ? null : Number(r.legacy_preapproval_id), version: Number(r.version), updatedAt: r.updated_at,
   };
@@ -57,10 +93,12 @@ const factOf = (w: ItemWorkflow, own: boolean, goOn: string | null): WorkflowFac
   const dropped = gone.filter((p) => !p.premerge).map((p) => p.title.toLowerCase());
   // Only a person who settles an approved merge overrules a pre-merge finding (G2).
   const droppedFindings = w.approvedBy === null ? [] : gone.filter((p) => p.premerge).map((p) => ({ title: p.title.toLowerCase(), head: p.droppedAt ?? null }));
+  const ask = authorAsk(w);
   return {
     id: w.id, entry: w.entry, approved: w.approvedBy !== null, approvedBy: w.approvedBy, startedBy: w.startedBy, startedAt: w.startedAt, weight: w.weight, state: w.state, own,
     since: goOn !== null && goOn > w.startedAt ? goOn : w.startedAt, reviewAskedAt: w.reviewAskedAt, baseHead: w.baseHead,
-    ...(dropped.length ? { dropped } : {}), ...(droppedFindings.length ? { droppedFindings } : {}),
+    personHead: w.personHead ?? (w.startedBy !== RULE_STARTER || w.approvedBy !== null || w.takenBy !== null ? w.baseHead : null),
+    ...(dropped.length ? { dropped } : {}), ...(droppedFindings.length ? { droppedFindings } : {}), ...(ask ? { authorAsk: ask.auto ? "auto" as const : "person" as const } : {}),
   };
 };
 
@@ -146,7 +184,7 @@ export async function loadWorkflowFacts(db: Db, keys: KeySource, o: { nowMs?: nu
     .orderBy("o.repo").orderBy("o.number").orderBy("o.from_head").orderBy("o.id");
 
   const legsQ = k.selectFrom("main.preapprovals as p").innerJoin(resolveKeys(db, keys, "kl"), (j: any) => j.onRef("kl.repo", "=", "p.repo").onRef("kl.number", "=", "p.number"))
-    .selectAll("p").where("p.state", "in", ACTIVE_LEGS).orderBy("p.id");
+    .selectAll("p").where("p.state", "in", [...ACTIVE_LEGS, "parked"]).orderBy("p.id");
 
   const [live, ended, requests, legs] = await db.together(() => Promise.all([q.all(liveQ), q.all(endedQ), q.all(requestsQ), q.all(legsQ)])) as
     [(WorkflowRow & { pr: number | null; own: unknown; pr_hit: unknown; answer_by: string | null; answer_at: string | null; go_on: string | null })[], { repo: string; number: number; state: string }[], OperatorWork["requests"], Preapproval[]];
@@ -165,23 +203,30 @@ export async function loadWorkflowFacts(db: Db, keys: KeySource, o: { nowMs?: nu
     return w;
   };
   for (const r of requests) work(r.repo, r.number).requests.push(r);
-  for (const p of legs) work(p.repo, p.number).legs.push(p);
+  // A leg parked at its workflow's blocker counts as it stood when it was parked (legs.ts asParkedFrom), only while that workflow is live and blocked.
+  const blocked = new Set(live.filter((r) => r.state === "blocked").map((r) => Number(r.id)));
+  for (const p of legs) {
+    const leg = p.state === "parked" ? (p.workflow_id !== null && blocked.has(Number(p.workflow_id)) ? asParkedFrom(p) : null) : p;
+    if (leg) work(p.repo, p.number).legs.push(leg);
+  }
   return out;
 }
 
 /** Filter loader ordered by id. An empty list in any filter matches nothing. */
 export async function listWorkflows(db: Db, f: WorkflowFilter = {}): Promise<ItemWorkflow[]> {
-  if (f.ids?.length === 0 || f.refs?.length === 0 || f.repos?.length === 0 || f.states?.length === 0 || f.logins?.length === 0) return [];
+  if (f.ids?.length === 0 || f.refs?.length === 0 || f.prs?.length === 0 || f.repos?.length === 0 || f.states?.length === 0 || f.logins?.length === 0 || f.storedBlockers?.length === 0) return [];
   const q = queryDb(db);
   const rows = await q.all((q.k as any).selectFrom("main.item_workflows as w").selectAll("w")
     .$if(!!f.ids, (b: any) => b.where(kx.inList(db, "w.id", f.ids!, "bigint")))
     .$if(f.live !== undefined, (b: any) => b.where("w.state", f.live ? "in" : "not in", LIVE_STATES))
     .$if(!!f.repos, (b: any) => b.where(kx.inList(db, "w.repo", f.repos!)))
     .$if(!!f.refs, (b: any) => b.where(kx.refIn(db, "w", pairs(f.refs!))))
+    .$if(!!f.prs, (b: any) => b.where(kx.tupleIn(db, ["w.repo", "w.pr_number"], f.prs!.map((r) => [r.repo, r.number] as const), ["text", "bigint"])))
     .$if(!!f.states, (b: any) => b.where(kx.inList(db, "w.state", f.states!)))
-    .$if(!!f.logins, (b: any) => b.where((eb: any) => eb.or([loginIn(db, eb, "w.started_by", f.logins!, "ls"), loginIn(db, eb, "w.approved_by", f.logins!, "la")])))
+    .$if(!!f.logins, (b: any) => b.where((eb: any) => eb.or([loginIn(db, eb, "w.started_by", f.logins!, "ls"), loginIn(db, eb, "w.approved_by", f.logins!, "la"), loginIn(db, eb, "w.taken_by", f.logins!, "lt")])))
     .$if(f.approved !== undefined, (b: any) => b.where("w.approved_by", f.approved ? "is not" : "is", null))
     .$if(f.recAfter !== undefined, (b: any) => b.where("w.rec_at", ">", f.recAfter!))
+    .$if(!!f.storedBlockers, (b: any) => b.where(kx.inList(db, "w.blocker", f.storedBlockers!)))
     .orderBy("w.id")) as WorkflowRow[];
   return rows.map(workflowOf);
 }
@@ -371,7 +416,7 @@ export async function startWorkflows(db: Db, rows: NewWorkflow[]): Promise<Map<R
         const at = w.at ?? now;
         return {
           repo: w.repo, number: w.number, kind: w.kind, entry: w.entry, weight: w.weight, state: "running", started_by: w.startedBy, started_at: at, started_via: w.startedVia,
-          base_head: w.baseHead ?? null, accepted_head: w.kind === "pr" ? w.baseHead ?? null : null, approved_by: w.approvedBy ?? null, approved_at: w.approvedBy ? at : null, approved_via: w.approvedBy ? w.approvedVia ?? null : null,
+          base_head: w.baseHead ?? null, accepted_head: w.kind === "pr" ? w.baseHead ?? null : null, person_head: w.kind === "pr" && w.startedBy !== RULE_STARTER ? w.baseHead ?? null : null, approved_by: w.approvedBy ?? null, approved_at: w.approvedBy ? at : null, approved_via: w.approvedBy ? w.approvedVia ?? null : null,
           plan: JSON.stringify(w.plan ?? []), step: w.step ?? null, updated_at: at,
         };
       })).onConflict((oc: any) => oc.doNothing()).returning(["id", "repo", "number"])) as { id: number; repo: string; number: number }[];
@@ -390,7 +435,8 @@ const PATCH_COLUMNS: { [K in keyof WorkflowPatch]-?: (v: never) => [string, Cell
   approvedBy: (v) => ["approved_by", v], approvedAt: (v) => ["approved_at", v], approvedVia: (v) => ["approved_via", v],
   stoppedBy: (v) => ["stopped_by", v], stoppedAt: (v) => ["stopped_at", v], takenBy: (v) => ["taken_by", v], blocker: (v) => ["blocker", v],
   blockerParams: (v) => ["blocker_params", v ? JSON.stringify(v) : null], rec: (v) => ["rec", v ? JSON.stringify(v) : null], recAt: (v) => ["rec_at", v],
-  recHead: (v) => ["rec_head", v], plan: (v) => ["plan", JSON.stringify(v ?? [])], step: (v) => ["step", v], reviewAskedAt: (v) => ["review_asked_at", v], legacyPreapprovalId: (v) => ["legacy_preapproval_id", v],
+  recHead: (v) => ["rec_head", v], plan: (v) => ["plan", JSON.stringify(v ?? [])], step: (v) => ["step", v], reviewAskedAt: (v) => ["review_asked_at", v],
+  closedWaits: (v) => ["closed_waits", v ? JSON.stringify(v) : null], personHead: (v) => ["person_head", v], legacyPreapprovalId: (v) => ["legacy_preapproval_id", v],
 };
 
 /** The rows to write per distinct column set; patches of the same id merge in order. Every row sets `updated_at` (the live topic `workflows`). */
@@ -518,13 +564,14 @@ export async function loadQueuePositions(db: Db, f: { repos?: string[] } = {}): 
   return out;
 }
 
-/** Items a person started or approved (case-insensitive login), with the PRs implement workflows of those work on; narrowed by workflow state, refs, repos and open state. */
+/** Items with a workflow (of `login`, case-insensitive, who started or approved it), with the PRs implement workflows of those work on; narrowed by workflow state, refs, repos, open state and `people`. */
 export async function loadStartedRefs(db: Db, f: StartedFilter = {}): Promise<Set<RefKey>> {
   const out = new Set<RefKey>();
   if (f.refs?.length === 0 || f.repos?.length === 0 || f.states?.length === 0) return out;
   const q = queryDb(db);
   const k = q.k as any;
-  const who = (b: any) => f.login === undefined ? b : b.where((eb: any) => eb.or([loginIn(db, eb, "w.started_by", [f.login!], "ls"), loginIn(db, eb, "w.approved_by", [f.login!], "la")]));
+  const byLogin = (b: any) => f.login === undefined ? b : b.where((eb: any) => eb.or([loginIn(db, eb, "w.started_by", [f.login!], "ls"), loginIn(db, eb, "w.approved_by", [f.login!], "la")]));
+  const who = (b: any) => !f.people ? byLogin(b) : byLogin(b).where((eb: any) => eb.or([eb("w.started_by", "<>", RULE_STARTER), eb("w.approved_by", "is not", null)]));
   const states = f.states ?? LIVE_STATES;
   const own = who(k.selectFrom("main.item_workflows as w").select(["w.repo as repo", "w.number as number"]).where("w.state", "in", states));
   const viaPr = who(k.selectFrom(linkRows(db, states).as("l")).innerJoin("main.item_workflows as w", "w.id", "l.wid").select(["l.repo as repo", "l.pr as number"]));
@@ -598,6 +645,32 @@ export async function loadPathEnds(db: Db, rows: { workflowId: number; approvedA
     const w = byId.get(r.workflowId);
     if (!w || w.approved_at !== r.approvedAt) out.set(r.workflowId, "stopped");
     else out.set(r.workflowId, w.state === "done" ? "merged" : w.state === "closed" ? "closed" : w.state === "backlog" || (w.state === "stopped" && flag(w.replaced)) ? "stopped" : null);
+  }
+  return out;
+}
+
+/**
+ * The person whose approval each merged PR merged on: of its newest done workflow (its own, or the implement workflow of the issue it was
+ * opened for), the approver, else the person who took it over, else its starter; a PR the automatic merge rule merged with nobody's
+ * answer is left out. Two statements.
+ */
+export async function loadMergeApprovers(db: Db, refs: { repo: string; number: number }[]): Promise<Map<RefKey, string>> {
+  const out = new Map<RefKey, string>();
+  if (!refs.length) return out;
+  const q = queryDb(db);
+  const k = q.k as any;
+  const own = k.selectFrom("main.item_workflows as o").innerJoin(resolveKeys(db, refs, "kk"), (j: any) => j.onRef("kk.repo", "=", "o.repo").onRef("kk.number", "=", "o.number"))
+    .select(["o.repo as repo", "o.number as number", "o.id as wid"]).where("o.state", "=", "done").where("o.kind", "=", "pr");
+  const viaIssue = k.selectFrom(linkRows(db, ["done"], { prs: refs }).as("l")).select(["l.repo as repo", "l.pr as number", "l.wid as wid"]);
+  const rows = await q.all(k.selectFrom(own.unionAll(viaIssue).as("h")).innerJoin("main.item_workflows as w", "w.id", "h.wid")
+    .selectAll("w").select(["h.number as pr"]).orderBy("w.id")) as (WorkflowRow & { pr: number | string })[];
+  // The newest comes last and is the one kept.
+  for (const { pr, ...row } of rows) {
+    const w = workflowOf(row as WorkflowRow);
+    const login = w.approvedBy ?? w.takenBy ?? (w.startedBy === RULE_STARTER ? null : w.startedBy);
+    const key = refKey(w.repo, Number(pr));
+    if (login) out.set(key, login);
+    else out.delete(key);
   }
   return out;
 }

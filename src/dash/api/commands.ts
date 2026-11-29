@@ -3,6 +3,7 @@
 //
 //   POST /api/items/:repo/:n/command  { text, asked? }    a command written on one item
 //   POST /api/commands                { text, items? }    a command for a list: the list after a colon in the text, or `items`
+//                                                        (then the text holds only the command's words)
 //   POST /api/controls                { control, ... }    a registered control (hold or release a merge, resume a breaker, ...)
 import type { Db } from "../../db/index.ts";
 import type { Req } from "../types.ts";
@@ -10,14 +11,17 @@ import { HttpError } from "../server/util.ts";
 import { needVisible, allVisibleRepos } from "./visible.ts";
 import { appSlug } from "../../github/identity.ts";
 import { mentionName, shownMention } from "../../github/slugs.ts";
-import { parse } from "../../workflow/parse.ts";
+import { askedQuestion, listForm, parse } from "../../workflow/parse.ts";
 import { runControl, type CommandResult, type ControlInput } from "../../workflow/apply.ts";
 import { refsIn, runText } from "../../workflow/read.ts";
-import { saying } from "../../workflow/said.ts";
-import type { ItemRef, Parsed } from "../../workflow/types.ts";
+import { linkAskTurn, saying } from "../../workflow/said.ts";
+import { askQuestion } from "../../conversations/ask.ts";
+import { canTalk } from "./conversations.ts";
+import { t } from "../../i18n/index.ts";
+import { COMMAND_TEXT_MAX, type ItemRef, type Parsed } from "../../workflow/types.ts";
 
-/** Longer text is no command anyone types. */
-const TEXT_MAX = 4000;
+/** The longest command text any surface takes. */
+const TEXT_MAX = COMMAND_TEXT_MAX;
 /** Items in one dashboard command. */
 const ITEMS_MAX = 100;
 
@@ -26,7 +30,7 @@ const obj = (v: unknown): Record<string, unknown> => (v && typeof v === "object"
 function textOf(req: Req): string {
   const text = obj(req.json).text;
   if (typeof text !== "string" || !text.trim()) throw new HttpError(400, "text is required");
-  if (text.length > TEXT_MAX) throw new HttpError(400, `text is over ${TEXT_MAX} characters`);
+  if (text.length > TEXT_MAX) throw new HttpError(400, t("The command is {chars} characters; the most AutoCraft takes is {max}.", { chars: text.length.toLocaleString("en-US"), max: TEXT_MAX.toLocaleString("en-US") }));
   return text;
 }
 
@@ -63,12 +67,33 @@ export async function itemCommand(db: Db, req: Req): Promise<CommandResult> {
   return await runItemText(db, req, repo, n, text, parsed, timeOf(asked));
 }
 
-/** Text written on one item through the command core, stored as the person's message in the item's chat. */
-export async function runItemText(db: Db, req: Req, repo: string, n: number, text: string, parsed: Parsed, asked: string | null): Promise<CommandResult> {
+/**
+ * The dashboard's `ask <question>` on one item: the question goes to Opus as the person's message (src/conversations/ask.ts), and the
+ * chat message it came in is linked to that turn, so the answer shows under it. Only those who may write in the chat ask.
+ */
+function dashboardAsk(db: Db, req: Req, repo: string, n: number): (question: string) => Promise<CommandResult> {
+  const one = (outcome: "run" | "refused", line: string): CommandResult => ({ items: [{ repo, number: n, outcome, line, workflowId: null }], lines: outcome === "run" ? [] : [line] });
+  return async (question) => {
+    if (!await canTalk(db, req.user, repo)) return one("refused", t("Only operators, and maintainers with write access to the repository, ask Opus."));
+    const r = await askQuestion(db, { login: req.user.login, operator: req.user.role === "operator" }, repo, n, question, {
+      limit: true, linked: async (turnId) => await linkAskTurn(db, { repo, number: n, login: req.user.login, via: "dashboard", turnId }),
+    });
+    if ("refusal" in r) return one("refused", r.refusal);
+    return one("run", t("Asked Opus. The answer comes in the item's chat."));
+  };
+}
+
+/**
+ * Text written on one item through the command core, stored as the person's message in the item's chat; `ask <question>` goes to Opus.
+ * `question`: the text is a question as it stands, put to Opus with no command reading (the item chat's question mark).
+ */
+export async function runItemText(db: Db, req: Req, repo: string, n: number, text: string, parsed: Parsed, asked: string | null, o: { question?: boolean } = {}): Promise<CommandResult> {
   const visible = await visibleFn(db, req);
+  const ask = dashboardAsk(db, req, repo, n);
   return await saying(db, { login: req.user.login, via: "dashboard", text, items: [{ repo, number: n }], by: { canWrite: actorOf(req).canWrite, role: req.user.role, visible } }, async () =>
-    await runText(db, actorOf(req), "dashboard", { parsed, items: [{ repo, number: n }], visible, asked: ({ ref }) => (ref === `${repo}#${n}` ? asked : null) },
-      { text, own: [{ repo, number: n }], named: false, parse: { repo } }));
+    o.question ? await ask(askedQuestion(text) ?? text.trim())
+      : await runText(db, actorOf(req), "dashboard", { parsed, items: [{ repo, number: n }], visible, asked: ({ ref }) => (ref === `${repo}#${n}` ? asked : null) },
+        { text, own: [{ repo, number: n }], named: false, parse: { repo }, ask }));
 }
 
 export async function listCommand(db: Db, req: Req): Promise<CommandResult> {
@@ -77,7 +102,10 @@ export async function listCommand(db: Db, req: Req): Promise<CommandResult> {
   const items = (raw ?? []).map(itemOf);
   const text = textOf(req);
   const parsed = parse(text);
-  if (Math.max(items.length, parsed.kind !== "ambiguous" ? parsed.items?.length ?? 0 : 0) > ITEMS_MAX) throw new HttpError(400, `at most ${ITEMS_MAX} items in one command`);
+  const named = parsed.kind !== "ambiguous" ? parsed.items?.length ?? 0 : 0;
+  if (Math.max(items.length, named) > ITEMS_MAX) throw new HttpError(400, `at most ${ITEMS_MAX} items in one command`);
+  // With items given, the text is only the command's words: items it names as well would decide which items it runs on.
+  if (items.length && (named || listForm(text))) return { items: [], lines: [t("Write only the command's words while items are ticked.")] };
   const asked = obj(obj(req.json).asked);
   const own = items.length ? items : refsIn(text).slice(0, ITEMS_MAX);
   const visible = await visibleFn(db, req);

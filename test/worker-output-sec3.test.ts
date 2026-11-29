@@ -14,6 +14,7 @@ import { runFix, type FixDeps } from "../src/security/fix.ts";
 import { advanceSecurityFixes } from "../src/security/actions.ts";
 import { rustPlan } from "../src/worker/rust.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 const HEAD = [
   "fn add(a: i32, b: i32) -> i32 { a + b }",
@@ -62,7 +63,7 @@ test("a formatter diff folds in only when every file it writes is the patched fi
 
 test("a security fix waits, with a warning, until a confidential environment has reported; that environment takes no PR code", async () => {
   const db = await connectDb(":memory:");
-  await db.prepare("INSERT INTO repos (name, visibility) VALUES ('app', 'public')").run();
+  await putRepos(db, { name: "app", visibility: "public" });
   await db.run(db.k.insertInto("tracked_repos").values({ name: "app", pipeline: 1 }));
   const caps = { os: "linux", arch: "x86_64", cpus: 8, memGb: 32, diskGb: 200, display: false, gpu: false, toolchains: ["rust-stable"] };
   for (const id of ["plain", "vault"]) {

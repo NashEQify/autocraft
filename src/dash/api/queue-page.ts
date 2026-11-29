@@ -8,7 +8,7 @@ import { closingOf, loadQueuePage, type QueuePageFacts } from "../../data/views/
 import { loadPrBuildViews, type PrBuildView } from "../../data/merge/index.ts";
 import { loadOpenPrLinks } from "../../data/mirror/index.ts";
 import { featureOn } from "../../build/features.ts";
-import { ownerOf } from "../../owners.ts";
+import { ownedBy } from "../../owners.ts";
 import type { Exec } from "../../fixup/git.ts";
 import { ControlError } from "../../merge/controls.ts";
 import { holdBatched, stopBatch } from "../../workflow/batch.ts";
@@ -45,7 +45,6 @@ const WAITS: Record<string, [MergeWait, string, number]> = {
   "in-batch": ["batch-ci", "In a batch; waiting for the batch PR's CI", 1],
   "batch-checking": ["batch-check", "In a batch; checked in the sandbox", 1],
   "waiting-ci": ["ci", "Waiting for CI", 2],
-  "waiting-main-ci": ["ci", "Waiting: main CI red", 2],
   "ci-approval": ["ci", "Waiting for CI run approval", 2],
   "waiting-verify": ["verify", "Waiting for Verify", 2],
   "waiting-premerge": ["premerge", "Waiting for the pre-merge review", 2],
@@ -213,7 +212,7 @@ export function parseItemRef(input: unknown): { repo: string; number: number } {
   const m = /^https?:\/\/github\.com\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)\/(?:pull|issues)\/([1-9][0-9]*)(?:[/?#].*)?$/.exec(t)
     ?? /^(?:([A-Za-z0-9._-]+)\/)?([A-Za-z0-9._-]+)#([1-9][0-9]*)$/.exec(t);
   if (!m) throw new Error("not an item: use a GitHub URL, repo#number or owner/repo#number");
-  if (m[1] && m[1].toLowerCase() !== ownerOf(m[2]!).toLowerCase()) throw new Error(`${m[1]}/${m[2]} is not a tracked repo of ${m[1]}`);
+  if (m[1] && !ownedBy(m[2]!, m[1])) throw new Error(`${m[1]}/${m[2]} is not a tracked repo of ${m[1]}`);
   return { repo: m[2]!, number: Number(m[3]) };
 }
 

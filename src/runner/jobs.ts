@@ -6,7 +6,6 @@ import type { HiddenRepos } from "../data/control/index.ts";
 import { enqueueJobs, listJobs as loadJobPage, loadJobDetail, loadJobs, loadPrunable, removeJobs, type JobRow } from "../data/jobs/index.ts";
 import { trackedNames } from "../repos.ts";
 import { knownStep, loadSteps, modelsOf, ParamError, validateParams, type StepDef } from "./steps.ts";
-import { untakenTest, type UntakenTest } from "./concurrency.ts";
 import { cancelJob, JobError } from "./lifecycle.ts";
 import { scrub } from "./scrub.ts";
 import { storedLogTail } from "./job-log.ts";
@@ -40,12 +39,15 @@ export function toJob(r: JobRow, waiting: string | null = null): Job {
   };
 }
 
-/** Jobs, and for a queued job that no Task Runner may take, the reason (the Task Runners are read once, at the first queued job). */
+/**
+ * Jobs, and for a queued job the runner's start pass passes over, why it waits (src/runner/why-queued.ts: the pipeline switch, the same
+ * work or step capacity, no Task Runner that takes it, no room on the runners that would). The runners and the queue are read once.
+ */
 export async function toJobs(db: Db, rows: JobRow[]): Promise<Job[]> {
-  let untaken: UntakenTest | undefined;
-  const out: Job[] = [];
-  for (const r of rows) out.push(toJob(r, r.state === "queued" ? await (untaken ??= await untakenTest(db))(r) : null));
-  return out;
+  const queued = rows.filter((r) => r.state === "queued").map((r) => r.id);
+  // Loaded on use: why-queued reads the runner's start rules, and the runner imports this module.
+  const waits = queued.length ? await (await import("./why-queued.ts")).queuedJobWaits(db, queued, { shown: false }) : new Map<number, string>();
+  return rows.map((r) => toJob(r, waits.get(r.id) ?? null));
 }
 
 export async function jobRow(db: Db, id: number): Promise<JobRow | undefined> {
@@ -79,8 +81,8 @@ export async function checkRequest(db: Db, stepName: unknown, rawParams: unknown
     if (e instanceof ParamError) throw new JobError(400, e.message);
     throw e;
   }
-  // A lane job works the one pull request it names.
-  if (params.lane !== undefined && params.lane !== "" && typeof params.number !== "number") throw new JobError(400, "a job with a lane needs the pull request (number)");
+  // A lane job works the one item it names.
+  if (params.lane !== undefined && params.lane !== "" && typeof params.number !== "number") throw new JobError(400, "a job with a lane needs its item (number)");
   const why = step.available?.() ?? null;
   if (why) throw new JobError(409, why);
   const refused = step.check ? await step.check(db, params) : null;

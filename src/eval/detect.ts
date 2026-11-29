@@ -2,6 +2,7 @@
 // the cause (never by an item), with their evidence. Pure: the facts come from src/data/eval, the health checks from the caller.
 import { createHash } from "node:crypto";
 import type { EvalEvidence, EvalFacts } from "../data/eval/index.ts";
+import { PACED_SUMMARY } from "../data/jobs/index.ts";
 
 export const MIN = 60_000;
 export const HOUR = 60 * MIN;
@@ -130,7 +131,8 @@ export function detect(x: DetectInput): Group[] {
     const [step, norm] = k.split("\u0000") as [string, string];
     for (const j of rows) collect(out, `job-failed:${step}:${hash8(norm)}`, "step-failing", { id: `job:${j.id}`, at: j.endedAt, note: `${step} failed: ${j.error!.slice(0, 200)}` });
   }
-  const idleJobs = f.endedJobs.filter((j) => j.state === "done" && j.repo !== null && j.items === 0 && j.acted === 0 && Date.parse(j.endedAt) >= day);
+  // A job that ended waiting for the GitHub write budget left its work for a later job: it was held back, not idle.
+  const idleJobs = f.endedJobs.filter((j) => j.state === "done" && j.repo !== null && j.items === 0 && j.acted === 0 && !j.summary?.startsWith(PACED_SUMMARY) && Date.parse(j.endedAt) >= day);
   for (const [, rows] of groupBy(idleJobs, (j) => `${j.step}\u0000${j.repo}`)) {
     if (rows.length < L.idleJobsPerDay) continue;
     for (const j of rows) collect(out, `idle-jobs:${j.step}`, "idle-repeat", { id: `job:${j.id}`, at: j.endedAt, note: `${j.step} job handled and acted on nothing (${rows.length} such jobs on its repo in 24 h)` });

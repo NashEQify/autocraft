@@ -42,7 +42,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.5.4";
+export const HELPER_VERSION = "1.5.5";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -179,7 +179,7 @@ const HEARTBEAT_MS = scaled(HEARTBEAT_S * 1000), PREPARE_MAX_MS = scaled(PREPARE
  *   | { ok: false, error: string, usage?: Usage, durationMs: number, refused?: boolean, stopReason?: string, subtype?: string }} Submit
  */
 /** @typedef {{ accepted: boolean, reason?: string }} SubmitReply */
-/** @typedef {{ reason: string, setup?: boolean }} Release */
+/** @typedef {{ reason: string, setup?: boolean, stopped?: boolean }} Release */
 
 // ---------------------------------------------------------------------------
 // Harness adapters: `claudeAdapter` and `codexAdapter`, listed in ADAPTERS.
@@ -3088,6 +3088,9 @@ async function claimOnce(cfg, slot, fastLane = false, requestId = newClaimId(), 
   return reply;
 }
 
+/** The give-back reason when the helper process is stopping (a signal): it says nothing about the call or the runner. */
+const STOPPING = "stopped on the helper";
+
 /**
  * Runs one claimed lease to its end: heartbeats from the start, bundle, mounts, sandboxed harness, submit.
  * Returns the status line; never throws. `slotHeld`: the caller holds the lease's slot (macOS).
@@ -3132,15 +3135,16 @@ async function runLease(cfg, id, opt = {}) {
    * The helper's own fault, not the call's: the call goes back to the queue without using an attempt.
    * @param {string} reason @param {RunHold} [hold] the helper can take no call for a while @param {boolean} [noStrike] RunStatus.noStrike
    * @param {boolean} [setup] setting up the files or the slot failed here (Release.setup): this helper may take the call again soon
+   * @param {boolean} [stopped] the helper is stopping (Release.stopped): any runner of this login may take the call again at once
    */
-  const giveBack = async (reason, hold, noStrike, setup) => {
+  const giveBack = async (reason, hold, noStrike, setup, stopped) => {
     /** @type {Release} */
-    const body = { reason: redact(reason).slice(0, 300), ...(setup && { setup: true }) };
+    const body = { reason: redact(reason).slice(0, 300), ...(setup && { setup: true }), ...(stopped && { stopped: true }) };
     try { await call(ROUTES.release, body); } catch (e) { return undelivered(`the release (${reason})`, e); }
     return end("released", `released: ${lease.title}: ${reason}`, hold, noStrike);
   };
   /** Why the preparation stopped, when one of its signals did. */
-  const prepStopped = () => (opt.signal?.aborted ? "stopped on the helper" : prepTimeout.aborted ? `preparing took longer than ${(PREPARE_MAX_MS - 2 * RETRY_MARGIN_MS) / 60_000} min` : null);
+  const prepStopped = () => (opt.signal?.aborted ? STOPPING : prepTimeout.aborted ? `preparing took longer than ${(PREPARE_MAX_MS - 2 * RETRY_MARGIN_MS) / 60_000} min` : null);
   /** @type {string[]} */
   const tokens = [];
   let releaseSlot = () => {};
@@ -3195,13 +3199,13 @@ async function runLease(cfg, id, opt = {}) {
     taskDir = mkdtempSync(join(cacheDir(), "tasks", `${b.callId}-`));
     const late = adapter.tokenFor && (() => { const t = adapter.tokenFor?.(cfg, b.timeoutSeconds); return t && "problem" in t && t.problem === CLAUDE_LOGIN_EXPIRES ? t.problem : null; });
     const out = await execute(b, { adapter, bin: d.bin, token: runToken, model, taskDir, lease, root: lease.root ?? "", ...(lease.slot !== undefined && { slot: lease.slot }), ...(opt.signal && { signal: opt.signal }), prep, beat, ...(late && { late }) });
-    if ("giveBack" in out) { const stopped = prepStopped(); return await giveBack(stopped ?? out.giveBack, undefined, !stopped && out.noStrike, !stopped && out.setup); }
+    if ("giveBack" in out) { const stopped = prepStopped(); return await giveBack(stopped ?? out.giveBack, undefined, !stopped && out.noStrike, !stopped && out.setup, stopped === STOPPING); }
     if ("fail" in out) return await fail(out.fail, out.usage);
     const { r, reply, tools } = out;
     if (r.gone) return lost();
     const transcript = b.transcriptAfter && r.events ? transcriptOf(r.events) : undefined;
     if (r.timedOut) return await fail(`timed out after ${b.timeoutSeconds} s`, reply.usage, false, reply, transcript);
-    if (r.stopped) return await giveBack("stopped on the helper");
+    if (r.stopped) return await giveBack(STOPPING, undefined, undefined, undefined, true);
     if (!reply.ok) {
       // The provider's usage limit: the call goes back without using an attempt, and the helper parks until the reset.
       const refusal = parseRefusal(`${reply.error ?? ""}\n${r.stderr}`);
@@ -3233,7 +3237,7 @@ async function runLease(cfg, id, opt = {}) {
     return end("submitted", `submitted: ${lease.title}, ${kTokens(tokensOf(usage))} tokens`);
   } catch (e) {
     if (e instanceof Gone || beat.gone.aborted) return lost();
-    if (beat.runStart === null) { const stopped = prepStopped(); return await giveBack(stopped ?? `preparing failed: ${msg(e)}`, undefined, undefined, !stopped); }
+    if (beat.runStart === null) { const stopped = prepStopped(); return await giveBack(stopped ?? `preparing failed: ${msg(e)}`, undefined, undefined, !stopped, stopped === STOPPING); }
     return await fail(msg(e));
   } finally {
     beat.stop();
@@ -5007,8 +5011,9 @@ const pickWhy = (has) => (has.has("list_model_calls") ? "only maintainers and op
 
 /**
  * A server command. `args`: the tool arguments its positional words fill, in order; `flags`: CLI flag → tool argument;
+ * `files`: CLI flag → tool argument filled with the text of the local file the flag names;
  * `why`: one line on why the credential is not offered the tool. Options not named here pass through as `--<argument>`.
- * @typedef {{ path: string[], tool: string, usage: string, summary: string, args?: string[], flags?: Record<string, string>, why?: (has: Set<string>) => string }} CliCommand
+ * @typedef {{ path: string[], tool: string, usage: string, summary: string, args?: string[], flags?: Record<string, string>, files?: Record<string, string>, why?: (has: Set<string>) => string }} CliCommand
  */
 /** @type {readonly CliCommand[]} */
 export const CLI_COMMANDS = [
@@ -5017,14 +5022,21 @@ export const CLI_COMMANDS = [
   { path: ["calls", "pick"], tool: "pick_model_call", args: ["id"], usage: "<id>", summary: "reserve a call for your own Task Runners", why: pickWhy },
   { path: ["calls", "unpick"], tool: "unpick_model_call", args: ["id"], usage: "<id>", summary: "end a pick", why: pickWhy },
   { path: ["calls", "mine"], tool: "my_work", usage: "", summary: "today's calls on your machine, and your Task Runners", why: () => "needs one of your Task Runners reporting in, while the server is in the user-local inference mode" },
-  { path: ["settings"], tool: "my_settings", usage: "", summary: "your reserve, repos, calls at once, interactive slots and manual only", why: () => "only maintainers and operators have settings" },
-  { path: ["settings", "set"], tool: "set_my_settings", usage: "[--reserve <5h> <weekly>] [--max-calls N | --no-max-calls] [--repos <a,b>|all] [--interactive-slots N] [--manual-only on|off]", summary: "change them, as the Connect page does", why: () => "only maintainers and operators have settings" },
+  { path: ["settings"], tool: "my_settings", usage: "", summary: "your reserve, repos, calls at once, interactive slots, manual only and Fix red main", why: () => "only maintainers and operators have settings" },
+  { path: ["settings", "set"], tool: "set_my_settings", usage: "[--reserve <5h> <weekly>] [--max-calls N | --no-max-calls] [--repos <a,b>|all] [--interactive-slots N] [--manual-only on|off] [--fix-red-main on|off] [--fix-red-main-repos <a,b>|all]", summary: "change them, as the Connect page does", why: () => "only maintainers and operators have settings" },
   { path: ["do"], tool: "command", args: ["item", "text"], usage: "<item> \"<command>\"", summary: "send AutoCraft a command on an item, as on GitHub: \"fix-up and merge\", \"yes\", \"stop\"", why: commandWhy },
   { path: ["item"], tool: "get_item", args: ["item"], usage: "<item>", summary: "an item's workflow: state, open recommendation, who started and approved it" },
   { path: ["items"], tool: "my_items", usage: "", summary: "items waiting for your answer, and the ones you started or approved" },
   { path: ["commands"], tool: "help", usage: "", summary: "the commands AutoCraft takes, what each does and when it comes back to you" },
   { path: ["repos"], tool: "list_repos", usage: "", summary: "tracked repositories with their fix-ups waiting" },
+  { path: ["repos", "switch"], tool: "set_repo_switch", args: ["repo", "on"], usage: "<repo> on|off", summary: "switch AutoCraft on or off for a repository: off, it syncs and reads only", why: () => "only operators, and maintainers with write access to the repository, switch it" },
   { path: ["fixups"], tool: "list_fixups", usage: "[--repo R] [--limit N]", summary: "PRs whose review fixes the pipeline could not apply" },
+  { path: ["prompts"], tool: "list_prompts", usage: "", summary: "the model prompts, each with its active revision and whether an edit runs; the repos with guidance" },
+  { path: ["prompts", "show"], tool: "get_prompt", args: ["id"], usage: "<id> [--repo R] [--raw]", summary: "a prompt's text form with its locked blocks (--raw: only the text, to edit; repo.guidance --repo R: a repo's guidance)" },
+  { path: ["prompts", "history"], tool: "prompt_history", args: ["id"], usage: "<id> [--repo R]", summary: "its revisions: who, when, why" },
+  { path: ["prompts", "diff"], tool: "prompt_diff", args: ["id", "from", "to"], usage: "<id> <rev> [<rev>] [--repo R]", summary: "the changes between two revisions (a number, release or active; the second defaults to active)" },
+  { path: ["prompts", "edit"], tool: "edit_prompt", args: ["id"], files: { file: "body" }, usage: "<id> --file F --note T [--repo R] [--base-rev N]", summary: "save the text form in F as a new revision, checked as on the Prompts page", why: () => "only maintainers and operators change prompts" },
+  { path: ["prompts", "rollback"], tool: "rollback_prompt", args: ["id", "rev"], usage: "<id> <rev>|release --note T [--repo R]", summary: "run an earlier revision's text again, or the release default, as a new revision", why: () => "only maintainers and operators change prompts" },
 ];
 
 /**
@@ -5179,6 +5191,8 @@ export function parseToolArgs(tool, argv, cmd) {
   const shownAs = new Map(Object.entries(flags).map(([f, k]) => [k, f]));
   const byFlag = new Map(Object.keys(props).map((k) => [toolKey(k), k]));
   for (const [f, k] of Object.entries(flags)) byFlag.set(toolKey(f), k);
+  const fileFlags = new Map(Object.entries(cmd?.files ?? {}).map(([f, k]) => [toolKey(f), k]));
+  for (const [f, k] of fileFlags) { byFlag.set(f, k); shownAs.set(k, f); }
   const name = cmd ? cmd.path.join(" ") : tool.name;
   const flagOf = (/** @type {string} */ k) => `--${(shownAs.get(k) ?? k).replace(/_/g, "-")}`;
   const valid = () => Object.keys(props).filter((k) => !cmd?.args?.includes(k)).map(flagOf).join(", ") || "(none)";
@@ -5245,6 +5259,14 @@ export function parseToolArgs(tool, argv, cmd) {
       if (k && typeOf(props[k]) === "boolean") { args[k] = false; continue; }
     }
     if (!key) throw new UsageError(`unknown option ${a.slice(0, eq < 0 ? undefined : eq)} for ${name}; valid: ${valid()}`);
+    if (fileFlags.has(toolKey(flag))) {
+      if (inline === undefined) {
+        if (i + 1 >= argv.length) throw new UsageError(`--${flag} needs a file`);
+        inline = argv[++i];
+      }
+      try { args[key] = readFileSync(inline, "utf8"); } catch (e) { throw new UsageError(`--${flag}: cannot read ${inline}: ${msg(e)}`); }
+      continue;
+    }
     const t = typeOf(props[key]);
     if (t === "boolean") {
       if (inline === undefined && spare > 0 && /^(true|false|on|off)$/.test(argv[i + 1] ?? "")) { inline = argv[++i]; spare--; }
@@ -5404,7 +5426,7 @@ const TASK_HELP = [
   ["autocraft config reserve <5h> <weekly> | off", "runner reserve"],
 ];
 
-const GROUP_TITLES = /** @type {const} */ ({ queue: "Merge queue", calls: "Model calls", settings: "Settings" });
+const GROUP_TITLES = /** @type {const} */ ({ queue: "Merge queue", calls: "Model calls", settings: "Settings", prompts: "Prompts" });
 
 /** The workflow commands: send a command, read an item, list your items, list the commands. */
 const ITEM_GROUPS = ["do", "item", "items", "commands"];

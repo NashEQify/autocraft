@@ -68,12 +68,13 @@ export function TraceEventBody({ event: e, item }: { event: TraceEvent; item: Ev
 
   if (e.kind === "github") {
     const c = e.ref.commentId ? item.comments?.find((x) => x.id === e.ref.commentId) : undefined;
-    const url = githubItemUrl(repo, number, item.kind) + (c && /^\d+$/.test(c.id) ? (c.kind === "review" ? `#pullrequestreview-${c.id}` : `#issuecomment-${c.id}`) : "");
+    const base = githubItemUrl(repo, number, item.kind);
+    const url = base && base + (c && /^\d+$/.test(c.id) ? (c.kind === "review" ? `#pullrequestreview-${c.id}` : `#issuecomment-${c.id}`) : "");
     return (
       <div className="flex flex-col gap-2">
         {c ? c.body.trim() ? <Markdown source={c.body} /> : <p className="text-sm text-ink/55">No text.</p> : null}
         {c?.reviewState && <div><Badge>{c.reviewState.toLowerCase().replace("_", " ")}</Badge></div>}
-        <TextLink href={url} className="text-sm">Open on GitHub</TextLink>
+        {url && <TextLink href={url} className="text-sm">Open on GitHub</TextLink>}
       </div>
     );
   }

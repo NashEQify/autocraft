@@ -5,8 +5,10 @@
 // their runners is fresh, ready and not cooling off, offers the call's tier and may take it (role rules, write permission, a
 // token whose model did not decline it), other users' runners pass the call over, for at most STARTED_HOLD_MS from its
 // queueing (calls.ts claimOrder, takers.ts sweepTakers). Then, or when no owner can take it, any runner takes it under all
-// its own limits. For the taker rule (takers.ts) an owner's runner counts connected or not, ready or not: the work waits for
-// it rather than being reported as having no taker. Registered as a wait in src/stages/registry.ts. A call of the post-merge
+// its own limits. For the taker rule (takers.ts) an owner's runner counts ready or not while it holds the work (holdsWork: it
+// reported within OWNER_GONE_MS, or its usage limit or cool-off has a known end): the work waits for it rather than being reported
+// as having no taker. An owner's runner silent for longer holds nothing: the call goes to any runner its settings allow, or the
+// no-taker withdrawal ends it, until that runner reports again. Registered as a wait in src/stages/registry.ts. A call of the post-merge
 // review step on a merged PR is such work too: of the starter and approver of the workflow that ended done through that merge, for
 // MERGED_WORK_MS after its last write (src/data/workflow/fragments.ts endedByMerge, which the lease's condition reads too).
 // A person who took a live workflow's work onto their Task Runner (`take`, src/data/workflow/item-runners.ts) is one of its
@@ -14,18 +16,40 @@
 // readyWithRoomExpr in src/data/runners/cross.ts): the starter's runner comes first, the taker's takes the work while it cannot.
 // An item workflow's work bound to a person (the implement step's calls, takeableBound) goes the same way: a taker's runner takes it
 // while no runner of that person is ready with room (boundTakers; the lease's condition is boundTakeAllows in cross.ts).
+// A repo's Fix red main approval (src/mainfix/approval.ts) makes the main-fix step's calls in that repo, which name no item, the work
+// of the person who gave it, until it is revoked (approvedFix; the lease's condition is the MAINFIX_STEP branch of startedWorkAllows).
+// While no Task Runner of theirs is ready with room for the call's tier, they are also the work of each person whose Fix red main
+// opt-in covers the repo (fix-red-main.ts; the lease's condition is fixRedMainAllows in src/data/runners/cross.ts).
 import type { ItemRef } from "../../web/src/api/types.ts";
 import type { Db } from "../db/index.ts";
 import type { Entry } from "../workflow/types.ts";
 import { judges, roleFits } from "./rules.ts";
+import { fixRedMainCovers } from "./fix-red-main.ts";
 import { taskOfStep } from "./my-tasks.ts";
 import type { Tier } from "./protocol.ts";
-import { IDLE_FRESH_MS, LIVE_LEASE_MS, POSTMERGE_STEP, takeableBound } from "../data/runners/index.ts";
+import { IDLE_FRESH_MS, LIVE_LEASE_MS, MAINFIX_STEP, POSTMERGE_STEP, takeableBound, type RunnerRow, type RunnerSnapshot } from "../data/runners/index.ts";
 import { scaled } from "./time-scale.ts";
 import { canWriteOf, freshReady, loadView, settingsOf, tiersOf, type RemoteView } from "./view.ts";
 
 /** How long other users' runners pass a started call over for its owner, from its queueing. */
 export const STARTED_HOLD_MS = scaled(10 * 60_000);
+
+/** How long after its last status an owner's Task Runner still holds their started work for the taker rule (holdsWork). */
+export const OWNER_GONE_MS = scaled(10 * 60_000);
+
+/**
+ * Whether a runner credential still holds its user's started work for the taker rule: it reported within OWNER_GONE_MS (or, never
+ * reported, was made within it: its runner is being set up), or its last report was a usage limit or cool-off with an end still ahead
+ * (within a day), or its user cools off until a known time (within a day).
+ */
+const holdsWork = (s: RunnerSnapshot, r: RunnerRow, now: number): boolean =>
+  (r.reportedAt ?? Date.parse(r.createdAt)) >= now - OWNER_GONE_MS
+  || ((r.readiness === "quota-held" || r.readiness === "cooled-off") && r.until !== null && endsAhead(Date.parse(r.until), now))
+  || endsAhead(Date.parse(s.cooled.get(r.login.toLowerCase())?.until ?? ""), now);
+
+/** A reported end of a hold counts while it is ahead and within HOLD_END_CAP_MS: a later one is read as unknown. */
+const HOLD_END_CAP_MS = 24 * 3600_000;
+const endsAhead = (until: number, now: number): boolean => until > now && until <= now + HOLD_END_CAP_MS;
 
 /** The My tasks ids (my-tasks.ts) of the steps a live workflow of each entry runs. */
 const ENTRY_TASKS: Record<Entry, ReadonlySet<string>> = {
@@ -41,9 +65,11 @@ export type StartedCalls = {
   /**
    * The lowercase logins whose call one with these items is: those that started or approved work on every one of them, or took it onto
    * their Task Runner while no runner of those is ready with room. For a call of the
-   * post-merge review (`step` postmerge), a merged PR's workflow that ended done through that merge lately counts as such work.
+   * post-merge review (`step` postmerge), a merged PR's workflow that ended done through that merge lately counts as such work. A call
+   * of the main-fix step that names no item is the work of who approved Fix red main on every one of `repos`, and, while no runner of an
+   * approver of them is ready with room for `tier`, of the people whose Fix red main opt-in covers them.
    */
-  owners: (refs: readonly ItemRef[], step?: string, tier?: Tier) => ReadonlySet<string>;
+  owners: (refs: readonly ItemRef[], step?: string, tier?: Tier, repos?: readonly string[]) => ReadonlySet<string>;
   /** The tiers the lowercase login's fresh, ready Task Runners offer while the login is not cooling off (empty: none). */
   tiersOf: (login: string) => ReadonlySet<Tier>;
   /** Whether one of the login's such runners, of a credential other than `refusedToken`, may take a call on `repos` of `prompt_id`. */
@@ -53,13 +79,14 @@ export type StartedCalls = {
   /**
    * The lowercase logins whose started work a call or job is: with `refs`, owners(refs); without (a job asked about before its
    * items are known), the logins with such a runner that have, in every one of `repos`, a live workflow AutoCraft is working
-   * on (running or waiting) whose steps include `step`'s task. No step: none.
+   * on (running or waiting) whose steps include `step`'s task (for the post-merge review step, or a PR whose workflow ended done through its
+   * merge lately), or for the main-fix step as owners says for a call that names no item. No step: none.
    */
   ownersFor: (c: { repos: readonly string[]; refs?: readonly ItemRef[]; step?: string; tier?: Tier }) => ReadonlySet<string>;
   /**
-   * The lowercase logins whose started work a call or job is (as ownersFor) and who have a runner token, connected or not, ready
-   * or not, cooling off or not, that may take it once it claims: the role rules, write permission, and its tier among the models
-   * the runner last reported (any tier before its first report). The taker rule counts them, so the work waits for their runner.
+   * The lowercase logins whose started work a call or job is (as ownersFor) and who have a runner token that holds the work (holdsWork),
+   * ready or not, that may take it once it claims: the role rules, write permission, and its tier among the models the runner last
+   * reported (any tier before its first report). The taker rule counts them, so the work waits for their runner.
    */
   waitersFor: (c: { prompt_id: string; repos: readonly string[]; refs?: readonly ItemRef[]; step?: string; tier?: Tier }) => ReadonlySet<string>;
   /**
@@ -69,7 +96,14 @@ export type StartedCalls = {
    * (`refusedToken`). The lease's side is boundTakeAllows in src/data/runners/cross.ts.
    */
   boundTakers: (c: { prompt_id: string; refs: readonly ItemRef[]; forLogin: string; tier?: Tier; refusedToken?: number | null }) => ReadonlySet<string>;
+  /**
+   * The part one of a call's people has in its work, to name them to a reader who may not see logins: approver, else starter, else taker.
+   * A call that names no item: approver for who approved Fix red main on `repos` (main-fix step), else none (an opted-in person).
+   */
+  roleOf: (login: string, c: { refs: readonly ItemRef[]; repos: readonly string[]; step?: string }) => OwnerRole | undefined;
 };
+
+export type OwnerRole = "approver" | "starter" | "taker";
 
 const NONE: ReadonlySet<never> = new Set();
 
@@ -111,7 +145,7 @@ export function readyWithRoom(v: RemoteView, login: string, tier?: Tier, exceptT
 function buildStarted(v: RemoteView): StartedCalls {
   const { snapshot, accepted, now: nowMs } = v;
   const { live, prs, merged } = snapshot.started;
-  const byItem = new Map<string, Set<string>>(), byMerged = new Map<string, Set<string>>();
+  const byItem = new Map<string, Set<string>>(), byMerged = new Map<string, Set<string>>(), approvers = new Map<string, Set<string>>();
   const add = (to: Map<string, Set<string>>, repo: string, number: number, logins: (string | null)[]) => {
     const key = `${repo}#${number}`;
     let s = to.get(key);
@@ -131,10 +165,26 @@ function buildStarted(v: RemoteView): StartedCalls {
   const taken = new Map<string, Row[]>();
   for (const { repo, number, w } of [...live.map((w) => ({ repo: w.repo, number: w.number, w })), ...prs.map((w) => ({ repo: w.repo, number: w.prNumber, w }))]) {
     add(byItem, repo, number, [w.started_by, w.approved_by]);
+    add(approvers, repo, number, [w.approved_by]);
     const key = `${repo}#${number}`;
     if (w.taken_by?.length) (taken.get(key) ?? taken.set(key, []).get(key)!).push(w);
   }
-  for (const p of merged) add(byMerged, p.repo, p.prNumber, [p.started_by, p.approved_by]);
+  for (const p of merged) {
+    add(byMerged, p.repo, p.prNumber, [p.started_by, p.approved_by]);
+    add(approvers, p.repo, p.prNumber, [p.approved_by]);
+  }
+  // Who approved Fix red main, by repo: the main-fix step's item-less calls there are theirs, the approver first; the people whose
+  // opt-in covers the repos take them while no runner of an approver can run them now.
+  const fixers = new Map<string, string>(snapshot.started.mainfix.map((a) => [a.repo, a.by.toLowerCase()]));
+  const optedIn = [...snapshot.settings].filter(([, set]) => set.fixRedMain);
+  const isApprover = (login: string, repos: readonly string[]): boolean => repos.length > 0 && repos.every((x) => fixers.get(x) === login);
+  const approvedFix = (repos: readonly string[], step?: string, tier?: Tier): ReadonlySet<string> => {
+    if (step !== MAINFIX_STEP || !repos.length || !repos.every((x) => fixers.has(x))) return NONE;
+    const by = new Set(repos.map((x) => fixers.get(x)!));
+    const out = new Set(by.size === 1 ? by : []);
+    if (optedIn.length && ![...by].some((l) => readyOf(l, tier))) for (const [login, set] of optedIn) if (fixRedMainCovers(set, repos)) out.add(login);
+    return out.size ? out : NONE;
+  };
   const runnersOf = new Map<string, { role: string; tokens: Map<number, Set<Tier>> }>();
   for (const r of snapshot.runners) {
     if (r.role === null || !freshReady(snapshot, r, nowMs)) continue;
@@ -144,9 +194,10 @@ function buildStarted(v: RemoteView): StartedCalls {
     runnersOf.set(login, u);
   }
   const runnerLogins = [...runnersOf.keys()];
-  // Every runner token, by login: its tiers as last reported, null before its first report.
+  // Every runner token that holds its user's started work, by login: its tiers as last reported, null before its first report.
   const tokensOf = new Map<string, { role: string; tiers: (Set<Tier> | null)[] }>();
   for (const r of snapshot.runners) {
+    if (!holdsWork(snapshot, r, nowMs)) continue;
     const login = r.login.toLowerCase();
     const u = tokensOf.get(login) ?? { role: r.role ?? "", tiers: [] };
     u.tiers.push(r.reportedAt === null ? null : tiersOf(r.models, accepted));
@@ -155,9 +206,10 @@ function buildStarted(v: RemoteView): StartedCalls {
   const tokenLogins = [...tokensOf.keys()];
   // The room's write rule: only a non-write permission confirmed within the cache's lifetime leaves a login out.
   const canWrite = canWriteOf(snapshot);
-  const owners = (refs: readonly ItemRef[], step?: string, tier?: Tier): ReadonlySet<string> => {
+  const owners = (refs: readonly ItemRef[], step?: string, tier?: Tier, repos: readonly string[] = []): ReadonlySet<string> => {
+    if (!refs.length) return approvedFix(repos, step, tier);
     const postmerge = step === POSTMERGE_STEP;
-    if (!refs.length || (!byItem.size && !(postmerge && byMerged.size))) return NONE;
+    if (!byItem.size && !(postmerge && byMerged.size)) return NONE;
     const of = (r: ItemRef): ReadonlySet<string> | undefined => {
       const key = `${r.repo}#${r.number}`, a = byItem.get(key), b = postmerge ? byMerged.get(key) : undefined;
       const t = (taken.get(key) ?? []).flatMap((w) => takersOf(w, tier));
@@ -167,17 +219,31 @@ function buildStarted(v: RemoteView): StartedCalls {
     if (!first || rest.some((s) => !s)) return NONE;
     return new Set([...first].filter((l) => rest.every((s) => s!.has(l))));
   };
-  /** owners(refs) with `refs`; without, those of `logins` with a working live workflow in every repo whose steps include the step's task. */
+  /**
+   * owners(refs) with `refs`; without, those of `logins` with a working live workflow in every repo whose steps include the step's task, and
+   * for the post-merge review step also those with a PR in every repo whose workflow ended done through its merge within MERGED_WORK_MS.
+   */
   const startedBy = (logins: readonly string[], c: { repos: readonly string[]; refs?: readonly ItemRef[]; step?: string; tier?: Tier }): ReadonlySet<string> => {
-    if (c.refs) return owners(c.refs, c.step, c.tier);
+    if (c.refs) return owners(c.refs, c.step, c.tier, c.repos);
     if (c.step === undefined || !c.repos.length) return NONE;
+    if (c.step === MAINFIX_STEP) {
+      const fix = approvedFix(c.repos, c.step, c.tier);
+      return new Set(logins.filter((l) => fix.has(l)));
+    }
     const task = taskOfStep(c.step);
     const working = live.filter((w) => WORKING.has(w.state) && ENTRY_TASKS[w.entry as Entry]?.has(task));
-    return new Set(logins.filter((l) => c.repos.every((x) => working.some((w) => w.repo === x && peopleOf(w, c.tier).some((b) => b?.toLowerCase() === l)))));
+    const mergedIn = (l: string, repo: string): boolean => c.step === POSTMERGE_STEP && merged.some((p) => p.repo === repo && [p.started_by, p.approved_by].some((b) => b?.toLowerCase() === l));
+    return new Set(logins.filter((l) => c.repos.every((x) => working.some((w) => w.repo === x && peopleOf(w, c.tier).some((b) => b?.toLowerCase() === l)) || mergedIn(l, x))));
   };
   const deniedOn = (login: string, repos: readonly string[]): boolean => repos.some((x) => !canWrite(login, x));
   return {
     owners, runnerLogins,
+    roleOf: (login, c) => {
+      const key = login.toLowerCase();
+      if (!c.refs.length) return c.step === MAINFIX_STEP && isApprover(key, c.repos) ? "approver" : undefined;
+      if (c.refs.some((r) => approvers.get(`${r.repo}#${r.number}`)?.has(key))) return "approver";
+      return c.refs.some((r) => byItem.get(`${r.repo}#${r.number}`)?.has(key) || byMerged.get(`${r.repo}#${r.number}`)?.has(key)) ? "starter" : "taker";
+    },
     tiersOf: (login) => new Set([...runnersOf.get(login.toLowerCase())?.tokens.values() ?? []].flatMap((t) => [...t])),
     canTake: (login, c) => {
       const u = runnersOf.get(login.toLowerCase());
@@ -216,6 +282,6 @@ export function heldFor(s: StartedCalls, c: HeldCall, login: string | null, nowM
   if (c.forLogin !== null || c.since < nowMs - STARTED_HOLD_MS) return null;
   const self = login?.toLowerCase() ?? null;
   const judging = judges(c.prompt_id);
-  for (const o of s.owners(c.refs, c.step, c.tier)) if (o !== self && !(judging && c.authors.has(o)) && s.canTake(o, c)) return o;
+  for (const o of s.owners(c.refs, c.step, c.tier, c.repos)) if (o !== self && !(judging && c.authors.has(o)) && s.canTake(o, c)) return o;
   return null;
 }

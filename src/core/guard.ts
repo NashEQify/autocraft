@@ -9,11 +9,12 @@ import { loadPass, loadPrFact } from "./facts.ts";
 import { loadRepoGuards } from "../data/control/index.ts";
 import { decideItem } from "./decide-item.ts";
 import { mayRun, repoPermission } from "./authority.ts";
-import { approvalOf, type By, type RepoApprovals, type RepoNeed, type Want } from "./gates.ts";
+import { writeOf, type By, type RepoGate, type RepoNeed, type Want } from "./gates.ts";
 import { ownImplementation } from "./implementation.ts";
 import { loadItemFact } from "./issue-facts.ts";
 import type { Action, ActionKind, Permission, Plan, PrFacts } from "./plan.ts";
 import type { Identity } from "../github/identity.ts";
+import type { RefusalCode } from "./codes.ts";
 import { botRepo } from "../discord/filing-repos.ts";
 import type { Db } from "../db/index.ts";
 
@@ -23,13 +24,14 @@ declare const guarded: unique symbol;
 export type Guarded<K extends ActionKind = ActionKind> = { readonly [guarded]: true; readonly scope: "pr"; readonly action: Want<K>; readonly head: string; readonly repo: string; readonly number: number; /** Who the write is made as, once its repo leaves the box account (src/github/identity.ts). */ readonly as: Identity };
 /** What the guard let through for an issue or PR in its item steps (labels, act, fix issue). Only `guardItem` makes one. */
 export type GuardedItem = { readonly [guarded]: true; readonly scope: "item"; readonly action: ItemWant; readonly repo: string; readonly number: number; readonly as: Identity };
-/** What the guard let through for a repo-level write (a label set, a fork, an issue, a batch branch): the approval and the global switch held. Only `guardRepo` makes one. */
+/** What the guard let through for a repo-level write (a label set, a fork, an issue, a batch branch): the repo's switch and the global switch held. Only `guardRepo` makes one. */
 export type GuardedRepo = { readonly [guarded]: true; readonly scope: "repo"; readonly need: RepoNeed; readonly repo: string; readonly as: Identity };
 /** "Submit for me" on Discord: one new issue, and its label, in `owner/repo` as the GitHub App. Only guardBotFiling makes one and only createBotIssue and labelBotIssue take it, so a filing-only repo gets no other write. */
 export type GuardedFiling = { readonly [guarded]: true; readonly scope: "filing"; readonly owner: string; readonly repo: string; readonly as: "app" };
 /** What an item or repo write accepts. A PR grant is left out: no caller writes with one, and a merge or CI grant must not type-check there. */
 export type Grant = GuardedItem | GuardedRepo;
-export type Refused = { refused: string };
+/** `code`: the gate rule that refused it, where one did (src/core/codes.ts). */
+export type Refused = { refused: string; code?: RefusalCode };
 /** An item action to guard: the Plan must hold the kind with the bucket, person action and source given. */
 export type ItemWant = Want & { id?: number; source?: string };
 /** The action to guard: `head` is the head the caller reviewed or worked on. `batch`: a member of a merge batch, which is in its batch state, not ready. */
@@ -107,7 +109,7 @@ async function check(db: Db, ref: Ref, a: Ask, by: By, live?: Live): Promise<{ a
   if (!f) return { refused: `${name}: not an open PR the pipeline tracks` };
   if (read) f = { ...f, ghState: read.state, head: read.head, draft: read.draft, mergeable: read.mergeable };
   const may = allows(f, a, by);
-  return may.ok ? { as: may.as } : { refused: `${name}: ${may.why.text}` };
+  return may.ok ? { as: may.as } : { refused: `${name}: ${may.why.text}`, code: may.why.code };
 }
 
 /** Lets one PR write through, or says why not. Call it right before the write. */
@@ -141,52 +143,49 @@ export async function guardBatchMerge(db: Db, batch: Ref & { head: string }, mem
 export async function guardItem(db: Db, ref: Ref, action: ItemWant, by: By, login?: string): Promise<GuardedItem | Refused> {
   const name = `${ref.repo}#${ref.number}`;
   const f = await loadItemFact(db, ref.repo, ref.number);
-  if (!f) return { refused: `${name}: not an open item the pipeline tracks` };
+  if (!f) return { refused: `${name}: not an open item the pipeline tracks`, code: "untracked" };
   const plan = decideItem(f);
   const due = plan.actions.find((x) => x.kind === action.kind
     && (action.bucket === undefined || x.params?.bucket === action.bucket)
     && (action.id === undefined || x.params?.id === action.id)
     && (action.source === undefined || x.params?.source === action.source));
   const may = mayRun({ facts: f, action: due ?? asAction(action, null) }, by);
-  if (!may.ok) return { refused: `${name}: ${may.why.text}` };
-  if (!due) return { refused: `${name}: the plan no longer has ${action.kind}${action.bucket ? `:${action.bucket}` : ""} (state ${plan.state}, ${actionsOf(plan)})` };
+  if (!may.ok) return { refused: `${name}: ${may.why.text}`, code: may.why.code };
+  if (!due) return { refused: `${name}: the plan no longer has ${action.kind}${action.bucket ? `:${action.bucket}` : ""} (state ${plan.state}, ${actionsOf(plan)})`, code: "unplanned" };
   return { scope: "item", action, repo: ref.repo, number: ref.number, as: login ? `user:${login}` : "app" } as unknown as GuardedItem;
 }
 
-/** The approvals of a repo and the global switch, read now (never from a settings snapshot). */
-export async function repoApprovals(db: Db, repo: string): Promise<RepoApprovals> {
-  const g = (await loadRepoGuards(db, [repo])).get(repo);
-  const a = g?.approvals ?? {};
-  return {
-    merge: !!a.merge, push: !!a.push, comment: !!a.comment, ci: !!a.ci, labels: !!a.labels, "fix-issue": !!a.fixissue, "main-fix": !!a.mainfix, status: !!a.prstatus,
-    pipelineOn: g?.pipelineOn ?? false,
-  };
+/** The repo's switch, the global switch and the repo's Fix red main approval, read now (never from a settings snapshot). */
+export async function repoGate(db: Db, repo: string): Promise<RepoGate> {
+  return (await loadRepoGuards(db, [repo])).get(repo) ?? { on: false, pipelineOn: false, mainFix: false };
 }
 
 /**
- * Lets a repo-level write through (no item behind it): the repo approval it needs (null: none) and, for the pipeline's own writes, the global switch.
- * `members`: the verdicts of the items the write serves: the merge's (src/merge/approval.ts) of the PRs a batch carries, or the
- * implementation's, or whether a person started or approved each item whose status comment it writes. A "merge", "fix-issue" or "status"
- * write passes without the repo's approval when every one of them passes, so a batch of PRs people approved one by one, an issue a person
- * queued, or the status comments of items people started, need no repo switch.
+ * Lets a repo-level write through (no item behind it): for automatic work (a `need` of a kind) the repo's switch and, for the pipeline's
+ * own writes, the global switch. `members`: the verdicts of the items the write serves: the merge's (src/merge/approval.ts) of the PRs a
+ * batch carries, or the implementation's, or whether a person started or approved each item whose status comment it writes, or whose
+ * merge a person approved for the follow-up issues of its post-merge review, or the items whose labels need the definitions created. A
+ * "merge", "fix-issue", "status", "comment" or "labels" write passes without the repo's switch when every one of them passes, so a batch
+ * of PRs people approved one by one, an issue a person queued, the status comments of items people started, the follow-ups of merges
+ * people approved, or the labels of items people started, run in a repo that is off.
  */
 export async function guardRepo(db: Db, repo: string, need: RepoNeed, by: By, login?: string, o: { members?: readonly { ok: boolean }[] } = {}): Promise<GuardedRepo | Refused> {
-  const why = repoPermission(await repoApprovals(db, repo), need, by, repo, o.members);
+  const why = repoPermission(await repoGate(db, repo), need, by, repo, o.members);
   // `login`: the person pressing the button right now (a conversation card), who acts as themselves.
-  return why ? { refused: `${repo}: ${why.text}` } : ({ scope: "repo", need, repo, as: login ? `user:${login}` : "app" } as unknown as GuardedRepo);
+  return why ? { refused: `${repo}: ${why.text}`, code: why.code } : ({ scope: "repo", need, repo, as: login ? `user:${login}` : "app" } as unknown as GuardedRepo);
 }
 
 /** Lets a stage that starts work on a PR take it (the pipeline's account is assigned): the action the work ends in may run. */
 export async function guardClaim(db: Db, ref: Ref, action: Want, by: By): Promise<GuardedRepo | Refused> {
   const f = await loadPrFact(db, ref.repo, ref.number);
-  if (!f) return { refused: `${ref.repo}#${ref.number}: not an open PR the pipeline tracks` };
+  if (!f) return { refused: `${ref.repo}#${ref.number}: not an open PR the pipeline tracks`, code: "untracked" };
   const may = mayRun({ facts: f, action: asAction(action, f.head) }, by);
-  return may.ok ? ({ scope: "repo", need: approvalOf(f, action), repo: ref.repo, as: "app" } as unknown as GuardedRepo) : { refused: `${ref.repo}#${ref.number}: ${may.why.text}` };
+  return may.ok ? ({ scope: "repo", need: writeOf(f, action), repo: ref.repo, as: "app" } as unknown as GuardedRepo) : { refused: `${ref.repo}#${ref.number}: ${may.why.text}`, code: may.why.code };
 }
 
 /**
  * Lets the Discord bot's issue for a reporter through: a repo the bot offers (public and tracked, or filing-only), with its
- * owner. Filing for a reporter is not a pipeline action, so neither the repo's approvals nor its Pipeline switch apply.
+ * owner. Filing for a reporter is the reporter's own issue, not AutoCraft's work, so the repo's switch does not apply.
  */
 export async function guardBotFiling(db: Db, repo: string): Promise<GuardedFiling | Refused> {
   const r = await botRepo(db, repo);

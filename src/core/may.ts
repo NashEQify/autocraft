@@ -1,6 +1,6 @@
-import type { StepApproval } from "../data/control/types.ts";
+import type { SwitchedOn } from "../data/control/types.ts";
 import type { ActionState, EndedWorkflow, Preapproval, WorkflowAction } from "../data/workflow/types.ts";
-import { RULE_STARTER, type ItemWorkflow } from "../workflow/types.ts";
+import { authorAsk, RULE_STARTER, type ItemWorkflow } from "../workflow/types.ts";
 import type { RefusalCode } from "./codes.ts";
 import { acceptedHeads, chainsOwn, type OwnPush } from "./evidence.ts";
 
@@ -17,6 +17,8 @@ export type WorkflowGate = {
   accepted?: readonly string[];
   /** Its merge leg on the PR while the leg is active; null before it starts and once it ended (cancelled, failed). */
   leg: { state: string; head: string | null } | null;
+  /** The PR's workflow waits for its author's push (src/workflow/types.ts authorAsk). */
+  waitsForAuthor?: true;
 };
 
 /**
@@ -30,7 +32,7 @@ export function workflowGate(w: ItemWorkflow | null | undefined, o: { legs?: rea
   return {
     live: true, entry: w.entry === "fixup" ? "fix-up" : w.entry, state: w.state, startedBy: w.startedBy, approvedBy: w.approvedBy, approvedAt: w.approvedAt,
     blocker: w.blocker, baseHead: w.kind === "issue" ? leg?.head ?? null : w.baseHead, accepted: acceptedHeads(w, legs),
-    leg: leg ? { state: leg.state, head: leg.head } : null,
+    leg: leg ? { state: leg.state, head: leg.head } : null, ...(authorAsk(w) ? { waitsForAuthor: true as const } : {}),
   };
 }
 
@@ -38,7 +40,7 @@ export type MayResult = { ok: true; as: "person" | "repo"; by: string } | { ok: 
 
 const person = (by: string): MayResult => ({ ok: true, as: "person", by });
 const refuse = (code: RefusalCode, why: string): Extract<MayResult, { ok: false }> => ({ ok: false, code, why });
-const REPO_OFF = "An operator, or a maintainer of the repo, turns it on on the Repos page.";
+const REPO_OFF = "Automatic work is off for the repo; a maintainer starts the item, or switches automatic work on.";
 const ENDS_WITH_RECOMMENDATION = "Nobody approved this yet; the workflow ends with a recommendation.";
 
 /** Workflow ends by which a person took the item out of the pipeline: nothing merges it until someone starts it again. */
@@ -50,7 +52,8 @@ const ENDED_WHY: Partial<Record<EndedWorkflow, string>> = {
 };
 
 export type MergeInputs = {
-  repoApproval: StepApproval | null;
+  /** Who switched the repo on; null while it is off. */
+  repoOn: SwitchedOn | null;
   workflow: WorkflowGate | null;
   /** Without a live workflow: how the latest one of the PR, or of the issue it implements, ended. */
   ended: EndedWorkflow | null;
@@ -68,7 +71,7 @@ export function handsOff(f: Pick<MergeInputs, "ended" | "duplicates">): Extract<
   return f.duplicates?.length ? refuse("duplicate", `It duplicates ${f.duplicates.join(", ")}; it merges once a maintainer starts it.`) : null;
 }
 
-/** Whether the merge of the PR at `head` is approved, by a person or by the repo. A started PR merges only once handed over (`mayMerge`). */
+/** Whether the merge of the PR at `head` is approved, by a person or by the repo's switch. A started PR merges only once handed over (`mayMerge`). */
 export function mergeApproved(f: MergeInputs): MayResult {
   const w = f.workflow;
   if (w?.live) {
@@ -77,7 +80,7 @@ export function mergeApproved(f: MergeInputs): MayResult {
     if (w.approvedBy === null && w.entry !== "merge") return refuse("not-approved", ENDS_WITH_RECOMMENDATION);
     return person(w.approvedBy ?? w.startedBy);
   }
-  return handsOff(f) ?? (f.repoApproval ? { ok: true, as: "repo", by: f.repoApproval.by } : refuse("repo-approval", REPO_OFF));
+  return handsOff(f) ?? (f.repoOn ? { ok: true, as: "repo", by: f.repoOn.by } : refuse("repo-off", REPO_OFF));
 }
 
 /**
@@ -92,12 +95,12 @@ export function mayMerge(f: MergeInputs): MayResult {
   return refuse("not-handed-over", w.leg ? "The merge waits for the workflow's steps to hand it over." : "The workflow's merge is not under way; it merges once the workflow hands it over.");
 }
 
-/** Whose merge the pull request of an implementation is, once its issue's workflow is approved; null before. */
+/** Who approved the workflow's merge (an implementation's pull request merges for them); null before anyone has. */
 export const mergesFor = (w: Pick<ItemWorkflow, "approvedBy"> | null | undefined): string | null => w?.approvedBy ?? null;
 
 export function mayPush(f: {
   kind: "fixup" | "cifix" | "conflict";
-  repoApproval: StepApproval | null;
+  repoOn: SwitchedOn | null;
   workflow: WorkflowGate | null;
   operatorFix: boolean;
   by?: string;
@@ -114,7 +117,7 @@ export function mayPush(f: {
     }
     return w.entry !== "review" || w.approvedBy !== null ? person(w.approvedBy ?? w.startedBy) : refuse("not-approved", ENDS_WITH_RECOMMENDATION);
   }
-  return f.repoApproval ? { ok: true, as: "repo", by: f.repoApproval.by } : refuse("repo-approval", REPO_OFF);
+  return f.repoOn ? { ok: true, as: "repo", by: f.repoOn.by } : refuse("repo-off", REPO_OFF);
 }
 
 /** States of a person action that waits for its person's sign-in or access. */

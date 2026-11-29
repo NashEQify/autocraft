@@ -4,10 +4,10 @@ import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import { itemsStartedSince, limitResets } from "./cross.ts";
 import { loadHeldLeaseKeys } from "./leases.ts";
-import { CALL_WAIT_LIMIT, RUNNER_STOPPED } from "./fragments.ts";
+import { PACED_SUMMARY, RUNNER_STOPPED } from "./fragments.ts";
 import { loadLiveJobs } from "./queue.ts";
 import { approvedOf, nowIso, numberOf, perItemOf } from "./sql.ts";
-import type { EndedJob, FpRecord, JobState, LaneInputs, LaneRun, LaneStateKind, LaneStatePut, LaneStateRow, StoredLane, StoredLaneItems, StreakRow, WorkflowFailure } from "./types.ts";
+import type { EndedJob, FpRecord, JobState, LaneInputs, LaneRun, LaneStateKind, LaneStatePut, LaneStateRow, StoredLane, StoredLaneItems, StallRecord, StreakRow, WorkflowFailure } from "./types.ts";
 
 const PIPELINE_USER = "pipeline";
 /** Pipeline jobs of the last this-many ids are looked at for failure streaks; older failures no longer delay anything. */
@@ -17,6 +17,12 @@ const STREAK_ROWS = 12;
 
 /** The start of the UTC day that `ms` falls in, as job times are stored. */
 export const dayStart = (ms: number): string => `${new Date(ms).toISOString().slice(0, 10)}T00:00:00.000Z`;
+
+/** A job the GitHub write pacing held back, which says nothing about its items: one that ended waiting for the budget, or failed as paced. */
+const notPaced = (db: Db, eb: kx.AnyEb) => eb.and([
+  eb.not(kx.like(db, eb.fn.coalesce("error", eb.val("")), eb.val("write paced:%"))),
+  eb.not(kx.like(db, eb.fn.coalesce("summary", eb.val("")), eb.val(`${PACED_SUMMARY}%`))),
+]);
 
 /** Postgres reads a JSON number as text. */
 const laneNum = (n: unknown): number | null => (n === null || n === undefined ? null : Number(n));
@@ -36,7 +42,7 @@ export async function loadLaneInputs(db: Db, nowMs: number): Promise<LaneInputs>
   const recent = q.k.selectFrom("jobs").select((eb) => ["step", "repo", "id", "state", "error", "ended_at", laneNumber(eb)])
     .where("id", ">", windowStart)
     .where("requested_by", "=", PIPELINE_USER).where("state", "in", ["done", "failed"])
-    .where((eb) => eb.and([notStopped(eb), eb.not(kx.like(db, eb.fn.coalesce("error", eb.val("")), eb.val("write paced:%")))]));
+    .where((eb) => eb.and([notStopped(eb), notPaced(db, eb)]));
   const ranked = q.k.selectFrom(recent.as("j")).select((eb) => ["j.step", "j.repo", "j.id", "j.state", "j.error", "j.ended_at", "j.lane_number",
     eb.fn.agg<number>("row_number").over((o) => o.partitionBy(["j.step", "j.repo", "j.lane_number"]).orderBy("j.id", "desc")).as("rn"),
     eb.fn.max<number | null>(eb.case().when("j.state", "=", "done").then(eb.ref("j.id")).end()).over((o) => o.partitionBy(["j.step", "j.repo", "j.lane_number"])).as("last_ok")]);
@@ -155,26 +161,24 @@ export async function claimMark(db: Db, name: string, nowMs: number, minGapMs: n
 }
 
 /**
- * The pipeline's ended jobs of the approved lane (one PR each) of `steps` for the PRs `refs`, that ended after `since`, oldest first.
- * A job the runner stopped and one whose write the pacing held back are left out, as the failure streaks leave them out; so is one whose model
- * call no Task Runner took in time: it says a Task Runner was away, not that the step fails. A job stopped at its deadline ran, and counts.
+ * The pipeline's ended jobs of the approved lane (one PR each) of `steps` for the PRs `refs` that ended after `since`, among the last
+ * STREAK_WINDOW job ids, oldest first. Which count as the item's own failures is the workflow's call (src/workflow/advance.ts laneFailures).
  */
 export async function loadLaneRuns(db: Db, refs: readonly { repo: string; number: number }[], since: string, steps: readonly string[]): Promise<LaneRun[]> {
   if (!refs.length || !steps.length) return [];
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("jobs").select((_eb) => ["repo", "step", "id", "state", "ended_at", numberOf(db).as("number")])
+  const rows = await q.all(q.k.selectFrom("jobs").select(["repo", "step", "id", "state", "ended_at", "error"]).select(() => [numberOf(db).as("number"), kx.jsonText(db, "params", "$.head").as("head")])
+    .where("id", ">", (eb) => eb(eb.selectFrom("jobs as mx").select((e) => e.fn.max<number>("mx.id").as("m")), "-", STREAK_WINDOW))
     .where("requested_by", "=", PIPELINE_USER).where("ended_at", ">", since).where("state", "in", ["done", "failed"])
     .where((eb) => kx.inList(db, eb.ref("step"), steps)).where((eb) => kx.inList(db, eb.ref("repo"), [...new Set(refs.map((r) => r.repo))]))
-    .where((eb) => {
-      const error = eb.fn.coalesce("error", eb.val(""));
-      return eb.and([approvedOf(db, eb), eb(error, "<>", RUNNER_STOPPED), eb(error, "<>", CALL_WAIT_LIMIT),
-        eb.not(kx.like(db, error, eb.val("write paced:%")))]);
-    })
+    .where(kx.inList(db, numberOf(db), [...new Set(refs.map((r) => r.number))], "bigint"))
+    .where((eb) => approvedOf(db, eb)).where((eb) => notPaced(db, eb))
     .orderBy("id"));
   const wanted = new Set(refs.map((r) => `${r.repo}#${r.number}`));
   return rows.flatMap((r) => {
     const number = r.number === null ? NaN : Number(r.number);
-    return r.repo !== null && r.ended_at !== null && wanted.has(`${r.repo}#${number}`) ? [{ repo: r.repo, number, step: r.step, id: Number(r.id), state: r.state as LaneRun["state"], endedAt: r.ended_at }] : [];
+    return r.repo !== null && r.ended_at !== null && wanted.has(`${r.repo}#${number}`)
+      ? [{ repo: r.repo, number, step: r.step, id: Number(r.id), state: r.state as LaneRun["state"], endedAt: r.ended_at, head: (r.head as string | null) ?? null, error: r.error }] : [];
   });
 }
 
@@ -198,4 +202,40 @@ export async function loadWorkflowFailures(db: Db): Promise<WorkflowFailure[]> {
   const q = queryDb(db);
   const r = await q.get(q.k.selectFrom("lane_state").select("value").where("kind", "=", "mark").where("step", "=", WORKFLOW_FAILURES_MARK).where("repo", "=", ""));
   return workflowFailuresOf(r?.value);
+}
+
+/** The lane_state mark of the workflows and batches the stall guard tracks (src/workflow/stall-guard.ts), as the runner stored them last. */
+export const STALLS_MARK = "stalls";
+
+/** Parses the stored mark; an empty or unreadable one is none. */
+export function stallsOf(value: string | null | undefined): StallRecord[] {
+  if (!value) return [];
+  try {
+    const v = JSON.parse(value) as unknown;
+    return Array.isArray(v) ? v.filter((x): x is StallRecord => !!x && typeof x === "object" && typeof (x as StallRecord).key === "string" && typeof (x as StallRecord).since === "string") : [];
+  } catch { return []; }
+}
+
+export async function saveStalls(db: Db, list: readonly StallRecord[]): Promise<void> {
+  await saveLaneState(db, [{ kind: "mark", step: STALLS_MARK, value: list.length ? JSON.stringify(list) : "" }]);
+}
+
+export async function loadStalls(db: Db): Promise<StallRecord[]> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("lane_state").select("value").where("kind", "=", "mark").where("step", "=", STALLS_MARK).where("repo", "=", ""));
+  return stallsOf(r?.value);
+}
+
+/**
+ * Deletes the job fingerprints that could hold an item back as unchanged since a job that handled nothing (the stall guard's re-plan):
+ * the per-item ones of its `numbers` (itemFpStep), and the repo jobs' of the `steps` whose lanes work its due actions.
+ */
+export async function dropItemFps(db: Db, items: readonly { repo: string; numbers: readonly number[]; steps: readonly string[] }[]): Promise<number> {
+  const wanted = items.filter((i) => i.numbers.length || i.steps.length);
+  if (!wanted.length) return 0;
+  const q = queryDb(db);
+  return (await q.run(q.k.deleteFrom("lane_state").where("kind", "=", "fp").where((eb) => eb.or(wanted.map((i) => eb.and([
+    eb("repo", "=", i.repo),
+    eb.or([...i.numbers.map((n) => kx.like(db, eb.ref("step"), eb.val(`%:pr:${n}`))), ...(i.steps.length ? [kx.inList(db, "step", [...i.steps])] : [])]),
+  ])))))).changes;
 }

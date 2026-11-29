@@ -8,13 +8,14 @@ import { selectPrBuilds, setPerDay, setScope } from "../src/prbuild/select.ts";
 import { prBuildView } from "../src/prbuild/view.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { cols } from "../src/db/kx.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 const sha = (c: string) => c.repeat(40);
 const noFetch = { baseOf: async () => "b".repeat(40), fetchCrates: async () => ({ ok: true as const, rust: true, crates: [] }) };
 
 async function setup() {
   const db = await connectDb(":memory:");
-  await db.run(db.k.insertInto("repos").values([{ name: "app", visibility: "public" }, { name: "vault", visibility: "private" }]));
+  await putRepos(db, [{ name: "app", visibility: "public" }, { name: "vault", visibility: "private" }]);
   for (const r of ["app", "vault"]) await db.run(db.k.insertInto("tracked_repos").values({ name: r, pipeline: 1 }));
   const add = async (repo: string, number: number, author: string, assoc: string, head: string) =>
     await db.run(db.k.insertInto("items").values({ repo, number, kind: "pr", state: "OPEN", author, author_association: assoc, head_oid: head, is_draft: 0, created_at: `2026-11-0${number}T00:00:00Z` }));

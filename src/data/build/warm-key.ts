@@ -14,4 +14,7 @@ export const PENDING_UPDATE_KEY = "worker_update_pending";
 export const UPDATE_FAILURES_KEY = "worker_update_failures";
 export const ENDPOINT_KEY = "leader:runner:endpoint";
 export const warmBytesKey = (key: string): string => `warm_bytes:${key}`;
+/** Whether a reflink from `node`'s warm store into a build pod's volume worked, as the pod's last probe found ("1" or "0"). */
+export const warmReflinkKey = (node: string): string => `warm_reflink:${node}`;
 export const warmRebuildKey = (repo: string): string => `warm_rebuild:${repo}`;
+export const mirrorSourcesKey = (repo: string): string => `mirror_git_sources:${repo}`;

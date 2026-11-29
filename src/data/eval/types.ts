@@ -37,7 +37,7 @@ export type EvalFacts = {
   queuedCalls: { id: number; jobId: number | null; step: string; promptId: string; repo: string | null; queuedSince: number; noTakerSince: number | null; refs: { repo: string; number: number }[] }[];
   runners: { readiness: string; reportedAt: number; slots: number | null; busy: number | null }[];
   liveJobs: { id: number; step: string; repo: string | null; state: "queued" | "running"; requestedAt: string; startedAt: string | null }[];
-  endedJobs: { id: number; step: string; repo: string | null; state: string; error: string | null; items: number; acted: number; endedAt: string }[];
+  endedJobs: { id: number; step: string; repo: string | null; state: string; error: string | null; summary: string | null; items: number; acted: number; endedAt: string }[];
   audit: { rowid: number; at: string; action: string; target: string | null; error: string | null; step: string | null }[];
   answers: { id: number; repo: string; number: number; kind: string; at: string; live: boolean; touchedAfter: boolean }[];
   merged: { repo: string; number: number; mergedAt: string; calls: number; costUsd: number; byPrompt: Record<string, number> }[];

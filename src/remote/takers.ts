@@ -1,9 +1,11 @@
 // Takers in the user-local model queue: whether some Task Runner may take calls on a repo now, and what happens when none
 // can. A taker is a fresh, ready Task Runner (helpers.ts) of a user who is not cooled off (cooloff.ts) and who may take the
 // call (runnerTakes: role rules, write permission by the room's rule roomCanWrite, My repos narrowed by the runner's own
-// list), busy or not. A Manual only user's runner (manual-only.ts) is a taker, since the user may pick the call, though it is
-// no room. For work its user started or approved (started.ts) a runner is a taker whatever its My repos, tasks and items, and
-// whether or not it is connected and ready. takerTest is the one taker rule: pools and the runner's job starts skip work without a taker, the
+// list), busy or not. A Manual only user's runner (manual-only.ts) is no taker for automatic work, which it never claims: only
+// for the calls it claims (work its user started or approved, calls bound to its user or taken over, follow-ups and picks, main-fix calls
+// of repos its user opted in to fix, fix-red-main.ts). For work
+// its user started or approved (started.ts) a runner is a taker whatever its My repos, tasks and items, ready or not, while it
+// holds the work (it reported lately, or its usage limit or cool-off has a known end). takerTest is the one taker rule: pools and the runner's job starts skip work without a taker, the
 // dashboard's minute maintenance runs sweepTakers: a queued call with no taker for NO_TAKER_MS is withdrawn, and pipeline-on
 // repos with no taker are recorded for the remote-no-taker health check. Follow-up turns and calls with a pick that counts
 // keep their own rules (calls.ts awaitCall, picks). A call bound to a user (a maintainer's conversation turn) has a taker only
@@ -13,7 +15,7 @@ import { NO_TAKER_PREFIX } from "./calls.ts";
 import { t, tk } from "../i18n/index.ts";
 import { orderedOf, type Cand } from "./cands.ts";
 import { pickCounts } from "./picks-rules.ts";
-import { heldForOwner, STARTED_HOLD_MS, startedOf } from "./started.ts";
+import { heldForOwner, STARTED_HOLD_MS, startedOf, type OwnerRole } from "./started.ts";
 import { acceptedModels } from "./mode.ts";
 import type { Tier } from "./protocol.ts";
 import { roleFits, runnerTakes } from "./rules.ts";
@@ -23,7 +25,7 @@ import { itemsFit, TASK_ITEMS, TASK_ITEMS_TITLE, type TaskItems } from "./task-i
 import type { ItemRef } from "../../web/src/api/types.ts";
 import { scaled } from "./time-scale.ts";
 import type { Db } from "../db/index.ts";
-import { loadSweepState, loadTakerSignature, loadUserSettings, pickerLoginsOf, saveTakerSweep, takeableBound, withdrawGoneCalls } from "../data/runners/index.ts";
+import { loadSweepState, loadTakerSignature, loadUserSettings, MAINFIX_STEP, pickerLoginsOf, saveTakerSweep, takeableBound, withdrawGoneCalls } from "../data/runners/index.ts";
 import { canWriteOf, itemFilterIn, loadView, settingsOf, takersIn, type RemoteView, type Runner } from "./view.ts";
 import { itemFilterOf } from "./task-items.ts";
 import { STATUS_FRESH_MS } from "./helpers.ts";
@@ -72,7 +74,12 @@ export function takerTestIn(v: RemoteView): (c: TakerCall) => boolean {
     ? runners.some((r) => bound(r, c.forLogin!.toLowerCase(), c))
       // An item workflow's bound work also has a taker in the runners of a person who took it (started.ts boundTakers).
       || (!!c.refs?.length && [...owner.boundTakers({ prompt_id: c.prompt_id, refs: c.refs, forLogin: c.forLogin, ...(c.tier && { tier: c.tier }), refusedToken: c.refusedToken ?? null })].some((l) => runners.some((r) => bound(r, l, c))))
-    : runners.some((r) => !(c.someTask && r.skip.size >= TASK_CHOICES.length) && !(c.filtered && !r.items) && runnerTakes(r, c, canWrite)) || owner.waitersFor(c).size > 0;
+    : runners.some((r) => !(c.someTask && r.skip.size >= TASK_CHOICES.length) && !(c.filtered && !r.items) && autoTakes(r, c, canWrite)) || owner.waitersFor(c).size > 0;
+}
+
+/** Whether a runner takes `c` as automatic work: runnerTakes, and its user is not on Manual only. */
+function autoTakes(r: Runner, c: Parameters<typeof runnerTakes>[1], canWrite: (login: string, repo: string) => boolean): boolean {
+  return !r.manual && runnerTakes(r, c, canWrite);
 }
 
 /** Why a person's Task Runner cannot claim now: no fresh report, held for its plan usage, cooling off, or another readiness. */
@@ -87,13 +94,16 @@ export async function waitingOn(db: Db, c: TakerCall, nowMs: number = Date.now()
   return waitingOnIn(await loadView(db, nowMs), c);
 }
 
-/** One person whose Task Runner a call waits for, and why; `until`: for a usage limit, the earliest time one of their runners reported it ends. */
-export type RunnerWait = { login: string; hold: RunnerHold; until: number | null };
+/**
+ * One person whose Task Runner a call waits for, and why; `until`: for a usage limit, the earliest time one of their runners reported it ends;
+ * `role`: their part in the work (StartedCalls.roleOf), which names them to a reader who may not see logins.
+ */
+export type RunnerWait = { login: string; hold: RunnerHold; until: number | null; role?: OwnerRole };
 
 export function waitingOnIn(v: RemoteView, c: TakerCall): RunnerWait[] {
   const runners = takersIn(v), canWrite = canWriteOf(v.snapshot), s = startedOf(v);
-  if (runners.some((r) => runnerTakes(r, c, canWrite)) || [...s.ownersFor(c)].some((o) => s.canTake(o, c))) return [];
-  return [...s.waitersFor(c)].sort().map((login) => runnerHoldOf(v, login));
+  if (runners.some((r) => autoTakes(r, c, canWrite)) || [...s.ownersFor(c)].some((o) => s.canTake(o, c))) return [];
+  return [...s.waitersFor(c)].sort().map((login) => ({ ...runnerHoldOf(v, login), role: s.roleOf(login, { refs: c.refs ?? [], repos: c.repos, ...(c.step !== undefined && { step: c.step }) }) }));
 }
 
 /** Why none of `login`'s Task Runners can claim now (RunnerWait), for a login whose runners cannot. */
@@ -106,18 +116,35 @@ export function runnerHoldOf(v: RemoteView, login: string): RunnerWait {
 }
 
 const HOLD_TEXT: Record<RunnerHold, string> = { offline: tk("offline"), "usage-limit": tk("usage limit"), "cooling-off": tk("cooling off"), "not-ready": tk("not ready") };
-const hhmm = (ms: number): string => new Date(ms).toISOString().slice(11, 16);
+export const hhmm = (ms: number): string => new Date(ms).toISOString().slice(11, 16);
 
 /**
  * The line of work that waits for one person's Task Runner (waitingOnIn, or loginWaitIn's renewal), in the words of the item's state
  * line (src/workflow/waits.ts). `shown`: the reader may see whose runner it is and why it cannot claim (operators and maintainers);
- * others read only that it waits for a Task Runner.
+ * others read the person by role (hiddenWaitText).
  */
 export function runnerWaitText(w: RunnerWait | { login: string; renewsAt: number }, shown: boolean): string {
-  if (!shown) return t("Waiting for a Task Runner");
+  if (!shown) return "renewsAt" in w ? t("Waiting for a Task Runner") : hiddenWaitText(w);
   if ("renewsAt" in w) return t("Waiting for {login}'s Task Runner (login renews at {time} UTC)", { login: w.login, time: hhmm(w.renewsAt) });
   const why = w.until !== null ? t("{hold} until {time} UTC", { hold: t(HOLD_TEXT[w.hold]), time: hhmm(w.until) }) : t(HOLD_TEXT[w.hold]);
   return t("Waiting for {login}'s Task Runner ({why})", { login: w.login, why });
+}
+
+/** A hidden wait line names the person by their part in the work. */
+const ROLE_WAIT: Record<OwnerRole, string> = {
+  approver: tk("Waiting for the approver's Task Runner"), starter: tk("Waiting for the starter's Task Runner"), taker: tk("Waiting for the Task Runner of a person who took the work"),
+};
+const ROLE_OFFLINE: Record<OwnerRole, string> = {
+  approver: tk("Waiting for the approver's Task Runner (offline)"), starter: tk("Waiting for the starter's Task Runner (offline)"), taker: tk("Waiting for the Task Runner of a person who took the work (offline)"),
+};
+
+/**
+ * runnerWaitText for a reader who may not see logins or usage: the person by their role in the work, and only whether their runner is
+ * offline; without a role, that it waits for a Task Runner.
+ */
+export function hiddenWaitText(w: Pick<RunnerWait, "hold" | "role">): string {
+  if (!w.role) return t("Waiting for a Task Runner");
+  return t((w.hold === "offline" ? ROLE_OFFLINE : ROLE_WAIT)[w.role]);
 }
 
 /**
@@ -128,7 +155,7 @@ export function runnerWaitText(w: RunnerWait | { login: string; renewsAt: number
  */
 export function loginWaitIn(v: RemoteView, c: TakerCall): { login: string; at: number } | null {
   const canWrite = canWriteOf(v.snapshot), s = startedOf(v), owners = s.ownersFor(c);
-  const now = takersIn(v).filter((r) => runnerTakes(r, c, canWrite) || (owners.has(r.login.toLowerCase()) && s.canTake(r.login, c)));
+  const now = takersIn(v).filter((r) => autoTakes(r, c, canWrite) || (owners.has(r.login.toLowerCase()) && s.canTake(r.login, c)));
   if (!now.length || now.some((r) => (r.row.loginRenewsAt ?? 0) <= v.now)) return null;
   const first = now.reduce((a, b) => (b.row.loginRenewsAt! < a.row.loginRenewsAt! ? b : a));
   return { login: first.login, at: first.row.loginRenewsAt! };
@@ -137,14 +164,18 @@ export function loginWaitIn(v: RemoteView, c: TakerCall): { login: string; at: n
 /**
  * Whether a taker other than the runner token `exceptToken` (null: any) may take `c` on `c.tier` now: where a call that a
  * model's safety filter declined can run once more (calls.ts submitCall). A bound call counts only its user's runners and, for an
- * item workflow's bound work, the runners of a person who took it while its user's cannot run it (started.ts boundTakers).
+ * item workflow's bound work, the runners of a person who took it while its user's cannot run it (started.ts boundTakers); an unbound
+ * call also the runners of the people whose started work it is (StartedCalls.ownersFor).
  */
 export function tierTaker(v: RemoteView, c: TakerCall & { tier: Tier }, exceptToken: number | null): boolean {
-  const canWrite = canWriteOf(v.snapshot);
-  const logins = c.forLogin ? new Set([c.forLogin.toLowerCase(), ...(c.refs?.length ? startedOf(v).boundTakers({ prompt_id: c.prompt_id, refs: c.refs, forLogin: c.forLogin, tier: c.tier, refusedToken: exceptToken }) : [])]) : null;
+  const canWrite = canWriteOf(v.snapshot), s = startedOf(v);
+  const logins = c.forLogin ? new Set([c.forLogin.toLowerCase(), ...(c.refs?.length ? s.boundTakers({ prompt_id: c.prompt_id, refs: c.refs, forLogin: c.forLogin, tier: c.tier, refusedToken: exceptToken }) : [])]) : null;
+  // An unbound call also runs on a runner of the people whose started work it is, whatever their My repos, tasks or Manual only.
+  const owners = logins ? null : s.ownersFor({ repos: c.repos, ...(c.refs && { refs: c.refs }), ...(c.step !== undefined && { step: c.step }), tier: c.tier });
+  const asPerson = (r: Runner): boolean => roleFits(r.role, c) && c.repos.every((x) => canWrite(r.login, x));
   return takersIn(v).some((r) => r.tokenId !== exceptToken && r.tiers.has(c.tier) && (logins
-    ? logins.has(r.login.toLowerCase()) && roleFits(r.role, c) && c.repos.every((x) => canWrite(r.login, x))
-    : runnerTakes(r, c, canWrite)));
+    ? logins.has(r.login.toLowerCase()) && asPerson(r)
+    : autoTakes(r, c, canWrite) || (owners!.has(r.login.toLowerCase()) && asPerson(r))));
 }
 
 /** A key equal for two units exactly when the same users of `logins` take them under their item choices (task-items.ts); "" when none does. */
@@ -191,16 +222,29 @@ export async function ownTaker(db: Db, login: string, c: { prompt_id: string; re
   return takerTestIn(await loadView(db, nowMs))({ ...c, forLogin: login });
 }
 
+/** The error of a call withdrawn because the only Task Runners that would take it are on Manual only, which take no automatic work. */
+export const manualOnlyReason = (repos: readonly string[]): string =>
+  `${NO_TAKER_PREFIX} ${repos.length ? `on ${repos.join(", ")}` : "that name no repo"}: no Task Runner takes automatic work there (the Task Runners that would are on Manual only)`;
+
+/** The error of a main-fix call (src/mainfix) withdrawn because no Task Runner that takes Fix red main on its repo (fix-red-main.ts) is ready. */
+export const fixRedMainReason = (repos: readonly string[]): string =>
+  `${NO_TAKER_PREFIX} on ${repos.join(", ")}: no Task Runner with Fix red main on for ${repos.length === 1 ? "this repo" : "these repos"} is ready`;
+
 /** The error of a bound call withdrawn because none of its user's Task Runners is ready: its caller skips the work (NoTakerError). */
 export const noOwnRunnerReason = (login: string): string => `${NO_TAKER_PREFIX} for ${login}: none of their Task Runners is connected and ready`;
 
-/** Why no taker takes a call `takes` says no to: its user's runners for a bound call; else its repos, else its task, else the item choices of the runners that take the rest. */
-function whyNoTaker(v: RemoteView, takes: (c: TakerCall) => boolean, c: { prompt_id: string; repos: readonly string[]; step: string; forLogin?: string | null }): string {
+/**
+ * Why no taker takes a call `takes` says no to: its user's runners for a bound call; for a main-fix call that names no item, that no runner
+ * with Fix red main on for its repos is ready; else its repos (Manual only when such a runner would take them), else its task, else the item
+ * choices of the runners that take the rest.
+ */
+function whyNoTaker(v: RemoteView, takes: (c: TakerCall) => boolean, c: { prompt_id: string; repos: readonly string[]; step: string; forLogin?: string | null; refs?: readonly ItemRef[] }): string {
   if (c.forLogin) return noOwnRunnerReason(c.forLogin);
-  if (!takes({ prompt_id: c.prompt_id, repos: c.repos })) return noTakerReason(c.repos);
-  if (!takes({ prompt_id: c.prompt_id, repos: c.repos, step: c.step })) return noTakerReason(c.repos, c.step);
+  if (c.step === MAINFIX_STEP && !c.refs?.length && c.repos.length) return fixRedMainReason(c.repos);
   const canWrite = canWriteOf(v.snapshot);
-  const choices = new Set(takersIn(v).filter((r: Runner) => r.items && runnerTakes({ ...r, items: null }, { prompt_id: c.prompt_id, repos: c.repos, step: c.step }, canWrite)).map((r) => settingsOf(v.snapshot, r.login).taskItems));
+  if (!takes({ prompt_id: c.prompt_id, repos: c.repos })) return takersIn(v).some((r) => r.manual && runnerTakes({ ...r, items: null }, { prompt_id: c.prompt_id, repos: c.repos }, canWrite)) ? manualOnlyReason(c.repos) : noTakerReason(c.repos);
+  if (!takes({ prompt_id: c.prompt_id, repos: c.repos, step: c.step })) return noTakerReason(c.repos, c.step);
+  const choices = new Set(takersIn(v).filter((r: Runner) => !r.manual && r.items && runnerTakes({ ...r, items: null }, { prompt_id: c.prompt_id, repos: c.repos, step: c.step }, canWrite)).map((r) => settingsOf(v.snapshot, r.login).taskItems));
   return noTakerReason(c.repos, c.step, TASK_ITEMS.filter((x): x is Exclude<TaskItems, "all"> => x !== "all" && choices.has(x)));
 }
 

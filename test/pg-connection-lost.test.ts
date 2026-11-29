@@ -1,0 +1,105 @@
+// A Postgres connection that breaks mid-work, on a fake driver: what runs again on a fresh connection and what surfaces as a
+// ConnectionLost. Runs without a server.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import * as K from "kysely";
+import type * as Pg from "pg";
+import { Handle } from "../src/db/handle.ts";
+import { postgresEngine } from "../src/db/postgres.ts";
+import { ConnectionLost } from "../src/db/errors.ts";
+import { DB_LOST_EXIT, exitCodeOf } from "../src/runner/lifecycle.ts";
+
+const lost = (code: string, message: string) => Object.assign(new Error(message), { code });
+
+/** A pg stand-in: each statement is logged with its client's number; the first statement matching a `failures` entry fails with its error. */
+function fakePg() {
+  const log: string[] = [];
+  const failures: { match: RegExp; error: Error }[] = [];
+  let made = 0;
+  class Client extends EventEmitter {
+    n = ++made;
+    ended = false;
+    broken = false;
+    release: (destroy?: boolean) => void = () => {};
+    async query(text: string): Promise<{ command: string; rowCount: number; rows: unknown[] }> {
+      if (this.broken || this.ended) throw new Error("Client has encountered a connection error and is not queryable");
+      const i = failures.findIndex((f) => f.match.test(text));
+      if (i >= 0) {
+        this.broken = true;
+        throw failures.splice(i, 1)[0]!.error;
+      }
+      log.push(`${this.n} ${text.split(/[ ;(]/)[0]}`);
+      const command = text.split(" ")[0]!.toUpperCase();
+      return { command, rowCount: command === "INSERT" ? 1 : 0, rows: command === "SELECT" ? [{ n: this.n }] : [] };
+    }
+    async end(): Promise<void> { this.ended = true; }
+  }
+  class Pool extends EventEmitter {
+    options = {};
+    Client = Client;
+    idle: Client[] = [];
+    async connect(): Promise<Client> {
+      let c = this.idle.shift();
+      if (!c) {
+        c = new Client();
+        this.emit("connect", c);
+      }
+      const held = c;
+      held.release = (destroy?: boolean) => { if (!destroy && !held.ended) this.idle.push(held); };
+      return held;
+    }
+    async end(): Promise<void> {}
+  }
+  const types = { builtins: { INT8: 20, NUMERIC: 1700, BOOL: 16, BYTEA: 17 }, getTypeParser: () => (v: string) => v };
+  return { pg: { Pool, Client, types } as unknown as typeof Pg.default, log, failures };
+}
+
+test("a broken connection is dropped; reads and work that never reached the server run again on a fresh one, a write that may have committed surfaces as ConnectionLost", async () => {
+  const { pg, log, failures } = fakePg();
+  const db = new Handle((ctx) => postgresEngine(K, pg, "postgres://u@localhost/db", { role: "job" }, ctx));
+  try {
+    failures.push({ match: /^SELECT n/, error: lost("ECONNRESET", "read ECONNRESET") });
+    const rows = await db.prepare("SELECT n FROM t").all() as { n: number }[];
+    assert.ok(rows[0]!.n > 1, "the read's rows come from a connection opened after the reset");
+    const before = log.length;
+    await db.prepare("SELECT n FROM t").all();
+    assert.ok(!log.slice(before).some((l) => l.startsWith("1 ")), "the reset connection is not handed out again");
+
+    // The lone write committed or not: it is not sent again.
+    failures.push({ match: /^COMMIT$/, error: lost("ECONNRESET", "read ECONNRESET") });
+    const inserts = (): number => log.filter((l) => l.endsWith(" INSERT")).length;
+    await assert.rejects(db.prepare("INSERT INTO t (v) VALUES (?)").run("x"), (e) => e instanceof ConnectionLost && /ECONNRESET/.test(e.message));
+    assert.equal(inserts(), 1);
+
+    // A transaction whose BEGIN failed ran nothing: it runs on a fresh connection, its callback once.
+    failures.push({ match: /^BEGIN/, error: lost("57P01", "terminating connection due to administrator command") });
+    let calls = 0;
+    await db.write(async () => { calls++; await db.prepare("INSERT INTO t (v) VALUES (?)").run("y"); });
+    assert.equal(calls, 1);
+    assert.equal(inserts(), 2);
+
+    // A statement that breaks mid-callback fails the transaction: the callback is not run again, and the job resumes.
+    failures.push({ match: /^INSERT/, error: lost("ECONNRESET", "read ECONNRESET") });
+    calls = 0;
+    const midway = await db.write(async () => { calls++; await db.prepare("INSERT INTO t (v) VALUES (?)").run("z"); }).catch((e: unknown) => e);
+    assert.ok(midway instanceof ConnectionLost, String(midway));
+    assert.equal(calls, 1);
+    assert.equal(exitCodeOf(midway), DB_LOST_EXIT);
+
+    // A COMMIT that breaks (the server ended the idle transaction) is not run again, nor is the callback.
+    failures.push({ match: /^commit$/, error: lost("25P03", "terminating connection due to idle-in-transaction timeout") });
+    calls = 0;
+    const ended = await db.write(async () => { calls++; await db.prepare("INSERT INTO t (v) VALUES (?)").run("w"); }).catch((e: unknown) => e);
+    assert.ok(ended instanceof ConnectionLost, String(ended));
+    assert.equal(calls, 1);
+
+    // Another network client's failure with the same socket code is the caller's own error, not a lost database connection.
+    const fetchFailed = new TypeError("fetch failed", { cause: lost("ECONNRESET", "read ECONNRESET") });
+    const other = await db.write(async () => { await db.prepare("SELECT n FROM t").all(); throw fetchFailed; }).catch((e: unknown) => e);
+    assert.equal(other, fetchFailed);
+    assert.equal(exitCodeOf(other), 1);
+  } finally {
+    await db.close();
+  }
+});

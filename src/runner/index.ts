@@ -10,10 +10,12 @@ import { scopeToTracked } from "../repos.ts";
 import { linkRepeatedFindings } from "../security/scan.ts";
 import { autoFixConfirmed } from "../security/actions.ts";
 import { execJob } from "./exec.ts";
+import { exitCodeOf } from "./lifecycle.ts";
 import { DEFAULT_PER_DAY, isDraining, isEnabled, LimitError, pipelineState, resetLimitCount, setEnabled, setLimit } from "./autopilot.ts";
 import { enqueue, JobError, listJobs, requestCancel } from "./jobs.ts";
 import { MIN_INTERVAL_KEY, reviewMinInterval, setReviewMinInterval } from "../review/gate.ts";
 import { PICK_MINUTES_KEY, pickMinutes, setPickMinutes } from "../remote/picks.ts";
+import { fixSessionsSetting, fixSessionsText, setFixSessions } from "../fixsession/switch.ts";
 import { ParallelError, setStepParallel, stepParallelSetting } from "./concurrency.ts";
 import { DEFAULT_MAX_JOBS, JOB_CAPACITY_MARK, Runner, runnerLockPath } from "./runner.ts";
 import { capacityOf, capacityText } from "./capacity.ts";
@@ -28,6 +30,9 @@ import { elect, LOST_LEADER_EXIT } from "../db/leader.ts";
 import { assertFence, FencedError, isFenced, setFence } from "../db/fence.ts";
 import { dropRetired } from "../db/retired.ts";
 import { holdsToItems } from "../db/holds-to-items.ts";
+import { resumeRetiredStops } from "../workflow/retired-stops.ts";
+import { releaseInfraStops } from "../data/changes/index.ts";
+import { reviewTooLargeAgain } from "../review/too-large.ts";
 import { switchOver } from "../db/switch-over.ts";
 import { inClusterApi } from "../build/kube-api.ts";
 import { workerEndpointFromEnv, WorkerEndpointPublisher } from "../build/worker-endpoint.ts";
@@ -111,6 +116,12 @@ async function serve(): Promise<void> {
   if (gone.length) console.log(`runner: dropped ${gone.join(", ")}`);
   const held = await holdsToItems(db);
   if (held) console.log(`runner: ${held} merge holds of an earlier release became held items`);
+  const released = await releaseInfraStops(db);
+  if (released) console.log(`runner: released ${released} fix-up, conflict merge or CI fix stops on the infrastructure, to run once more`);
+  const resumed = await resumeRetiredStops(db);
+  if (resumed.length) console.log(`runner: resumed ${resumed.join(", ")}, stopped by an earlier release at a stop that no longer stops an approved merge`);
+  const large = await reviewTooLargeAgain(db);
+  if (large.length) console.log(`runner: ${large.join(", ")} reviewed again: their too-large holds were made under a smaller diff size cap`);
   const linked = await linkRepeatedFindings(db);
   if (linked) console.log(`runner: linked ${linked} security findings to the earlier findings they repeat`);
   const fixes = await autoFixConfirmed(db);
@@ -195,7 +206,8 @@ async function exec(args: string[]): Promise<void> {
   const id = Number(args[0]);
   if (!Number.isInteger(id)) die(USAGE);
   setDbRole("job");
-  process.exit(await execJob(id));
+  // An error past the step (opening the database, storing the outcome) ends the process too; a broken connection resumes the job.
+  process.exit(await execJob(id).catch((e: unknown) => { console.error((e as Error).stack ?? e); return exitCodeOf(e); }));
 }
 
 async function steps(): Promise<void> {
@@ -293,6 +305,7 @@ const PIPELINE_USAGE = `usage: autocraft-server pipeline on [--if-draining] | of
        autocraft-server pipeline parallel [<N|none>]
        autocraft-server pipeline review-interval [<minutes>]
        autocraft-server pipeline pick-minutes [<minutes>]
+       autocraft-server pipeline fix-sessions [<step,...>|none] [--repos <repo,...>|all]
        autocraft-server pipeline resume <fixup|cifix|implement|merge>[:<repo>] | outside-surge`;
 
 // Recorded as `cli`: only someone with a shell on the host can run this.
@@ -337,6 +350,23 @@ async function pipeline(args: string[]): Promise<void> {
       die((e as Error).message);
     }
     console.log(`${PICK_MINUTES_KEY} ${await pickMinutes(db)}`);
+    return;
+  } else if (sub === "fix-sessions") {
+    const at = rest.indexOf("--repos");
+    const stepsArg = at === 0 ? undefined : rest[0];
+    const reposArg = at >= 0 ? rest[at + 1] : undefined;
+    if (rest.length > (stepsArg === undefined ? 0 : 1) + (at >= 0 ? 2 : 0) || (at >= 0 && !reposArg)) die(PIPELINE_USAGE);
+    try {
+      let s = await fixSessionsSetting(db);
+      if (stepsArg !== undefined || reposArg !== undefined) {
+        const steps = stepsArg === undefined ? s.steps : stepsArg === "none" ? [] : stepsArg.split(",").map((x) => x.trim()).filter(Boolean);
+        const repos = reposArg === undefined ? s.repos : reposArg === "all" ? null : reposArg.split(",").map((x) => x.trim()).filter(Boolean);
+        s = await setFixSessions(db, { steps, repos }, "cli");
+      }
+      console.log(fixSessionsText(s));
+    } catch (e) {
+      die((e as Error).message);
+    }
     return;
   } else if (sub === "resume") {
     if (rest.length !== 1) die(PIPELINE_USAGE);

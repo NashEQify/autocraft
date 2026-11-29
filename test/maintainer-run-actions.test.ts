@@ -6,6 +6,7 @@ import { reviewItemAgain } from "../src/dash/api/operator.ts";
 import { batchRemovePr } from "../src/dash/api/queue-page.ts";
 import { release, releaseAll } from "../src/dash/api/outside.ts";
 import { edit } from "../src/dash/api/areas.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 const t = "2026-11-01T00:00:00.000Z";
 const as = (role: string, writable: string[], params: Record<string, string> = {}, json?: unknown) => ({
@@ -15,7 +16,7 @@ const as = (role: string, writable: string[], params: Record<string, string> = {
 
 async function world() {
   const db = await connectDb(":memory:");
-  await db.run(db.k.insertInto("repos").values({ name: "app", visibility: "public" }));
+  await putRepos(db, { name: "app", visibility: "public" });
   await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: t, pipeline: 1 }));
   await db.run(db.k.insertInto("items").values({ repo: "app", number: 1, kind: "pr", state: "OPEN", title: "PR", head_oid: "h1", updated_at: t }));
   await db.run(db.k.insertInto("opus_reviews").values({ repo: "app", number: 1, head_oid: "h1", at: t, mode: "full", verdict: "hold", reason: "needs work" }));

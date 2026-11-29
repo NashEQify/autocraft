@@ -62,13 +62,13 @@
 
 **What.** Writes each settled type and flag to GitHub.
 
-**When.** In batches, for repos with label approval.
+**When.** In batches, for repos that are On.
 
 **Model.** None.
 
 **You see.** Labels on the GitHub item.
 
-**Can go wrong.** Without approval, the stage only plans. A label a person set is skipped and reported.
+**Can go wrong.** In an Off repo, the stage only plans. A label a person set is skipped and reported.
 
 ## Review
 

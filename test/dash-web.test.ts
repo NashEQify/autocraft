@@ -7,6 +7,7 @@ import type { Req } from "../src/dash/types.ts";
 import { historyRows } from "../web/src/lib/history.ts";
 import type { ActivityPage, ItemTrace, ItemTraceDetail, MaintainItem, MaintainItems } from "../web/src/api/types.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 const T = (n: number) => `2026-01-01T00:${String(n).padStart(2, "0")}:00Z`;
 const H = "a".repeat(40);
@@ -29,7 +30,7 @@ async function call<A>(db: Db, method: "GET" | "POST", url: string, json?: unkno
 
 async function fresh(): Promise<Db> {
   const db = await connectDb(":memory:");
-  await db.run(db.k.insertInto("repos").values({ name: "app", visibility: "public" }));
+  await putRepos(db, { name: "app", visibility: "public" });
   await db.run(db.k.insertInto("tracked_repos").values({ name: "app", pipeline: 1 }).onConflict((oc) => oc.doNothing()));
   await db.run(db.k.insertInto("settings").values({ key: "github_identity", value: "app" }).onConflict((oc) => oc.column("key").doUpdateSet({ value: "app" })));
   await db.run(db.k.insertInto("access").values({ login: "op", role: "operator" }).onConflict((oc) => oc.doNothing()));

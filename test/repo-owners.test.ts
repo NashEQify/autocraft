@@ -1,11 +1,12 @@
-// Repos of other owners: tracking owner/name, the owner each write and query uses, storytold's repos unchanged.
+// Repos of other owners: tracking owner/name, the owner each write and query uses, the home owner's repos unchanged, and a repo
+// without an owner neither read nor written.
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { ghClosePr } from "../src/github/write.ts";
 import { mainCiQuery, mainCiVars } from "../src/mainci/index.ts";
-import { ownerOf, resetOwners } from "../src/owners.ts";
+import { ownerOf, resetOwners, UnknownOwnerError } from "../src/owners.ts";
 import { trackedOwners } from "../src/repos.ts";
 import { runSync } from "../src/mirror.ts";
 import { RepoError, trackRepo, trackRepoChecked } from "../src/repos.ts";
@@ -13,6 +14,7 @@ import { G } from "./guarded.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { saveSyncState, loadSyncState } from "../src/data/mirror/index.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 test("a tracked repo of another owner is written to under its own owner; storytold repos are unchanged", async () => {
   resetOwners();
@@ -48,7 +50,8 @@ async function syncDb() {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "owners-")), "o.db"));
   await db.run(db.k.deleteFrom("tracked_repos"));
   await db.run(db.k.insertInto("tracked_repos").values({ name: "designcraft", added_by: "t", added_at: "x", pipeline: 1 }));
-  await db.run(db.k.insertInto("repos").values({ name: "designcraft", synced_at: "2026-11-02T09:00:00Z", high_water: "2026-11-02T09:00:00Z", reconciled_at: "2026-11-02T09:00:00Z" }));
+  const marks = { synced_at: "2026-11-02T09:00:00Z", high_water: "2026-11-02T09:00:00Z", reconciled_at: "2026-11-02T09:00:00Z" };
+  await putRepos(db, { name: "designcraft", owner: "storytold", ...marks });
   await saveSyncState(db, { org_high_water: "2026-11-02T09:30:00Z", repos_refreshed_at: "2999-01-01T00:00:00Z", search_catchup_at: "2999-01-01T00:00:00Z" });
   return db;
 }
@@ -81,4 +84,26 @@ test("a failing fetch of another owner's repo leaves the storytold sync working"
   const r = await runSync(db, client, opts, new Date("2026-11-02T10:05:00Z"));
   assert.equal(r.mode, "search");
   assert.equal((await db.get(db.k.selectFrom("items").select((eb) => eb.fn.countAll<number>().as("n")).where("repo", "=", "designcraft")))!.n, 1);
+});
+
+test("a tracked repo without an owner is neither read nor written under a guessed owner", async () => {
+  const db = await syncDb();
+  await db.run(db.k.insertInto("tracked_repos").values({ name: "ownerless", added_by: "t", added_at: "x", pipeline: 1 }));
+  const asked: unknown[] = [];
+  const client = {
+    spent: 0, remaining: 4000 as number | null,
+    async query(_q: string, v: Record<string, unknown>) {
+      asked.push(v);
+      return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
+    },
+  };
+  await runSync(db, client, opts, new Date("2026-11-02T10:05:00Z"));
+  assert.ok(!JSON.stringify(asked).includes("ownerless"), "nothing is asked about the repo");
+  const failure = await db.get(db.k.selectFrom("sync_repo_errors").select("message").where("repo", "=", "ownerless"));
+  assert.match(failure?.message ?? "", /owner unknown/);
+
+  const ran: string[][] = [];
+  const exec = async (_c: string, args: string[]) => { ran.push(args); return { code: 0, stdout: "", stderr: "" }; };
+  await assert.rejects(ghClosePr({ db, login: "t" }, G("ownerless"), exec, { repo: "ownerless", number: 1 }, { by: "fixed" }, "x"), UnknownOwnerError);
+  assert.deepEqual(ran, []);
 });

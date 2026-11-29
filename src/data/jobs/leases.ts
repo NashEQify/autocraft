@@ -45,3 +45,10 @@ export async function loadHeldLeaseKeys(db: Db): Promise<Set<string>> {
   const q = queryDb(db);
   return new Set((await q.all(q.k.selectFrom("work_leases as l").innerJoin("jobs as j", "j.id", "l.job_id").select("l.key").where("j.state", "=", "running"))).map((r) => r.key));
 }
+
+/** The job that holds each item's work lease, by `repo#number` (keys `pr:`, `issue:`; findings left out). One statement; joins the caller's wave. */
+export async function loadItemLeases(db: Db): Promise<Map<string, number>> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("work_leases").select(["key", "job_id"]).where((eb) => eb.or([eb("key", "like", "pr:%"), eb("key", "like", "issue:%")])), { label: "jobs.loadItemLeases" });
+  return new Map(rows.map((r) => [r.key.slice(r.key.indexOf(":") + 1), Number(r.job_id)]));
+}

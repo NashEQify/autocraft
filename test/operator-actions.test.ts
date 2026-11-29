@@ -3,12 +3,13 @@ import assert from "node:assert/strict";
 import { connectDb } from "./helpers/raw-db.ts";
 import { ActionError, actionsOf, batchAgain, reviewAgain, verifyAgain } from "../src/operator-actions.ts";
 import { optionalChecks, optionalChecksOf, seenChecks, setOptionalCheck } from "../src/optional-checks.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 const t = "2026-11-01T00:00:00.000Z";
 
 async function world() {
   const db = await connectDb(":memory:");
-  await db.run(db.k.insertInto("repos").values({ name: "app", visibility: "public" }));
+  await putRepos(db, { name: "app", visibility: "public" });
   await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: t, pipeline: 1 }));
   await db.run(db.k.insertInto("items").values([
     { repo: "app", number: 1, kind: "pr", state: "OPEN", title: "PR", head_oid: "h1", updated_at: t },

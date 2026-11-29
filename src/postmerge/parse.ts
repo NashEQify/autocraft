@@ -3,6 +3,8 @@
 import type { LintProblem } from "../replylint.ts";
 import { REFERENCE_LEAK } from "../review/opus-parse.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
+import { BLOCKING_CLASSES, blockingOf, type Blocking } from "../premerge/types.ts";
+import type { ClassTries } from "./classify.ts";
 
 export const SEVERITIES = ["defect", "minor"] as const;
 export type Severity = (typeof SEVERITIES)[number];
@@ -22,6 +24,13 @@ export type Finding = {
   line: number | null;
   /** The number of an open issue or PR that already covers the finding. */
   duplicate_of: number | null;
+  /**
+   * A defect's blocking class (null: not blocking) with one sentence why. Absent on a minor finding, on a defect the reply gave
+   * no valid class, and on reviews stored before the field existed: such a defect counts as blocking.
+   */
+  blocking?: Blocking;
+  /** Internal: the class readings started on a defect stored without a class (src/postmerge/classify.ts). */
+  class_tries?: ClassTries;
   /** Internal: the stage that should have caught it, and why it did not. */
   missed_by: string;
   missed_why: string;
@@ -85,8 +94,9 @@ export function parseFindings(text: string, drop: ReadonlySet<string> = new Set(
     if (REFERENCE_LEAK.test(title) || REFERENCE_LEAK.test(body) || drop.has(f.title as string) || drop.has(f.body as string)) { console.log("post-merge finding dropped: its public text mentions the reference documentation"); continue; }
     const dup = typeof f.duplicate_of === "number" && Number.isInteger(f.duplicate_of) && f.duplicate_of > 0 ? f.duplicate_of : null;
     const line = typeof f.line === "number" && Number.isInteger(f.line) && f.line > 0 ? f.line : null;
+    const blocking = severity === "defect" ? blockingOf(f.blocking) : undefined;
     out.push({
-      severity, title, body, file: str(f.file, 300) || null, line, duplicate_of: dup,
+      severity, title, body, file: str(f.file, 300) || null, line, duplicate_of: dup, ...(blocking ? { blocking } : {}),
       missed_by: clean(str(f.missed_by, 80)), missed_why: clean(str(f.missed_why, 400)),
     });
   }
@@ -99,10 +109,12 @@ export function lintReply(text: string): LintProblem[] | null {
   const o = replyObject(text)!;
   const out: LintProblem[] = [];
   (o.findings as unknown[]).slice(0, MAX_FINDINGS).forEach((f, i) => {
+    const e = f as Record<string, unknown> | null;
     for (const k of ["title", "body"] as const) {
-      const v = (f as Record<string, unknown> | null)?.[k];
+      const v = e?.[k];
       if (typeof v === "string" && REFERENCE_LEAK.test(v)) out.push({ field: `findings[${i}].${k}`, message: "mentions the reference folder or one of its pages; state the behaviour in your own words", text: v });
     }
+    if (e?.severity === "defect" && !blockingOf(e.blocking)) out.push({ field: `findings[${i}].blocking`, message: `is missing or not valid; give {"class": ${BLOCKING_CLASSES.map((c) => `"${c}"`).join(" | ")} | null, "why": "<one sentence>"}` });
   });
   return out;
 }

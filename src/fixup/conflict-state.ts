@@ -6,14 +6,16 @@ import type { Db } from "../db/index.ts";
 /** Base branch names the merge accepts as a fetch ref. */
 export { BASE_NAME };
 
-export const CONFLICT_STATES = ["pushing", "merged", "failed", "refused", "rejected", "asked", "comment-failed", "comment-unsent", "linting", "skipped", "cannot-push", "push-denied", "superseded"] as const;
+export const CONFLICT_STATES = ["pushing", "merged", "failed", "refused", "rejected", "asked", "comment-failed", "comment-unsent", "linting", "skipped", "cannot-push", "push-denied", "superseded", "retry", "released"] as const;
 export type ConflictState = (typeof CONFLICT_STATES)[number];
 
 export type ConflictCandidate = {
   repo: string; number: number; head: string; /** The PR's base branch name. */ base: string; title: string;
   /** The final review's reason. */ reason: string; attempt: number; pushable: boolean;
+  /** The PR does not conflict: it is behind a default branch that requires up-to-date branches, and the merge of the base updates it. */
+  update?: boolean;
   /** A model resolution stored and linted: the collect step pushes it, or gives it up. */
-  lint?: { rowid: number; round: number; task: number | null; baseSha: string; resolved: string; files: string[]; /** The kept resolver sessions by file (src/prepush/resume.ts). */ session: string | null };
+  lint?: { rowid: number; round: number; task: number | null; baseSha: string; resolved: string; files: string[]; /** The kept resolver sessions by file (src/prepush/resume.ts). */ session: string | null; /** The fix session turn that wrote it, or null. */ sessionTurn: number | null };
 };
 export { MAX_CONFLICT_TRIES, conflictAskRetryAtOf, conflictBucketOf, mergesToday, triesIn } from "../data/changes/index.ts";
 export type { ConflictBucket, ConflictRow } from "../data/changes/index.ts";

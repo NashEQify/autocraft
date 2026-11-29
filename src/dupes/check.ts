@@ -11,6 +11,7 @@ import { canonInfoAll, compareCanonical } from "./canonical.ts";
 import { groupPairs, pairRef, settlePair, type DupeAsk, type DupePair, type PairVerdict } from "./pair.ts";
 import { loadUnsure, saveUnsure } from "../data/inference/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
+import { ensurePrompts } from "../data/prompts/index.ts";
 import { savePairVerdicts, type PairKey, type PairVerdictPut } from "../data/triage/index.ts";
 import type { Db } from "../db/index.ts";
 
@@ -99,6 +100,7 @@ async function store(db: Db, rows: Verdicted[], at: string, unsure: { keep: { re
 
 /** Jev's kept answers (jev_unsure) to the pairs' current requests, by pair ref, and the hash of the request each pair is in. */
 async function keptAnswers(db: Db, pairs: readonly DupePair[], asks: readonly DupeAsk[]): Promise<{ answers: Map<string, number>; hashOf: Map<string, string> }> {
+  await ensurePrompts(db);
   const hashOf = new Map<string, string>();
   for (const ask of asks) {
     const h = jevRequestHash(DUPES_JEV, ask, undefined);
@@ -130,7 +132,34 @@ export async function checkPairs(db: Db, keys: PairKey[], deps: CheckDeps, o: Ch
   /** Pairs Jev could not be asked because it is unavailable. */
   const alone = new Set<string>();
   const sent = new Set<string>();
-  // One request per item; the candidates whose answer is kept are not asked again.
+  const at = deps.now().toISOString();
+  const keep = new Set(kept.answers.keys());
+  /** Stores settled pairs, drops their kept Jev answers, and keeps the answers of `unsettled` (Jev unsure, Haiku still to ask). */
+  const save = async (rows: Verdicted[], unsettled: string[] = []): Promise<void> => {
+    const drop = rows.map((r) => pairRef(r.key.repo, r.key.a, r.key.b)).filter((ref) => keep.has(ref));
+    await store(db, rows, at, { drop, keep: unsettled.map((ref) => ({ ref, hash: kept.hashOf.get(ref)!, answer: JSON.stringify(jevP.get(ref)), at })) });
+    for (const ref of drop) keep.delete(ref);
+    for (const ref of unsettled) keep.add(ref);
+    for (const r of rows) {
+      c.checked++;
+      c.verdicts[r.verdict] = (c.verdicts[r.verdict] ?? 0) + 1;
+    }
+  };
+  const row = (ref: string, haiku: PairVerdict | null, verdict: PairVerdict): Verdicted => ({ key: pairs.get(ref)!.k, jev: jevP.get(ref) ?? null, haiku, verdict });
+  const jevVerdict = (ref: string): PairVerdict | null => alone.has(ref) ? null : settlePair(jevP.get(ref) ?? null, null);
+  /** Stores the pairs among `refs` Jev's answer settles and keeps Jev's unsure answers of the others. */
+  const settle = async (refs: string[]): Promise<void> => {
+    const first: Verdicted[] = [], unsettled: string[] = [];
+    for (const ref of refs) {
+      if (!jevP.has(ref)) continue;
+      const v = jevVerdict(ref);
+      if (v) first.push(row(ref, null, v));
+      else if (!keep.has(ref) && jevP.get(ref) !== null) unsettled.push(ref);
+    }
+    await save(first, unsettled);
+  };
+  // One request per item; the candidates whose answer is kept are not asked again. Each request's answers are stored as soon as
+  // they come, so a job interrupted later (a restart while it waits for a Task Runner) does not ask Jev for them again.
   await pool(asks.map((full) => async () => {
     const ask = { ...full, candidates: full.candidates.filter((c) => !kept.answers.has(c.ref)) };
     if (!ask.candidates.length) return;
@@ -147,30 +176,11 @@ export async function checkPairs(db: Db, keys: PairKey[], deps: CheckDeps, o: Ch
       else c.jev++;
       o.onHandled?.(sent.add(ref).size);
     }
+    await settle(ask.candidates.map((x) => x.ref));
   }), (await loadLiveConfig(db)).jevParallel);
-  const at = deps.now().toISOString();
-  const keep = new Set(kept.answers.keys());
-  /** Stores settled pairs, drops their kept Jev answers, and keeps the answers of `unsettled` (Jev unsure, Haiku still to ask). */
-  const save = async (rows: Verdicted[], unsettled: string[] = []): Promise<void> => {
-    const drop = rows.map((r) => pairRef(r.key.repo, r.key.a, r.key.b)).filter((ref) => keep.has(ref));
-    await store(db, rows, at, { drop, keep: unsettled.map((ref) => ({ ref, hash: kept.hashOf.get(ref)!, answer: JSON.stringify(jevP.get(ref)), at })) });
-    for (const ref of drop) keep.delete(ref);
-    for (const ref of unsettled) keep.add(ref);
-    for (const r of rows) {
-      c.checked++;
-      c.verdicts[r.verdict] = (c.verdicts[r.verdict] ?? 0) + 1;
-    }
-  };
-  const row = (ref: string, haiku: PairVerdict | null, verdict: PairVerdict): Verdicted => ({ key: pairs.get(ref)!.k, jev: jevP.get(ref) ?? null, haiku, verdict });
-  const second: string[] = [];
-  const first: Verdicted[] = [];
-  for (const ref of pairs.keys()) {
-    if (!jevP.has(ref)) continue;
-    const v = alone.has(ref) ? null : settlePair(jevP.get(ref) ?? null, null);
-    if (v) first.push(row(ref, null, v));
-    else second.push(ref);
-  }
-  await save(first, second.filter((ref) => !keep.has(ref) && jevP.get(ref) !== null));
+  await settle([...kept.answers.keys()]);
+  // In pair order, so a resumed job makes the same Haiku batches and adopts their calls.
+  const second = [...pairs.keys()].filter((ref) => jevP.has(ref) && !jevVerdict(ref));
   const batches = await repoBatches(db, second, HAIKU.limits.perCall, (r) => pairs.get(r)!.pair.repo, (r) => pairRefs(pairs.get(r)!.pair));
   await pool(batches.map((batch) => async () => {
     // One entry per batch pair; a pair without a valid answer stays in `rest` and is asked again.

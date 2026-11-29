@@ -3,12 +3,14 @@ import { registerTriggerSource } from "../../db/live.ts";
 
 registerTriggerSource("checks",
   { table: "ci_run_approvals" },
+  { table: "ci_vs_main" },
 );
 
 registerTriggerSource("queue",
   { table: "merges" },
   { table: "merge_batches" },
   { table: "merge_batch_prs" },
+  { table: "overlap_tries" },
 );
 
 // The build feature switches (settings rows `build_feature:*`); not planner input.

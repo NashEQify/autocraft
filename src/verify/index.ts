@@ -23,15 +23,19 @@ import { cachedCrates, ghApi, ghCrates, type CratesFetcher } from "./crates.ts";
 import { NOT_RUST_REASON, type VerifyCandidate } from "./candidates.ts";
 import type { By } from "../core/gates.ts";
 import { selectCandidates, unavailableCandidates } from "./select.ts";
+import { planned } from "../core/select.ts";
 import { type VerifyPlan } from "./plan.ts";
 import { repoChecksKnown, repoHasNoCi } from "../merge/no-ci.ts";
 import { queueTasks, queueWarmBuild } from "./tasks.ts";
 import { maybeScreenshot, type ScreenshotDeps } from "./screenshots.ts";
+import { loadConfigs } from "./screenshot-config.ts";
+import { repoSwitches } from "../build/features.ts";
+import type { PrFacts } from "../core/plan.ts";
 import { regressionName, type Crate, type VerifyPlanInput } from "./types.ts";
 import { jobItem } from "../runner/job-items.ts";
 import { slugOf } from "../owners.ts";
-import { saveVerifications as saveMerged, type SavedVerification, type VerificationState } from "../data/merge/index.ts";
-import { loadRepos } from "../data/mirror/index.ts";
+import { restampVerifyErrors, saveVerifications as saveMerged, type SavedVerification, type VerificationState } from "../data/merge/index.ts";
+import { loadRepoCiSignals, loadRepos, type RepoCiSignals } from "../data/mirror/index.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
 
@@ -72,7 +76,7 @@ export function defaultDeps(): VerifyDeps {
   };
 }
 
-export type VerifyParams = { repo: string; limit?: number; dryRun?: boolean; onHandled?: (n: number) => void; /** Who asked; a command-line run is an operator's. */ by?: By; /** True when no new item should start (cancel, deadline, pipeline off). */ stopping?: () => Promise<boolean> };
+export type VerifyParams = { repo: string; limit?: number; /** Only this PR (a per-item job). */ number?: number; dryRun?: boolean; onHandled?: (n: number) => void; /** Who asked; a command-line run is an operator's. */ by?: By; /** True when no new item should start (cancel, deadline, pipeline off). */ stopping?: () => Promise<boolean> };
 export type VerifySummary = {
   runId: string; repo: string; candidates: number; handled: number;
   kinds: Record<string, number>; errors: number; tasks: number[]; warm: number | null; skipped: string[];
@@ -81,15 +85,15 @@ export type VerifySummary = {
 const now = () => new Date().toISOString();
 const refOf = (c: { repo: string; number: number }) => `${c.repo}#${c.number}`;
 
-type Saved = { kind: string; reason: string; plan: unknown; model: string | null; headTask: number | null; baseTask: number | null; baseSha: string | null; state: VerificationState; summary: string | null };
+type Saved = { kind: string; reason: string; plan: unknown; model: string | null; headTask: number | null; baseTask: number | null; baseSha: string | null; state: VerificationState; summary: string | null; /** Taken over from an earlier head. */ carried?: true };
 
 /** The verification row of a PR head and its stage event, as the module stores them. Every column is written: a new verification of a head clears the note of the earlier one. */
 function savedRow(c: { repo: string; number: number; head_oid: string }, v: Saved, at: string): SavedVerification {
-  const stage = v.state === "planned" ? "verify-planned" : v.state === "ci-enough" ? "verify-ci-enough" : v.state === "unavailable" ? "verify-unavailable" : "verify-error";
+  const stage = v.carried ? "verify-carried" : v.state === "planned" ? "verify-planned" : v.state === "ci-enough" ? "verify-ci-enough" : v.state === "unavailable" ? "verify-unavailable" : "verify-error";
   return {
     repo: c.repo, number: c.number, headSha: c.head_oid, baseSha: v.baseSha, kind: v.kind, reason: v.reason, plan: v.plan, model: v.model,
     headTaskId: v.headTask, baseTaskId: v.baseTask, state: v.state, summary: v.summary, note: null, at,
-    finishedAt: v.state === "ci-enough" || v.state === "error" || v.state === "unavailable" ? at : null,
+    finishedAt: v.state === "planned" ? null : at,
     stage: { repo: c.repo, number: c.number, stage, at, actor: "verify", note: `${v.kind} at ${c.head_oid.slice(0, 7)}: ${v.summary ?? v.reason}`.slice(0, 300) },
   };
 }
@@ -114,15 +118,59 @@ const unavailableRow = (reason: string): Saved => ({ kind: "unavailable", reason
 
 const errorRow = (reason: string): Saved => ({ kind: "error", reason, plan: null, model: null, headTask: null, baseTask: null, baseSha: null, state: "error", summary: reason });
 
+/** A PR whose plan holds a `verify` action: its bucket (decidePr), and the facts the rows below are made from. */
+export type VerifyDue = { repo: string; number: number; head: string; bucket: string; label: string | null; carry: PrFacts["verifyCarry"]; unavailable: string | null };
+
+/**
+ * The verification rows that need no job, made from the database alone: a result carried from an earlier head, a repo Verify cannot build,
+ * and a PR that CI covers (a repo with CI, not a bugfix, no screenshots to plan). Keyed `repo#number`; the PRs without a row need the
+ * step's job (a diff to read, a planner call, build tasks). Stored by the planner as it applies its pass (src/runner/inline.ts).
+ */
+export async function verifyRowsWithoutJob(db: Db, due: readonly VerifyDue[], at: string = now()): Promise<Map<string, SavedVerification>> {
+  const out = new Map<string, SavedVerification>();
+  // The repos' CI signals, screenshot configs and switches in one read each, whatever the number of repos.
+  const names = [...new Set(due.filter((d) => d.bucket !== "carry" || !d.carry).map((d) => d.repo))];
+  const [signals, configs, switches] = names.length
+    ? await Promise.all([loadRepoCiSignals(db, names), loadConfigs(db, names), repoSwitches(db)])
+    : [new Map<string, RepoCiSignals>(), new Map<string, unknown>(), () => false];
+  const repoOf = (repo: string) => {
+    const sig = signals.get(repo);
+    const known = !!sig?.known;
+    return { known, ci: known && !sig!.noCi, shots: switches("screenshots", repo) && configs.has(repo) };
+  };
+  for (const d of due) {
+    const c = { repo: d.repo, number: d.number, head_oid: d.head };
+    let v: Saved | null = null;
+    if (d.bucket === "carry" && d.carry) {
+      const reason = `carried from ${d.carry.from.slice(0, 7)}: only our merges of the base branch, which left the PR's own diff unchanged, came since`;
+      v = { kind: d.carry.kind ?? d.carry.state, reason, plan: null, model: null, headTask: null, baseTask: null, baseSha: null, state: d.carry.state, summary: d.carry.summary ?? reason, carried: true };
+    } else {
+      const r = repoOf(d.repo);
+      if (!r.known) continue;
+      if (d.bucket === "unavailable" && d.unavailable) v = unavailableRow(d.unavailable);
+      else if (d.bucket === "plan" && r.ci && d.label !== "bugfix" && !r.shots) v = { kind: "ci-enough", reason: CI_REASON, plan: null, model: null, headTask: null, baseTask: null, baseSha: null, state: "ci-enough", summary: CI_REASON };
+    }
+    if (v) out.set(`${d.repo}#${d.number}`, savedRow(c, v, at));
+  }
+  return out;
+}
+
 export async function runVerify(db: Db, params: VerifyParams, log: (line: string) => void = console.log, deps: VerifyDeps = defaultDeps()): Promise<VerifySummary> {
   const { repo } = params;
-  const runId = `verify-${repo}-${now().replace(/[-:]/g, "").slice(0, 15)}`;
-  let cands = await selectCandidates(db, repo, undefined, params.by);
+  // One PR's job names it, so the jobs of one repo that start in the same second keep their usage apart.
+  const runId = `verify-${repo}${params.number === undefined ? "" : `-${params.number}`}-${now().replace(/[-:]/g, "").slice(0, 15)}`;
+  const only = <T extends { number: number }>(list: T[]): T[] => (params.number === undefined ? list : list.filter((c) => c.number === params.number));
+  let cands = only(await selectCandidates(db, repo, undefined, params.by));
   const summary: VerifySummary = { runId, repo, candidates: cands.length, handled: 0, kinds: {}, errors: 0, tasks: [], warm: null, skipped: [] };
   if (params.dryRun) {
     log(`verify ${repo}: ${cands.length} candidates; dry run, nothing fetched or asked`);
     return summary;
   }
+  // A result carried from an earlier head needs nothing read; the planner stores these as it applies its pass, a job only those it left.
+  const carried = only((await planned(db, "verify", { bucket: "carry", repo, ...(params.by ? { by: params.by } : {}) })).map(({ facts: f, action }): VerifyDue => ({ repo, number: f.number, head: action.head!, bucket: "carry", label: f.label, carry: f.verifyCarry, unavailable: null })));
+  const kept = [...(await verifyRowsWithoutJob(db, carried)).values()];
+  await saveMerged(db, kept);
+  for (const k of kept) { log(`  ${repo}#${k.number}: ${k.reason}`); summary.handled++; params.onHandled?.(summary.handled); }
   // Whether the repo has CI is unknown until its checks were read: nothing is recorded before.
   if (!await repoChecksKnown(db, repo)) {
     log(`verify ${repo}: no checks read yet; nothing recorded`);
@@ -130,7 +178,7 @@ export async function runVerify(db: Db, params: VerifyParams, log: (line: string
   }
   cands = await takersCut(db, cands, params.limit, repo, (c) => c.number);
   // Nothing to build for these: recorded at once so the PR goes on to its merge approval.
-  const unavailable = await unavailableCandidates(db, repo, undefined, params.by);
+  const unavailable = (await unavailableCandidates(db, repo, undefined, params.by)).filter((u) => params.number === undefined || u.c.number === params.number);
   await saveVerifications(db, unavailable.map((u) => ({ c: u.c, v: unavailableRow(u.reason) })));
   for (const u of unavailable) {
     log(`  ${refOf(u.c)}: verification unavailable: ${u.reason}`);
@@ -222,6 +270,10 @@ export async function runVerify(db: Db, params: VerifyParams, log: (line: string
       }
     } finally { await release(); }
   }), poolRoom(db, () => [repo], (i) => [{ repo, number: cands[i]!.number }]), { max: POOL_MAX.verify });
+  // A run again of an errored verification that wrote no row (no crate list, no diff, no base, no planner answer) counts as one, so the
+  // error's backoff holds instead of the planner asking for it on every pass.
+  const skipped = new Set(summary.skipped);
+  await restampVerifyErrors(db, cands.filter((c) => skipped.has(refOf(c))).map((c) => `${c.repo}#${c.number}@${c.head_oid}` as const), now());
 
   if (queued) {
     const main = await deps.mainHead(repo, branch);

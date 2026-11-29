@@ -8,14 +8,16 @@ import { AUTOPILOT_USER, KEY_ENABLED } from "./autopilot.ts";
 import { loadLiveConfig, readSettingsSnapshot, withSettingsSnapshot, type SettingsSnapshot } from "../data/control/index.ts";
 import { loadJobUsage } from "../data/inference/index.ts";
 import { openJobPulse, type JobPulse, type JobResult } from "../data/jobs/index.ts";
-import { leaseSkipKeys, leaseSkips } from "./leases.ts";
+import { leaseSkipKeys, leaseSkips, pacedKey, skipItem } from "./leases.ts";
 import { jobRow, scrub, type JobRow } from "./jobs.ts";
+import { exitCodeOf } from "./lifecycle.ts";
 import { recordResult } from "../data/jobs/index.ts";
 import { loadSteps, validateParams, type StepContext } from "./steps.ts";
 import { JOB_DEADLINE_ENV, SLICE_SHARE } from "./deadlines.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
-import { stopWrites } from "../github/write.ts";
+import { budgetLine, pacedAt, stopWrites, WritePacedError } from "../github/write.ts";
+import { jobItem } from "./job-items.ts";
 
 const liveWrites = async (db: Db): Promise<boolean> => { const c = await loadLiveConfig(db); return c.pipelineEnabled || c.drain; };
 
@@ -53,9 +55,9 @@ export async function execJob(id: number): Promise<number> {
     const all = u && before ? { calls: before.calls + u.calls, input: before.input + u.input, output: before.output + u.output, costUsd: before.costUsd === null && u.costUsd === null ? null : (before.costUsd ?? 0) + (u.costUsd ?? 0) } : u;
     return all ? JSON.stringify(all) : undefined;
   };
-  const fail = async (msg: string): Promise<Ended> => {
+  const fail = async (msg: string, code = 1): Promise<Ended> => {
     console.error(`failed: ${msg}`);
-    return { code: 1, result: { usage: await usageJson(), error: oneLine(msg) } };
+    return { code, result: { usage: await usageJson(), error: oneLine(msg) } };
   };
   // The runner signals this process alone: GitHub writes in flight finish and are recorded, and a write asked for now is
   // not made (its caller waits, and a resumed run makes it); then what the job handled, counted and used so far is stored and
@@ -100,7 +102,7 @@ export async function execJob(id: number): Promise<number> {
 type Ended = { code: number; result: JobResult };
 
 /** Runs the job's step in this process. */
-async function runJob(db: Db, id: number, row: JobRow, o: { runs: Set<string>; usageJson: () => Promise<string | undefined>; fail: (msg: string) => Promise<Ended>; pulse: JobPulse; tracked: string[]; settings: SettingsSnapshot }): Promise<Ended> {
+async function runJob(db: Db, id: number, row: JobRow, o: { runs: Set<string>; usageJson: () => Promise<string | undefined>; fail: (msg: string, code?: number) => Promise<Ended>; pulse: JobPulse; tracked: string[]; settings: SettingsSnapshot }): Promise<Ended> {
   const { runs, usageJson, fail, pulse } = o;
   const startedAt = row.started_at!;
   const step = (await loadSteps()).get(row.step);
@@ -112,7 +114,7 @@ async function runJob(db: Db, id: number, row: JobRow, o: { runs: Set<string>; u
     const why = step.available?.() ?? (step.check ? await step.check(db, params) : null);
     if (why) return await fail(why);
   } catch (e) {
-    return await fail((e as Error).message);
+    return await fail((e as Error).message, exitCodeOf(e));
   }
 
   let lastProgress = 0;
@@ -157,7 +159,18 @@ async function runJob(db: Db, id: number, row: JobRow, o: { runs: Set<string>; u
       console.log(`${new Date().toISOString()} done: ${summary}`);
       return { code: 0, result };
     }
+    // A write the budget held back is no failure of the step or its items: the job ends waiting, with the time the budget frees,
+    // and its work is left for a later job (no failure count, no backoff), which the planner queues once the budget has room.
+    if (e instanceof WritePacedError) {
+      const at = pacedAt(e), line = budgetLine(at);
+      const repo = typeof params.repo === "string" ? params.repo : null, number = typeof params.number === "number" ? params.number : null;
+      skipItem(pacedKey(`${repo ?? ""}#${number ?? ""}`, at), ctx.log, e.message);
+      if (repo !== null && number !== null) await jobItem(db, repo, number, line, ctx.log);
+      const result = { usage: await usageJson(), leaseSkips: leaseSkips(), leaseSkipKeys: leaseSkipKeys(), summary: `waiting: ${line}` };
+      console.log(`${new Date().toISOString()} done: ${result.summary}`);
+      return { code: 0, result };
+    }
     console.error((e as Error).stack ?? e);
-    return await fail((e as Error).message ?? String(e));
+    return await fail((e as Error).message ?? String(e), exitCodeOf(e));
   }
 }

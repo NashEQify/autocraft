@@ -8,6 +8,7 @@ import { addStageEvents } from "../planner/index.ts";
 import type { StageEventRow } from "../planner/types.ts";
 import type { CifixRerunRow, FixupSource, PatchKind, SessionClear } from "./types.ts";
 
+import { INFRA_STOP, infraStopped, RELEASED_STATE, RETRY_STATE } from "../../core/rules.ts";
 type Key = { repo: string; number: number };
 type Table = "fixups" | "ci_fixes" | "conflict_merges";
 const TABLE: Record<PatchKind, Table> = { fixup: "fixups", cifix: "ci_fixes", conflict: "conflict_merges" };
@@ -40,8 +41,8 @@ const insert = async (db: Db, table: Table, values: Record<string, unknown>): Pr
  * Marks a patch as pushing, before the push, so a crash between the push and its record leaves the commit in the push chain.
  * A stored patch's row (`storedId`) is updated; a CI fix updates the newest open row at its head (formatting, pushing or linting)
  * and inserts when none changed; a fix-up or conflict merge without a stored row inserts a row of its own, so an earlier
- * `pushing` row left by a crash keeps its commit in the chain. A conflict merge clears the stored resolution; the others keep the
- * patch (the pushed fix-up's patch is read for its size).
+ * `pushing` row left by a crash keeps its commit in the chain. The stored patch stays (the pushed fix-up's patch is read for its
+ * size, and a push tried again later pushes it again, retryPatch); a conflict merge's outcome clears its resolution (finishPatch).
  */
 export async function recordPushing(db: Db, p: { kind: PatchKind; repo: string; number: number; head: string; commit: string; files: string[]; attempt: number; source?: FixupSource; operatorFix?: number | null; storedId?: number; ciKind?: string; baseSha?: string | null; at?: string }): Promise<void> {
   const files = json(p.files);
@@ -56,7 +57,7 @@ export async function recordPushing(db: Db, p: { kind: PatchKind; repo: string; 
         : await updateNewestOpen(db, "ci_fixes", { repo: p.repo, number: p.number, head: p.head }, ["formatting", "pushing", "linting"], set);
       if (changed === 0) await insert(db, "ci_fixes", { repo: p.repo, number: p.number, head: p.head, to_head: p.commit, kind: p.ciKind ?? "code", state: "pushing", reason: null, files, attempt: p.attempt, created_at: at });
     } else {
-      if (p.storedId !== undefined) { await updateById(db, "conflict_merges", p.storedId, { state: "pushing", to_head: p.commit, patch: null }); return; }
+      if (p.storedId !== undefined) { await updateById(db, "conflict_merges", p.storedId, { state: "pushing", to_head: p.commit }); return; }
       await insert(db, "conflict_merges", { repo: p.repo, number: p.number, from_head: p.head, to_head: p.commit, base_sha: p.baseSha ?? null, state: "pushing", reason: null, files, attempt: p.attempt, created_at: at });
     }
   });
@@ -66,23 +67,23 @@ export async function recordPushing(db: Db, p: { kind: PatchKind; repo: string; 
  * Stores the model's patch in a `linting` row: the stored row with the next round's patch and task (update by `storedId`), or a
  * first row. A CI fix without a lint task is a patch kept for posting again (`lintTask` null).
  */
-export async function storePatch(db: Db, p: { kind: PatchKind; storedId?: number; repo: string; number: number; head: string; patch: string; files: string[]; lintTask: number | null; lintRound: number; lintState: string; session: string | null; changes?: string[]; source?: FixupSource; operatorFix?: number | null; baseSha?: string; attempt: number; at?: string }): Promise<void> {
+export async function storePatch(db: Db, p: { kind: PatchKind; storedId?: number; repo: string; number: number; head: string; patch: string; files: string[]; lintTask: number | null; lintRound: number; lintState: string; session: string | null; /** The fix session turn that wrote the patch. */ sessionTurn?: number | null; changes?: string[]; source?: FixupSource; operatorFix?: number | null; baseSha?: string; attempt: number; at?: string }): Promise<void> {
   const files = json(p.files);
   const at = p.at ?? new Date().toISOString();
   await db.write(async () => {
     if (p.kind === "fixup") {
       const changes = p.changes?.length ? json(p.changes) : null;
-      if (p.storedId !== undefined) { await updateById(db, "fixups", p.storedId, { patch: p.patch, files, lint_task: p.lintTask, lint_round: p.lintRound, lint_state: p.lintState, session: p.session, changes }); return; }
+      if (p.storedId !== undefined) { await updateById(db, "fixups", p.storedId, { patch: p.patch, files, lint_task: p.lintTask, lint_round: p.lintRound, lint_state: p.lintState, session: p.session, session_turn: p.sessionTurn ?? null, changes }); return; }
       await insert(db, "fixups", { repo: p.repo, number: p.number, from_head: p.head, to_head: null, state: "linting", reason: null, files, attempt: p.attempt, created_at: at, source: sourceCol(p.source), patch: p.patch,
-        lint_task: p.lintTask, lint_round: p.lintRound, lint_state: p.lintState, session: p.session, operator_fix: p.operatorFix ?? null, changes });
+        lint_task: p.lintTask, lint_round: p.lintRound, lint_state: p.lintState, session: p.session, session_turn: p.sessionTurn ?? null, operator_fix: p.operatorFix ?? null, changes });
     } else if (p.kind === "cifix") {
-      if (p.storedId !== undefined) { await updateById(db, "ci_fixes", p.storedId, { patch: p.patch, files, lint_task: p.lintTask, lint_round: p.lintRound, lint_state: p.lintState, session: p.session }); return; }
+      if (p.storedId !== undefined) { await updateById(db, "ci_fixes", p.storedId, { patch: p.patch, files, lint_task: p.lintTask, lint_round: p.lintRound, lint_state: p.lintState, session: p.session, session_turn: p.sessionTurn ?? null }); return; }
       await insert(db, "ci_fixes", { repo: p.repo, number: p.number, head: p.head, to_head: null, kind: "code", state: "linting", reason: null, files, attempt: p.attempt, created_at: at, patch: p.patch,
-        lint_task: p.lintTask, lint_round: p.lintRound, lint_state: p.lintState, session: p.session });
+        lint_task: p.lintTask, lint_round: p.lintRound, lint_state: p.lintState, session: p.session, session_turn: p.sessionTurn ?? null });
     } else {
-      if (p.storedId !== undefined) { await updateById(db, "conflict_merges", p.storedId, { patch: p.patch, files, lint_task: p.lintTask, lint_round: p.lintRound, session: p.session }); return; }
+      if (p.storedId !== undefined) { await updateById(db, "conflict_merges", p.storedId, { patch: p.patch, files, lint_task: p.lintTask, lint_round: p.lintRound, session: p.session, session_turn: p.sessionTurn ?? null }); return; }
       await insert(db, "conflict_merges", { repo: p.repo, number: p.number, from_head: p.head, to_head: null, base_sha: p.baseSha ?? null, state: "linting", reason: null, files, attempt: p.attempt, created_at: at,
-        patch: p.patch, lint_task: p.lintTask, lint_round: p.lintRound, session: p.session });
+        patch: p.patch, lint_task: p.lintTask, lint_round: p.lintRound, session: p.session, session_turn: p.sessionTurn ?? null });
     }
   });
 }
@@ -107,7 +108,8 @@ export async function finishPatch(db: Db, o: Key & { kind: PatchKind; head: stri
       const changed = o.storedId !== undefined ? await updateById(db, "fixups", o.storedId, set) : await updateOpenFixup(db, o, source, set);
       if (changed === 0) await insert(db, "fixups", { repo: o.repo, number: o.number, from_head: o.head, to_head: toHead, state: o.state, reason: o.reason, files, attempt, created_at: at, source: sourceCol(o.source), operator_fix: o.operatorFix ?? null });
     } else if (o.kind === "cifix") {
-      const insertOnly = o.state === "comment-unsent" || o.state === "formatting";
+      // A retry leaves a stored patch stored (its `linting` row stays), as retryPatch does for the other steps.
+      const insertOnly = o.state === "comment-unsent" || o.state === "formatting" || o.state === "retry";
       const set = { state: o.state, reason: o.reason, files, to_head: toHead };
       const changed = insertOnly ? 0 : o.storedId !== undefined ? await updateById(db, "ci_fixes", o.storedId, set)
         : await updateNewestOpen(db, "ci_fixes", { repo: o.repo, number: o.number, head: o.head }, ["formatting", "pushing", "linting"], set);
@@ -125,6 +127,33 @@ export async function finishPatch(db: Db, o: Key & { kind: PatchKind; head: stri
       // Bookkeeping: a failed insert must not fail the outcome, and `attempt` keeps the open transaction usable.
       try { await queryDb(db).attempt(() => addJobItems(db, [{ job_id, repo: o.repo, number: o.number, outcome, at }])); } catch { /* not recorded */ }
     }
+  });
+}
+
+/**
+ * Records a fix-up's or conflict merge's failure that is tried again later (state `retry`, no try), with its stage event, in one
+ * transaction. The retry is a row of its own, created now, which its backoff counts from. A stored patch (`storedId`) stays stored
+ * (`keep`): it goes back to `linting`, its lint task run again first when `relint`, so the next run pushes it without a model call;
+ * without `keep` it is superseded. Without a stored patch, the open `pushing` row of the try becomes the retry.
+ */
+export async function retryPatch(db: Db, o: Key & { kind: "fixup" | "conflict"; head: string; reason: string; files: string[]; storedId?: number; keep: boolean; relint?: boolean; attempt?: number; source?: FixupSource; operatorFix?: number | null; baseSha?: string | null; at: string; note: StageEventRow | null }): Promise<void> {
+  const table = TABLE[o.kind];
+  const files = json(o.files);
+  const row: Record<string, unknown> = o.kind === "fixup"
+    ? { repo: o.repo, number: o.number, from_head: o.head, to_head: null, state: "retry", reason: o.reason, files, attempt: o.attempt ?? 1, created_at: o.at, source: sourceCol(o.source), operator_fix: o.operatorFix ?? null }
+    : { repo: o.repo, number: o.number, from_head: o.head, to_head: null, base_sha: o.baseSha ?? null, state: "retry", reason: o.reason, files, attempt: o.attempt ?? 1, created_at: o.at };
+  await db.write(async () => {
+    if (o.storedId !== undefined) {
+      const back = o.keep ? { state: "linting", to_head: null, ...(o.relint && o.kind === "fixup" ? { lint_state: "pending" } : {}) } : { state: "superseded", reason: o.reason, patch: null };
+      await updateById(db, table, o.storedId, back);
+      await insert(db, table, row);
+    } else {
+      const set = { state: "retry", reason: o.reason, files, to_head: null };
+      const changed = o.kind === "fixup" ? await updateOpenFixup(db, o, o.source === undefined || o.source === "review" ? "review" : o.source, set)
+        : await updateNewestOpen(db, "conflict_merges", { repo: o.repo, number: o.number, from_head: o.head }, ["pushing"], set);
+      if (changed === 0) await insert(db, table, row);
+    }
+    if (o.note) await addStageEvents(db, [o.note]);
   });
 }
 
@@ -226,4 +255,63 @@ export async function clearSessions(db: Db, rows: SessionClear[]): Promise<numbe
     }
     return n;
   });
+}
+
+/**
+ * Supersedes the fix-up and conflict rows in hold state `state` whose reason starts with `reason` on the repos `which` keeps, so the step runs
+ * again once what held them may have changed (the GitHub App's permissions, the fix sessions switch, a workspace that got ready). Returns
+ * the rows changed.
+ */
+export async function clearHolds(db: Db, state: "push-denied" | "too-large" | "skipped" | "retry", reason: string, which: (repo: string) => boolean, o: { /** The state the rows take (default superseded). */ to?: "superseded" | "released"; /** Only rows made before this (ISO). */ before?: string; /** Only rows of these repos (filtered in SQL). */ repos?: readonly string[] } = {}): Promise<number> {
+  const q = queryDb(db);
+  return await db.write(async () => {
+    let n = 0;
+    for (const table of ["fixups", "conflict_merges", "ci_fixes"] as const) {
+      const rows = (await q.all((q.k as any).selectFrom(table).select([kx.rowid(table).as("id"), "repo", "reason"]).where("state", "=", state).where("reason", "like", `${reason}%`)
+        .$if(o.before !== undefined, (b: any) => b.where("created_at", "<", o.before)).$if(o.repos !== undefined, (b: any) => b.where("repo", "in", o.repos!.length ? o.repos : [""]))) as { id: number; repo: string; reason: string | null }[])
+        .filter((r) => (r.reason ?? "").startsWith(reason) && which(r.repo));
+      for (const part of kx.chunks(rows.map((r) => r.id)))
+        n += Number((await q.run((q.k as any).updateTable(table).set({ state: o.to ?? "superseded" }).where(kx.inList(db, kx.rowid(table), part, "bigint")))).changes);
+    }
+    return n;
+  });
+}
+
+/**
+ * Releases the infrastructure stops (INFRA_STOP) of the fix-ups, conflict merges and CI fixes, of one item or of all: each step runs once
+ * more, and stops again at its next infrastructure failure there. On each runner start (a deploy) and on a person's go-on command.
+ */
+export async function releaseInfraStops(db: Db, item?: Key): Promise<number> {
+  const q = queryDb(db);
+  return await db.write(async () => {
+    let n = 0;
+    for (const table of ["fixups", "conflict_merges", "ci_fixes"] as const) {
+      let sel = (q.k as any).selectFrom(table).select([kx.rowid(table).as("id"), "reason"]).where("state", "=", RETRY_STATE).where("reason", "like", `${INFRA_STOP} %`);
+      if (item) sel = sel.where("repo", "=", item.repo).where("number", "=", item.number);
+      const ids = ((await q.all(sel)) as { id: number; reason: string | null }[]).filter((r) => infraStopped(r.reason)).map((r) => r.id);
+      for (const part of kx.chunks(ids)) n += Number((await q.run((q.k as any).updateTable(table).set({ state: RELEASED_STATE }).where(kx.inList(db, kx.rowid(table), part, "bigint")))).changes);
+    }
+    return n;
+  });
+}
+
+/**
+ * The infrastructure stops that stand: a `retry` row with an INFRA_STOP reason that is the newest live row of its step at its head.
+ * The caller keeps those at the item's current head. 2 statements per table.
+ */
+export async function standingInfraStops(db: Db): Promise<{ repo: string; number: number; head: string; reason: string; at: string }[]> {
+  const q = queryDb(db);
+  const out: { repo: string; number: number; head: string; reason: string; at: string }[] = [];
+  for (const [table, headCol] of [["fixups", "from_head"], ["conflict_merges", "from_head"], ["ci_fixes", "head"]] as const) {
+    const stops = (await q.all((q.k as any).selectFrom(table).select([kx.rowid(table).as("id"), "repo", "number", `${headCol} as head`, "reason", "created_at"])
+      .where("state", "=", RETRY_STATE).where("reason", "like", `${INFRA_STOP} %`))) as { id: number; repo: string; number: number; head: string; reason: string; created_at: string }[];
+    if (!stops.length) continue;
+    const later = (await q.all((q.k as any).selectFrom(table).select([kx.rowid(table).as("id"), "repo", "number", `${headCol} as head`]).where("state", "<>", "superseded")
+      .where(kx.inList(db, headCol, [...new Set(stops.map((r) => r.head))], "text")))) as { id: number; repo: string; number: number; head: string }[];
+    for (const r of stops) {
+      if (!infraStopped(r.reason) || later.some((x) => x.repo === r.repo && x.number === r.number && x.head === r.head && Number(x.id) > Number(r.id))) continue;
+      out.push({ repo: r.repo, number: Number(r.number), head: r.head, reason: r.reason, at: r.created_at });
+    }
+  }
+  return out;
 }

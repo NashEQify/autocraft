@@ -102,6 +102,7 @@ export function planInputsWith(o: { permReadTtlMs: number }): PlanInput[] {
     },
     { table: "ci_fixes", class: "item", why: "CI fix rows of one PR (cifix facts, push chain, lint)." },
     { table: "ci_run_approvals", class: "item", why: "Workflow runs waiting at one PR head; an integration PR's tip rows are its own." },
+    { table: "ci_vs_main", class: "item", why: "A PR head's failing checks compared with the red default branch's: whether its CI counts as passing." },
     {
       table: "classifications", class: "item", why: "Classifier verdicts of one item.",
       // Without a current_run row the run every item's labels come from is the newest verdict run (latestRun).
@@ -122,6 +123,8 @@ export function planInputsWith(o: { permReadTtlMs: number }): PlanInput[] {
       noTopic: "Written by the collect job (job-ends).",
     },
     { table: "merges", class: "item", why: "Merge attempts of one PR." },
+    { table: "overlap_tries", class: "item", why: "Failed tries at combining one PR head with the PRs it overlaps in a batch." },
+    { table: "pr_files", class: "item", why: "The changed files of one PR head: approved PRs that change the same files land together." },
     { table: "operator_fixups", class: "item", why: "An operator's fix-up request on one PR." },
     {
       table: "opus_review_history", class: "item", why: "Overwritten reviews of one PR (unsure heads, review counts).",
@@ -265,14 +268,14 @@ export function planInputsWith(o: { permReadTtlMs: number }): PlanInput[] {
       noTopic: "Written in the transaction that clears the finding's fix_pr (security_findings, plan-inputs)." },
 
     // ---- global ----
-    { table: "settings", class: "global", why: "Approvals, pilot list, pipeline switch and login, app slugs, classification run, optional checks and the other switches every item reads.",
+    { table: "settings", class: "global", why: "Pilot list, pipeline switch and login, app slugs, classification run, optional checks and the other switches every item reads.",
       when: `r.key NOT IN (${PLAN_IGNORED_SETTINGS.map((k) => `'${k}'`).join(", ")})${PLAN_IGNORED_SETTING_LIKE.map((l) => ` AND r.key NOT LIKE '${l}' ESCAPE '\\'`).join("")}` },
     {
       table: "classify_state", class: "global", why: "The current classification run: it picks the run every item's labels come from.",
       when: "r.kind = 'current_run'",
     },
-    { table: "repo_step_approvals", class: "global", why: "Per-repo step approvals (merge, push, comment, implement, labels, main fix, status comment, CI): every item of the repo reads them." },
-    { table: "tracked_repos", class: "global", why: "Tracked repos and their pipeline switch (scope of every item)." },
+    { table: "repo_step_approvals", class: "global", why: "Fix red main approvals (step mainfix): whether the main-fix step runs for the repo." },
+    { table: "tracked_repos", class: "global", why: "Tracked repos and their switches (the scope and the writes of every item)." },
     { table: "repos", class: "global", why: "Visibility and default branch of a repo (every PR there).", columns: ["name", "visibility", "default_branch", "owner"] },
     { table: "github_app", class: "global", why: "The app's slug: which authors and commenters are us.", columns: ["slug"] },
     { table: "access", class: "global", why: "Operator and maintainer roles: who may answer for a repo, whose comments count." },

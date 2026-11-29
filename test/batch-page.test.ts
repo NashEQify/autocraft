@@ -7,7 +7,7 @@ import { world } from "./world-db.ts";
 const T = (m: number) => `2026-01-02T00:${String(m).padStart(2, "0")}:00Z`;
 
 test("a removed PR shows as removed with its reason in the batch history, and the actor only to staff", async () => {
-  const db = (await (await (await (await world()).repo(["comment"])).pr(1)).pr(2)).db;
+  const db = (await (await (await (await world()).repo()).pr(1)).pr(2)).db;
   await db.run(db.k.insertInto("merge_batches").values({ id: 7, repo: "app", branch: "integration-app-1", state: "superseded", base_sha: "basesha1", commit_sha: "tip", pr_number: 900, summary: "app#2 was removed by an operator", created_at: T(0), updated_at: T(9) }));
   await db.run(db.k.insertInto("merge_batch_prs").values([
     { batch_id: 7, number: 1, head_oid: "sha1", position: 0 },

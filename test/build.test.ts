@@ -20,6 +20,7 @@ import { FakeProvider } from "../src/dash/server/provider.ts";
 import { scopeToTracked } from "../src/repos.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "build-test-"));
@@ -48,7 +49,7 @@ const clear = async () => {
 
 before(async () => {
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "open-app", pipeline: 1 }, { name: "vault", pipeline: 0 }]));
-  await db.run(db.k.insertInto("repos").values([{ name: "open-app", visibility: "public" }, { name: "vault", visibility: "internal" }]));
+  await putRepos(db, [{ name: "open-app", visibility: "public" }, { name: "vault", visibility: "internal" }]);
 });
 after(async () => {
   await db.close();

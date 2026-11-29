@@ -73,10 +73,10 @@ test("a reply's conflicts keep known ids once and drop the rest", () => {
   const known = [{ id: 1 }, { id: 2 }];
   assert.deepEqual(parseStatementConflicts([{ id: 2, reason: " why " }, { id: 9, reason: "unknown" }, { id: 2, reason: "again" }, { id: 1 }, "x"], known), [{ id: 2, reason: "why" }]);
   assert.deepEqual(parseStatementConflicts("nope", known), []);
-  const review = { ref: "app#1", verdict: "take", sure: true, reason: "ok", fixes: [], risks: [], summary: "S.", why: "W.", conflicts: [{ id: 1, reason: "goes against it" }, { id: 7, reason: "x" }] };
+  const review = { ref: "app#1", verdict: "take", decision: null, doubts: [], reason: "ok", fixes: [], risks: [], summary: "S.", why: "W.", conflicts: [{ id: 1, reason: "goes against it" }, { id: 7, reason: "x" }] };
   const st = [{ id: 1, where: "a#1", kind: "comment", title: "t", at: "2026-01-01", text: "x" }];
   assert.deepEqual(parseOpusReply(JSON.stringify(review), "app#1", true, new Set(), false, st)?.conflicts, [{ id: 1, reason: "goes against it" }]);
-  const pm = parsePremerge(JSON.stringify({ ref: "app#1", findings: [], searched: "s", conflicts: [{ id: 1, reason: "r" }, { id: 5, reason: "r" }] }), "app#1", new Set(), st);
+  const pm = parsePremerge(JSON.stringify({ ref: "app#1", findings: [], searched: "s", decision: null, doubts: [], conflicts: [{ id: 1, reason: "r" }, { id: 5, reason: "r" }] }), "app#1", new Set(), st);
   assert.deepEqual(pm?.conflicts, [{ id: 1, reason: "r" }]);
 });
 

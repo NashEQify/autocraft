@@ -110,8 +110,12 @@ test("a recommendation on a conflicting PR offers nothing that is refused", asyn
     await settle(w);
     const { rec, state } = (await liveWorkflow(w.db, "app", 1))!;
     assert.equal(state, "recommending", verdict);
-    assert.deepEqual([rec!.parts.fix, rec!.merges, rec!.again ?? null], verdict === "hold" ? [[], false, "review"] : [[1], true, null], rec!.text);
+    // A hold's fix is made on a yes, with the base merged in first: never another review of the same head.
+    assert.deepEqual([rec!.parts.fix, rec!.merges, rec!.again ?? null], verdict === "hold" ? [[1], false, null] : [[1], true, null], rec!.text);
+    assert.equal(rec!.text.match(/conflicts with its base branch/g)?.length, 1, rec!.text);
     await run(w, "yes");
+    await settle(w);
+    assert.ok((await acts(w, 1)).includes("conflict:merge"), `${verdict}: ${await acts(w, 1)}`);
     w.close();
   }
 });
@@ -121,7 +125,7 @@ test("a yes on a conflict only the contributor can resolve approves the merge an
     const w = await conflicting({ verdict, canModify: false, before: async (w) => { if (asked) await conflictRow(w, "sha1", "asked"); } });
     const rec = (await liveWorkflow(w.db, "app", 1))!;
     assert.equal(rec.state, "recommending");
-    assert.match(recommendationText(rec.rec!), /contributor has to resolve.*approve the merge and wait/);
+    assert.match(recommendationText(rec.rec!), /contributor has to resolve.*the merge is approved and waits/);
     const yes = await send(w, "yes");
     assert.equal(yes.outcome, "run", yes.line);
     assert.match(yes.line, /until the contributor resolves the conflict/);
@@ -155,7 +159,7 @@ test("on a conflicting PR whose base merges of today are used up, a yes approves
   assert.ok((await acts(w, 1)).includes("conflict:merge"));
 });
 
-test("a yes to the pre-merge review's findings on a conflicting PR keeps them: the base is merged in, then the fix-up is made at the new head", async () => {
+test("the fix-up of the pre-merge review's findings AutoCraft asked for on a PR that comes to conflict is kept: the base is merged in, then the fix-up is made at the new head", async () => {
   const w = await conflicting({ verdict: "take" });
   await w.db.run(w.db.k.updateTable("main.pr_checks").set({ mergeable: "MERGEABLE" }));
   await w.db.run(w.db.k.deleteFrom("main.premerge_reviews"));
@@ -164,11 +168,10 @@ test("a yes to the pre-merge review's findings on a conflicting PR keeps them: t
   await w.premergeRoundsSpent(1);
   await run(w, "merge");
   await settle(w);
-  const blocked = (await liveWorkflow(w.db, "app", 1))!;
-  assert.deepEqual([blocked.state, blocked.rec!.parts.fix.length], ["blocked", 1], blocked.rec?.text ?? "");
+  const fixing = (await liveWorkflow(w.db, "app", 1))!;
+  assert.deepEqual([fixing.state, fixing.rec], ["running", null], "the approved merge asks nothing: the fix-up is asked for");
+  assert.deepEqual((await w.rows("SELECT from_head, state FROM operator_fixups")).map((r) => [r.from_head, r.state]), [["sha1", "queued"]]);
   await w.db.run(w.db.k.updateTable("main.pr_checks").set({ mergeable: "CONFLICTING" }));
-  await settle(w);
-  assert.match((await send(w, "yes")).line, /Fixing 1, then merging.*that merge comes first/);
   await settle(w);
   assert.equal((await liveWorkflow(w.db, "app", 1))!.state, "running");
   assert.deepEqual(await acts(w, 1), ["conflict:merge"]);
@@ -195,4 +198,35 @@ test("a yes to fix a major finding on a conflicting PR is not asked again when t
   assert.equal(wf.state, "running", wf.rec?.text ?? "");
   assert.deepEqual((await w.rows("SELECT from_head, state FROM operator_fixups")).map((r) => [r.from_head, r.state]), [["sha1b", "queued"]]);
   assert.deepEqual(await acts(w, 1), ["fixup:fix"]);
+});
+
+test("an approved PR stopped at a conflict for a person goes on with the same merge leg once its conflict tries are superseded, and its question is withdrawn", async () => {
+  const w = await conflicting({ verdict: "take" });
+  try {
+    await run(w, "merge");
+    await settle(w);
+    for (let i = 0; i < 2; i++) await conflictRow(w, "sha1", "failed");
+    // The stop as an earlier pass stored it: a person to resolve the conflict, its leg parked.
+    const wf = (await liveWorkflow(w.db, "app", 1))!;
+    await updateWorkflow(w.db, wf.id, {
+      state: "blocked", blocker: "other", blockerParams: { code: "conflict-person", reason: "a person to resolve the conflict" }, recAt: new Date().toISOString(), recHead: "sha1",
+      rec: { text: "It conflicts with its base branch. Resolve it on the pull request's branch.", parts: { fix: [], drop: [] }, merges: true, goes: "look", cause: { code: "conflict" } },
+    });
+    await w.db.run(w.db.k.updateTable("main.preapprovals").set({ state: "parked" }).where("number", "=", 1));
+    const parked = await w.rows("SELECT id FROM preapprovals WHERE number = 1");
+    await settle(w);
+    assert.deepEqual((await liveWorkflow(w.db, "app", 1))!.state, "blocked", "the stop holds while the tries stand");
+
+    // The tries are superseded (as after a lifted refusal): the conflict step may run again, so the stop no longer holds.
+    await w.db.run(w.db.k.updateTable("main.conflict_merges").set({ state: "superseded" }).where("number", "=", 1).where("state", "=", "failed"));
+    await settle(w);
+    const on = (await liveWorkflow(w.db, "app", 1))!;
+    assert.deepEqual([on.state, on.rec], ["running", null]);
+    assert.ok((await acts(w, 1)).includes("conflict:merge"), String(await acts(w, 1)));
+    const legs = await w.rows("SELECT id, state FROM preapprovals WHERE number = 1 ORDER BY id");
+    assert.deepEqual([legs.length, legs[0]!.id, ["parked", "cancelled"].includes(String(legs[0]!.state))], [1, parked[0]!.id, false], "the same leg goes on");
+    assert.equal((await w.rows("SELECT 1 FROM audit WHERE action = 'decision-withdrawn'")).length, 1);
+    await settle(w);
+    assert.equal((await w.rows("SELECT 1 FROM audit WHERE action = 'decision-withdrawn'")).length, 1, "later passes withdraw nothing again");
+  } finally { w.close(); }
 });

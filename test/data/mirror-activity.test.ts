@@ -11,6 +11,7 @@ import {
   loadDownloadsReport, loadFiles, loadLongLivedBranches, loadMergedClosures, loadReleaseState, loadUnboundLoginPrs, saveActivity, saveAuthorPermissions, saveReleaseReadings,
   type ActivityRead, type ReleaseReading,
 } from "../../src/data/mirror/index.ts";
+import { putRepos } from "../helpers/repos.ts";
 
 const T0 = "2026-01-01T00:00:00Z";
 const T1 = "2026-01-02T00:00:00Z";
@@ -123,7 +124,7 @@ both("author permissions: a success clears the failures, failures count up and k
 
 both("branches: default branch, every PR base and shared same-repo heads; merged closures name the lowest PR", async (db) => {
   const q = queryDb(db);
-  await q.run(q.k.insertInto("main.repos").values([{ name: "app", owner: "storytold", default_branch: "main" }, { name: "lib", owner: "acme", default_branch: "dev" }]));
+  await putRepos(q, [{ name: "app", owner: "storytold", default_branch: "main" }, { name: "lib", owner: "acme", default_branch: "dev" }]);
   await seedItems(db, [
     { repo: "app", number: 1, base_ref: "rel-1", head_ref: "topic", head_repo: "storytold/app", author_association: "MEMBER" },
     { repo: "app", number: 2, base_ref: "main", head_ref: "topic", head_repo: "Storytold/App", author_association: "OWNER" },

@@ -10,8 +10,9 @@ import { parseCheck } from "../src/patchcheck/index.ts";
 import { parseFindings } from "../src/postmerge/parse.ts";
 import { parseHaikuImpacts } from "../src/priority/score.ts";
 import { parseChecks } from "../src/review/checks.ts";
-import { verdictToAct } from "../src/core/review-blocking.ts";
-import { parseOpusReply } from "../src/review/opus-parse.ts";
+import { reviewFollowUps, verdictToAct } from "../src/core/review-blocking.ts";
+import { lintOpusReply, MAX_DOUBTS, parseOpusReply } from "../src/review/opus-parse.ts";
+import { lintPremerge, parsePremerge } from "../src/premerge/parse.ts";
 import { parseGateCall } from "../src/worker/gate.ts";
 
 const fence = (o: unknown) => "Here is my answer.\n```json\n" + JSON.stringify(o) + "\n```\n";
@@ -67,8 +68,8 @@ describe("model replies", () => {
   });
 
 
-  test("Opus review: only a code-wrong claim blocks a take; unknown impact or no claims list is unsure", () => {
-    const take = { ref: "app#1", verdict: "take", sure: true, reason: "fine", fixes: [], summary: "Adds a filter.", why: "It is correct." };
+  test("Opus review: only a code-wrong claim blocks a take; unknown impact or no claims list is a doubt, not a question", () => {
+    const take = { ref: "app#1", verdict: "take", decision: null, doubts: [], reason: "fine", fixes: [], summary: "Adds a filter.", why: "It is correct." };
     const bad = { claim: "drop matches Place", status: "contradicted", evidence: "src/a.rs:10 lacks encloses_area", impact: "code-wrong" };
     const run = (o: object, body = "body") => parseOpusReply(fence({ ...take, ...o }), "app#1", true, new Set(), false, [], body)!;
     assert.equal(run({ claims: [{ claim: "x", status: "verified", evidence: "src/a.rs:10 same" }] }).sure, true);
@@ -81,16 +82,56 @@ describe("model replies", () => {
     assert.deepEqual(fixed.fixes.map((f) => [f.file, f.change, f.blocking?.class]), [["src/a.rs", "add the encloses_area test", "off-purpose"]]);
     const stale = run({ claims: [{ ...bad, impact: "description-only" }] });
     assert.deepEqual([stale.verdict, stale.sure], ["take", true], "a stale description does not block");
-    assert.equal(run({ claims: [{ ...bad, impact: "unknown" }] }).sure, false);
-    assert.equal(run({ claims: [{ ...bad, impact: undefined }] }).sure, false, "no impact counts as unknown");
-    assert.equal(run({ claims: [{ claim: "x", status: "verified", evidence: "it just works" }] }).sure, false, "verified without file:line is unverified, impact unknown");
-    assert.equal(run({ claims: [{ ...bad, impact: "description-only", evidence: "nowhere in particular" }] }).sure, false, "no path:line, so impact unknown");
-    assert.equal(run({}).sure, false, "no claims list with a body");
-    assert.equal(parseOpusReply(fence(take), "app#1")?.sure, true, "no body, nothing to claim");
+    const doubted = (r: ReturnType<typeof run>) => [r.verdict, r.sure, (r.doubts ?? []).length > 0];
+    assert.deepEqual(doubted(run({ claims: [{ ...bad, impact: "unknown" }] })), ["take", true, true]);
+    assert.deepEqual(doubted(run({ claims: [{ ...bad, impact: undefined }] })), ["take", true, true], "no impact counts as unknown");
+    assert.deepEqual(doubted(run({ claims: [{ claim: "x", status: "verified", evidence: "it just works" }] })), ["take", true, true], "verified without file:line is unverified, impact unknown");
+    assert.deepEqual(doubted(run({ claims: [{ ...bad, impact: "description-only", evidence: "nowhere in particular" }] })), ["take", true, true], "no path:line, so impact unknown");
+    assert.deepEqual(doubted(run({})), ["take", true, true], "no claims list with a body");
+    assert.deepEqual(doubted(parseOpusReply(fence(take), "app#1")!), ["take", true, false], "no body, nothing to claim");
+  });
+
+  test("Opus review: an unsettled doubt stays sure and is filed as a follow-up, a blocking doubt holds, only a decision is unsure", () => {
+    const take = { ref: "app#1", verdict: "take", reason: "fine", fixes: [], summary: "Adds a filter.", why: "It is correct.", claims: [], decision: null, doubts: [] };
+    const doubt = { doubt: "whether the Windows path still builds", tried: "cargo build on linux only", blocking: { class: null, why: "fails on main too" } };
+    const run = (o: object) => parseOpusReply(fence({ ...take, ...o }), "app#1", true, new Set(), false, [], "body")!;
+    const doubted = run({ doubts: [doubt] });
+    assert.deepEqual([doubted.verdict, doubted.sure, doubted.decision], ["take", true, null], "a doubt asks nobody");
+    assert.ok(doubted.risks.some((r) => r.includes("Windows path")), "the doubt is a risk");
+    assert.deepEqual(reviewFollowUps({ ...doubted, hold: null }, undefined).doubts.map((d) => d.doubt), [doubt.doubt], "and a follow-up once the PR goes on");
+    const regression = run({ doubts: [{ ...doubt, blocking: { class: "regression", why: "the build may break" } }] });
+    assert.deepEqual([regression.verdict, regression.workflow?.hold?.class], ["hold", "regression"], "a blocking doubt takes the blocking path");
+    const asks = run({ decision: { kind: "scope", question: "Do we want 16-bit export?", options: ["keep it", "close it"] } });
+    assert.deepEqual([asks.verdict, asks.sure, asks.decision?.question], ["take", false, "Do we want 16-bit export?"]);
+  });
+
+  test("reviews: a reply that leaves out decision or doubts, or says sure false with no decision, is a lint problem and then no review, never a sure one", () => {
+    const opus = { ref: "app#1", verdict: "take", reason: "fine", fixes: [], summary: "Adds a filter.", why: "It is correct.", claims: [] };
+    const pm = { ref: "app#1", findings: [], searched: "callers", claims: [] };
+    for (const gap of [{}, { decision: null }, { doubts: [] }, { decision: null, doubts: [], sure: false }]) {
+      assert.equal(parseOpusReply(fence({ ...opus, ...gap }), "app#1"), null);
+      assert.ok(lintOpusReply(fence({ ...opus, ...gap }), "app#1")!.some((p) => p.field === "decision" || p.field === "doubts"), "the fix turn is asked for it");
+      assert.equal(parsePremerge(fence({ ...pm, ...gap }), "app#1"), null);
+      assert.ok(lintPremerge(fence({ ...pm, ...gap }), "app#1")!.some((p) => p.field === "decision" || p.field === "doubts"));
+    }
+    assert.equal(parseOpusReply(fence({ ...opus, decision: null, doubts: [] }), "app#1")?.sure, true);
+  });
+
+  test("reviews: a doubt with a missing or misspelled class blocks, and the cut keeps blocking doubts", () => {
+    const opus = { ref: "app#1", verdict: "take", reason: "fine", fixes: [], summary: "Adds a filter.", why: "It is correct.", claims: [], decision: null };
+    const risk = (i: number) => ({ doubt: `minor question ${i}`, tried: "read it", blocking: { class: null, why: "harmless" } });
+    const bad = { doubt: "whether saving still works", tried: "read it", blocking: { class: "regresion", why: "saving may break" } };
+    const doubts = [...Array.from({ length: MAX_DOUBTS }, (_, i) => risk(i)), bad];
+    const r = parseOpusReply(fence({ ...opus, doubts }), "app#1")!;
+    assert.equal(r.verdict, "hold", "a take with an unclassed doubt past the cut holds");
+    assert.ok(!(r.doubts ?? []).some((d) => d.doubt === bad.doubt), "and it is not filed as a follow-up");
+    assert.ok(lintOpusReply(fence({ ...opus, doubts }), "app#1")!.some((p) => p.field === `doubts[${MAX_DOUBTS}].blocking`));
+    const pm = parsePremerge(fence({ ref: "app#1", findings: [], searched: "callers", claims: [], decision: null, doubts: [{ ...bad, blocking: undefined }] }), "app#1")!;
+    assert.deepEqual([pm.findings.length, pm.findings[0]?.severity, pm.findings[0]?.blocking, pm.doubts.length], [1, "defect", undefined, 0]);
   });
 
   test("Opus review: a code-incomplete claim's fix does not stop a PR approved for merge; without a fix it is a note", () => {
-    const take = { ref: "app#1", verdict: "take", sure: true, reason: "fine", fixes: [], summary: "Adds a filter.", why: "It is correct." };
+    const take = { ref: "app#1", verdict: "take", decision: null, doubts: [], reason: "fine", fixes: [], summary: "Adds a filter.", why: "It is correct." };
     const part = { claim: "documents open in request order", status: "contradicted", evidence: "src/open.rs:88 orders the queue; src/panel.rs:20 opens at once", impact: "code-incomplete" };
     const run = (o: object) => parseOpusReply(fence({ ...take, ...o }), "app#1", true, new Set(), false, [], "body")!;
     const r = run({ claims: [{ ...part, fix: { file: "src/panel.rs", change: "queue the open" } }] });
@@ -104,13 +145,13 @@ describe("model replies", () => {
   });
 
   test("Opus review: the ref must match, take-fix needs a fix, a one-element array is read", () => {
-    const rv = { ref: "app#1", verdict: "take-fix", sure: true, reason: "one small fix", fixes: [{ file: "src/a.rs", change: "rename a to b" }], summary: "Adds a filter.", why: "It is correct." };
+    const rv = { ref: "app#1", verdict: "take-fix", decision: null, doubts: [], reason: "one small fix", fixes: [{ file: "src/a.rs", change: "rename a to b" }], summary: "Adds a filter.", why: "It is correct." };
     assert.equal(parseOpusReply(fence(rv), "app#1")?.fixes.length, 1);
     assert.equal(parseOpusReply(fence([rv]), "app#1")?.verdict, "take-fix");
     assert.equal(parseOpusReply(fence(rv), "app#2"), null);
     assert.equal(parseOpusReply(fence({ ...rv, fixes: [] }), "app#1"), null);
     assert.equal(parseOpusReply(fence({ ...rv, verdict: "maybe" }), "app#1"), null);
-    assert.equal(parseOpusReply(fence({ ...rv, sure: "yes" }), "app#1"), null);
+    assert.equal(parseOpusReply(fence({ ...rv, decision: { kind: "scope", options: ["a", "b"] } }), "app#1"), null, "a decision without a question is no review, not a sure one");
   });
 
   test("post-merge findings: entries without severity, title or body are dropped; no findings array is no reply", () => {

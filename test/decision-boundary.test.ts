@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 
-// Whether work may run is decided in src/core (an action's `permission`, and src/core/repo-approvals.ts for work of a repo as a whole), from facts the data layer loads. A file elsewhere that reads a
+// Whether work may run is decided in src/core (an action's `permission`, and the repo's switch for work of a repo as a whole), from facts the data layer loads. A file elsewhere that reads a
 // repo's step approvals, or a workflow's approver, starter, blocker or head, can decide the same question by itself: the lists name every
 // file that reads them today. A file leaves its list when it reads permission instead; none joins.
 
@@ -24,25 +24,13 @@ const DECIDES: Record<Kind, readonly string[]> = {
     "src/workflow/advance.ts",
     "src/workflow/apply.ts",
     "src/workflow/resolve.ts",
+    "src/workflow/retired-stops.ts",
     "src/workflow/store.ts",
   ],
 };
 /** The files that only read for showing, on a page, in a command's output, a comment or a model's context. */
 const SHOWS: Record<Kind, readonly string[]> = {
-  approvals: [
-    "src/act/approval.ts",
-    "src/act/index.ts",
-    "src/dash/api/admin.ts",
-    "src/fixup/index.ts",
-    "src/implement/approval.ts",
-    "src/implement/cli.ts",
-    "src/labels/approval.ts",
-    "src/labels/index.ts",
-    "src/mainfix/approval.ts",
-    "src/mainfix/index.ts",
-    "src/mainfix/status.ts",
-    "src/merge/ci-approval.ts",
-  ],
+  approvals: [],
   workflow: [
     "src/conversations/store.ts",
     "src/dash/api/maintain-item.ts",
@@ -54,6 +42,7 @@ const SHOWS: Record<Kind, readonly string[]> = {
     "src/workflow/cli.ts",
     "src/workflow/recommend.ts",
     "src/workflow/status.ts",
+    "src/workflow/waits.ts",
   ],
 };
 

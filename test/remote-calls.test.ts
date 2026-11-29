@@ -457,6 +457,55 @@ describe("user-local remote calls", async () => {
     assert.equal((await ask)?.text, "second try");
   });
 
+  test("a run that used every turn goes back with twice the turns and a larger task budget; another failure keeps the limit", async () => {
+    const restore = setWorkspace(async () => []);
+    const saved = { no: process.env.AUTOCRAFT_NO_SANDBOX, bin: process.env.AUTOCRAFT_CLAUDE_BIN };
+    process.env.AUTOCRAFT_NO_SANDBOX = "1";
+    process.env.AUTOCRAFT_CLAUDE_BIN = join(dir, "no-claude");
+    const sha = "e".repeat(40);
+    mkdirSync(join(SCRATCH, "checkouts", "photocraft", sha), { recursive: true });
+    const limits = (b: Awaited<ReturnType<typeof bundleOf>>) => {
+      const args = b!.hints.claude!.args;
+      return { maxTurns: b!.maxTurns!, flag: Number(args[args.indexOf("--max-turns") + 1]), budget: Number(args[args.indexOf("--task-budget") + 1]) };
+    };
+    const fail = (subtype: string) => ({ ok: false, error: "the run stopped", subtype, usage: { inputTokens: 900, outputTokens: 100 }, durationMs: 5 });
+    try {
+      const checkout = (await checkoutForPr("photocraft", 1287, sha))!;
+      const ask = askClaude("review.opus", "opus", SAMPLE_OPUS_PRS, db, { checkout, itemTools: null });
+      const newer = { harnessVersion: "2.1.323" };
+      await idle("bob");
+      const first = (await leaseFor("bob", newer))!;
+      // A third attempt, for the failure after the retry.
+      await db.run(db.k.updateTable("remote_calls").set({ max_attempts: 3 }).where("id", "=", first.id));
+      const before = limits(await bundleOf(db, first.secret));
+      assert.equal(before.flag, before.maxTurns, "the harness gets the bundle's turn limit");
+      const runId = (await db.get(db.k.selectFrom("remote_calls").select("run_id").where("id", "=", first.id)))!.run_id!;
+      await submitCall(db, first.secret, fail("error_max_turns"));
+      assert.match((await db.get(db.k.selectFrom("agent_runs").select("summary").where("id", "=", runId)))!.summary ?? "", new RegExp(`retried with ${before.maxTurns * 2} turns`));
+      await noneIdle();
+      await idle("alice");
+      const second = (await leaseFor("alice", newer))!;
+      assert.equal(second.id, first.id);
+      const after = limits(await bundleOf(db, second.secret));
+      assert.equal(after.maxTurns, before.maxTurns * 2);
+      assert.equal(after.flag, after.maxTurns);
+      assert.ok(after.budget > before.budget, "the task budget grows with the turns");
+      await submitCall(db, second.secret, fail("error_during_execution"));
+      await noneIdle();
+      await idle("carol");
+      const third = (await leaseFor("carol", newer))!;
+      assert.deepEqual(limits(await bundleOf(db, third.secret)), after, "a failure that is not the turn limit keeps it");
+      await done(third.secret, JSON.stringify({ verdict: "take", summary: "s", why: "w", public: { summary: "ok", points: [] } }));
+      await ask;
+    } finally {
+      process.env.AUTOCRAFT_NO_SANDBOX = saved.no;
+      process.env.AUTOCRAFT_CLAUDE_BIN = saved.bin;
+      if (saved.no === undefined) delete process.env.AUTOCRAFT_NO_SANDBOX;
+      if (saved.bin === undefined) delete process.env.AUTOCRAFT_CLAUDE_BIN;
+      restore();
+    }
+  });
+
   test("after a give-back for a local setup failure the same user's runner takes the call again within minutes, up to its attempts; other give-backs keep it away longer", async () => {
     const ask = askClaude("review.opus", "opus", SAMPLE_OPUS_PRS, db);
     let lease = (await leaseFor("bob"))!;
@@ -486,6 +535,24 @@ describe("user-local remote calls", async () => {
     lease = (await leaseFor("bob"))!;
     await done(lease.secret, "after the retries");
     assert.equal((await ask)?.text, "after the retries");
+  });
+
+  test("a call given back because its helper is stopping is the same user's again at once and uses nothing; a give-back for another reason keeps the skip", async () => {
+    const ask = askClaude("review.opus", "opus", SAMPLE_OPUS_PRS, db);
+    let lease = (await leaseFor("bob"))!;
+    const id = lease.id;
+    const before = (await db.get(db.k.selectFrom("remote_calls").select(["attempt", "setup_retries", "released_by"]).where("id", "=", id)))!;
+    assert.equal(await releaseCall(db, lease.secret, { reason: "stopped on the helper", stopped: true }), true);
+    assert.deepEqual({ ...await db.get(db.k.selectFrom("remote_calls").select(["attempt", "setup_retries", "released_by"]).where("id", "=", id)) }, { ...before });
+    const again = (await claimCall(db, callers.bob!, claim(), canWrite)).lease;
+    assert.equal(again?.id, id, "the restarted runner takes it again");
+    assert.equal(await releaseCall(db, again!.secret, { reason: "the provider refused the run for its usage limit" }), true);
+    assert.equal((await claimCall(db, callers.bob!, claim(), canWrite)).lease, null, "an ordinary give-back keeps the skip");
+    await db.run(db.k.updateTable("remote_calls").set((eb) => ({ released_at: eb("released_at", "-", RELEASE_SKIP_MS + 1000) })).where("id", "=", id));
+    dropQueueCache(db);
+    lease = (await leaseFor("bob"))!;
+    await done(lease.secret, "after the restart");
+    assert.equal((await ask)?.text, "after the restart");
   });
 
   test("an Opus review gets its task budget when a Task Runner whose Claude Code takes the flag leases it, and not from the queued call or for an older one", async () => {

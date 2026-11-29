@@ -7,12 +7,21 @@ import { clearLeases, loadJobs, loadRunning, markCancelQueued, markCancelRequest
 import { failRunning } from "../data/inference/index.ts";
 import { clearJobReplies, withdrawJobCalls } from "../data/runners/index.ts";
 import { MAX_RESUMES } from "./resuming.ts";
+import { hasConnectionLost } from "../db/errors.ts";
 
 /** Error text of jobs a runner stop or restart ended without resuming them (resumeJob); the autopilot does not count them as failures. */
 export { RUNNER_STOPPED } from "../data/jobs/index.ts";
 /** Error of a job the runner stopped for running past its step's deadline; set when the stop is asked, so the job can finish its current item. */
 export const DEADLINE_ERROR = /^stopped: (ran past|no progress for) /;
 export const now = (): string => new Date().toISOString();
+/**
+ * Exit code of a job process whose step failed because its database connection broke (EX_TEMPFAIL): endJob resumes the job.
+ * The same number as LOST_LEADER_EXIT (src/db/leader.ts) without a clash: that one ends a service process (runner, periodic)
+ * for its supervisor, this one a job's child process, read only by endJob; a job process never takes a lease.
+ */
+export const DB_LOST_EXIT = 75;
+/** A job process's exit code for an error it ends on: DB_LOST_EXIT for a broken database connection (a ConnectionLost), else 1. */
+export const exitCodeOf = (e: unknown): number => (hasConnectionLost(e) ? DB_LOST_EXIT : 1);
 
 export class JobError extends Error {
   status: number;
@@ -80,7 +89,9 @@ export async function resumeJob(db: Db, id: number, why: string, kind: "graceful
 
 /**
  * Records the end of a job whose process closed: done on exit 0, cancelled when a cancel was asked, else failed with the
- * reason. With `stopping` (the runner stops) a job that the stop ended resumes (resumeJob): state `queued`.
+ * reason. With `stopping` (the runner stops) a job that the stop ended resumes (resumeJob): state `queued`. So does a job
+ * whose database connection broke (DB_LOST_EXIT), counted as a crash resume (MAX_RESUMES), so a database that stays away
+ * ends it failed; its error then counts as AutoCraft's own (INFRA_ERROR), not its items'.
  */
 export async function endJob(db: Db, id: number, code: number | null, signal: NodeJS.Signals | null, spawnError: string | null, stopping = false): Promise<{ state: "done" | "failed" | "cancelled" | "queued"; error: string | null } | null> {
   const row = (await loadJobs(db, [id])).get(id);
@@ -89,6 +100,8 @@ export async function endJob(db: Db, id: number, code: number | null, signal: No
   // Stopped by the stop: the process exited on the stop signal (exec.ts exits 143) or was killed. Another exit is the job's own result.
   const stopped = stopping && (code === 143 || signal !== null);
   if (stopped && !finished && !row.cancel_requested_at && await resumeJob(db, id, "the runner stopped", "graceful")) return { state: "queued", error: null };
+  const lost = !stopped && code === DB_LOST_EXIT;
+  if (lost && !row.cancel_requested_at && await resumeJob(db, id, "the job's database connection was lost", "crash")) return { state: "queued", error: null };
   let state: "done" | "failed" | "cancelled";
   let error: string | null = row.error;
   if (row.cancel_requested_at) state = "cancelled";
@@ -96,6 +109,8 @@ export async function endJob(db: Db, id: number, code: number | null, signal: No
   else {
     state = "failed";
     if (stopped) error = RUNNER_STOPPED;
+    // Past its resume limit: the error says so in a text INFRA_ERROR matches, so it does not count against the job's items.
+    else if (lost && !/database connection was lost/i.test(error ?? "")) error = `The database connection was lost${error ? `: ${error}` : "."}`;
     error ??= spawnError ?? (signal ? `The job's process ended on ${signal}.` : `The job's process exited with code ${code}.`);
   }
   await db.write(async () => {
