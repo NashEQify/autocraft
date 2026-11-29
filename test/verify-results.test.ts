@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { verifyRowsWithoutJob } from "../src/verify/index.ts";
 import { verdictOf } from "../src/verify/results.ts";
 import { loadMergeFacts, saveVerifications, settleVerifications, type HeadRef } from "../src/data/merge/index.ts";
 import { verifyRetryAt } from "../src/core/rules.ts";
@@ -45,4 +46,21 @@ test("the inconclusive flag is stored with the settled verification and cleared 
   assert.equal(nextError.errors, 1, "only a plan replacing an error counts as a retry");
   assert.equal(nextError.inconclusive, false);
   assert.ok(verifyRetryAt(nextError)! > verifyRetryAt(firstError)!, "a retried error uses the existing longer delay");
+});
+
+test("carrying an inconclusive verification to an unchanged PR head keeps its warning", async () => {
+  const db = await connectDb(":memory:");
+  try {
+    const rows = await verifyRowsWithoutJob(db, [{
+      repo: "app", number: 7, head: "head-after-base", bucket: "carry", label: "bugfix", unavailable: null,
+      carry: { from: "head-before-base", state: "passed", kind: "regression", summary: null, inconclusive: true },
+    }]);
+    await saveVerifications(db, [...rows.values()]);
+    const key = headOf("app", 7, "head-after-base");
+    const stored = (await loadMergeFacts(db, [{ repo: "app", number: 7 }])).verifications.get(key);
+    assert.equal(stored?.state, "passed");
+    assert.equal(stored?.inconclusive, true);
+  } finally {
+    await db.close();
+  }
 });

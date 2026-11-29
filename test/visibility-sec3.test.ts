@@ -151,6 +151,15 @@ test("the merge tab shows an inconclusive pass to staff and viewers, its note to
     const blanked = await verifyOf(maint, 1, naming);
     assert.equal(blanked?.summary, null);
     assert.equal(blanked?.note, null);
+    const caseVariant = await verifyOf(maint, 1, { ...naming, summary: "VaULt#7 failed", note: "VAULT#7 was not built" });
+    assert.equal(caseVariant?.summary, null);
+    assert.equal(caseVariant?.note, null);
+    const clone = await verifyOf(maint, 1, { ...naming, summary: "git clone https://github.com/org/vault.git", note: "git@github.com:org/VAULT.git" });
+    assert.equal(clone?.summary, null);
+    assert.equal(clone?.note, null);
+    const punctuated = await verifyOf(maint, 1, { ...naming, summary: "Failed to clone https://github.com/org/VaULT.git.", note: "The repo vault.git.tools is separate." });
+    assert.equal(punctuated?.summary, null);
+    assert.equal(punctuated?.note, "The repo vault.git.tools is separate.");
     // open-app#2 is quiet for a viewer: nothing of its verification shows.
     const quiet = await verifyOf(reader, 2, { ...passed, inconclusive: true });
     assert.equal(quiet?.inconclusive, false);

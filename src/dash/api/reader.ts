@@ -65,7 +65,7 @@ export function queueTextFor(r: Reader, row: QueueRow): QueueRow {
     inconclusive: !veiled && result.state === "passed" && result.inconclusive === true,
     ...(!r.staff || veiled
       ? { summary: null, note: null }
-      : { summary: blankIfHidden(result.summary, r.hidden) || null, note: blankIfHidden(result.note, r.hidden) || null }),
+      : { summary: blankIfHidden(result.summary, r.hidden, true) || null, note: blankIfHidden(result.note, r.hidden, true) || null }),
   };
   if (veiled) return { ...row, reason: "", refusedReason: null, note: null, outsideRule: [], verify };
   if (!r.staff) return { ...row, reason: "", refusedReason: null, note: null, outsideRule: row.outsideRule.map(plainReason), verify };

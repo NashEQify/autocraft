@@ -137,7 +137,7 @@ export async function saveVerifications(db: Db, rows: SavedVerification[]): Prom
   await db.write(async () => {
     for (const values of kx.batches(list.map((r) => ({
       repo: r.repo, number: r.number, head_sha: r.headSha, base_sha: r.baseSha, kind: r.kind, reason: r.reason, plan: r.plan === null ? null : JSON.stringify(r.plan), model: r.model,
-      head_task_id: r.headTaskId, base_task_id: r.baseTaskId, state: r.state, summary: r.summary, note: r.note, inconclusive: 0, created_at: r.at, finished_at: r.finishedAt,
+      head_task_id: r.headTaskId, base_task_id: r.baseTaskId, state: r.state, summary: r.summary, note: r.note, inconclusive: r.state === "passed" && r.inconclusive === true ? 1 : 0, created_at: r.at, finished_at: r.finishedAt,
     }))))
       await q.run(q.k.insertInto("verifications").values(values).onConflict((oc) => oc.columns(["repo", "number", "head_sha"])
         .doUpdateSet((eb) => ({

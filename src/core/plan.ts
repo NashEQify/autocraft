@@ -304,7 +304,7 @@ export type PrFacts = {
    * The head has no verification, and only our merges of the base branch that left the PR's own diff unchanged lead to it from `from`, whose
    * verification passed or found CI enough: that result is recorded at the head with no new run (src/verify/carry.ts). Null otherwise.
    */
-  verifyCarry: { from: string; state: "passed" | "ci-enough"; kind: string | null; summary: string | null } | null;
+  verifyCarry: { from: string; state: "passed" | "ci-enough"; kind: string | null; summary: string | null; inconclusive: boolean } | null;
 
   /** The merge leg of a workflow approved for merge (an approver, or a merge entry) is in the merge queue at the reviewed head: a hand-over. */
   handOver: boolean;

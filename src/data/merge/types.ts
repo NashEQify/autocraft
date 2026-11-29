@@ -125,7 +125,7 @@ export type VerificationView = {
 export type PendingVerification = VerificationView & { itemState: "OPEN" | "CLOSED"; currentHead: string | null; inScope: boolean; headTask: number | null; baseTask: number | null };
 export type SavedVerification = {
   repo: string; number: number; headSha: string; baseSha: string | null; kind: string; reason: string; plan: unknown; model: string | null;
-  headTaskId: number | null; baseTaskId: number | null; state: VerificationState; summary: string | null; note: string | null; at: string; finishedAt: string | null; stage?: StageRow;
+  headTaskId: number | null; baseTaskId: number | null; state: VerificationState; summary: string | null; note: string | null; inconclusive?: boolean; at: string; finishedAt: string | null; stage?: StageRow;
 };
 export type VerificationSettle = { key: HeadRef; from: VerificationState[]; set: { state: VerificationState; summary?: string | null; note?: string | null; inconclusive?: boolean; finishedAt?: string | null }; stage?: StageRow };
 /** `screenshots` is true when a run in flight moved or its tasks ended; `shotRepos` are the repos with a run in flight, for the caller to check their switches. */
