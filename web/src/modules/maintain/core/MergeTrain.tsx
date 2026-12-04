@@ -234,23 +234,29 @@ export function MergeTrains({ repos }: { repos: Repo[] }) {
   const mineCount = queued.reduce((s, r) => s + r.entries.filter((e) => mine(e, login)).length, 0);
   const keep = (e: QueueEntryShape) => (show === "all" || mine(e, login)) && matches(e, q);
   const filtering = show === "mine" || q !== "";
-  const list = queued.filter((r) => !repo || r.repo === repo);
-  const trains = list.map((r) => <RepoTrain key={r.repo} r={r} keep={keep} filtering={filtering} now={now} showName={!repo} />);
+  // The repos that show a row: with a filter on, those with a queued PR it keeps (car members stay queued until they land).
+  const list = queued.filter((r) => (!repo || r.repo === repo) && (!filtering || r.entries.some(keep)));
   return (
     <div className="flex flex-col gap-6">
       <div className="flex flex-wrap items-center gap-2">
         <Segmented<Show> label={t("Whose PRs")} value={show} onChange={(v) => set("show", v === "all" ? "" : v)}
           options={[{ value: "all", label: t("All") }, { value: "mine", label: t("Mine"), count: mineCount, tip: t("PRs you queued or wrote") }]} />
-        {queued.length > 1 && (
+        {/* A picked repo keeps the picker, so "All repos" stays reachable when that repo's queue drains. */}
+        {(queued.length > 1 || repo !== "") && (
           <Select size="sm" aria-label={t("Repo")} value={repo} onChange={(e) => set("repo", e.target.value)}>
             <option value="">{t("All repos")}</option>
             {queued.map((r) => <option key={r.repo} value={r.repo}>{r.repo}</option>)}
+            {repo && !queued.some((r) => r.repo === repo) && <option value={repo}>{repo}</option>}
           </Select>
         )}
         <div className="min-w-[12rem] flex-1"><SearchField label={t("Find a PR")} placeholder={t("Title, number or login")} value={q} onChange={(v) => set("q", v)} /></div>
       </div>
-      {trains}
-      {filtering && trains.every((x) => x === null) && <p className="text-sm text-ink/60">{show === "mine" && !q ? t("None of your PRs is queued to merge.") : t("No queued PR matches.")}</p>}
+      {list.map((r) => <RepoTrain key={r.repo} r={r} keep={keep} filtering={filtering} now={now} showName={!repo} />)}
+      {list.length === 0 && (
+        <p className="text-sm text-ink/60">
+          {filtering ? (show === "mine" && !q ? t("None of your PRs is queued to merge.") : t("No queued PR matches.")) : t("Nothing queued in {repo}", { repo })}
+        </p>
+      )}
     </div>
   );
 }
