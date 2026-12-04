@@ -120,6 +120,12 @@ export const SETTINGS = {
    * "off" runs them in the workspace pod, raised in place to the build size (src/build/workspace-cpu.ts). Read at each command.
    */
   workspaceBuildPods: reg("workspace_build_pods", "bool", true, { live: true, owner: "build", shown: false }, (r) => r !== "off"),
+  /**
+   * Whether a build pod that cannot start on its workspace's node (Unschedulable for a minute, or the node cordoned or not ready)
+   * runs a command that only reads the tree on another node, from a snapshot of the working tree over that node's warm cache
+   * (src/build/workspace-move.ts). "off" keeps every such command waiting for the workspace's node. Read at each look.
+   */
+  workspaceBuildElsewhere: reg("workspace_build_elsewhere", "bool", true, { live: true, owner: "build", shown: false }, (r) => r !== "off"),
   /** With workspace_wait_park: how long the workspace has been idle and its wait has lasted before it parks, in seconds. */
   workspaceWaitParkGraceSec: reg("workspace_wait_park_grace_sec", "int", 60, { live: true, owner: "build", shown: false }, (r) => intIn(r, 0, 3600, 60)),
   /**

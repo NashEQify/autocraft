@@ -98,46 +98,58 @@ const ciMounts = (ci: WorkspaceCiLayout | undefined): object[] => (ci ? [
 const podEnv = (s: KubeSettings, ci: WorkspaceCiLayout | undefined, toolchain: string): Record<string, string> =>
   ({ ...(ci ? workspaceEnvCi(s.arch, ci.prepared, ci.checkout) : workspaceEnv(s.arch)), ...(isNodeToolchain(toolchain) ? nodeWorkspaceEnv() : {}) });
 
+const HELPER_RESOURCES = { requests: { cpu: "100m", memory: "64Mi", "ephemeral-storage": "64Mi" }, limits: { cpu: "1", memory: "256Mi", "ephemeral-storage": "256Mi" } };
+
 /** The init container that copies the helper `ws` from the AutoCraft image to the pod's ws-bin volume. */
 const helperContainer = (appImage: string) => ({
   name: COPY_CONTAINER, image: appImage, imagePullPolicy: "IfNotPresent",
   command: ["cp", WS_IMAGE_PATH, WS_POD_PATH],
-  resources: { requests: { cpu: "100m", memory: "64Mi", "ephemeral-storage": "64Mi" }, limits: { cpu: "1", memory: "256Mi", "ephemeral-storage": "256Mi" } },
+  resources: HELPER_RESOURCES,
   securityContext: SECURITY,
   volumeMounts: [{ name: "ws-bin", mountPath: "/opt/ws" }],
 });
 
 const podSecurity = { runAsNonRoot: true, runAsUser: POD_UID, runAsGroup: POD_UID, fsGroup: POD_UID, seccompProfile: { type: "RuntimeDefault" } };
 
-export function workspacePodSpec(c: WorkspacePodCtx) {
-  const { s, ci } = c;
-  const target = ci ? { name: "work", subPath: "cargo-target" } : null;
-  const env = podEnv(s, ci, c.toolchain);
-  const helper = helperContainer(c.appImage);
-  const layout = ci ? [{
-    name: LAYOUT_CONTAINER, image: c.toolchainImage, imagePullPolicy: "IfNotPresent",
-    command: ["/bin/sh", "-c", LAYOUT_SH, "layout", ci.checkout, ...ci.prepared.checkouts.filter((x) => x.ref).map((x) => x.repo)],
-    resources: helper.resources, securityContext: SECURITY,
-    volumeMounts: [{ name: "work", mountPath: "/work" }],
-  }] : [];
-  // A copy of CARGO_HOME only does not check the toolchain, so it needs no toolchain-id.
-  const cargoOnly = ci?.copy?.cargoOnly === true;
-  const copy = ci?.copy ? [...(cargoOnly ? [] : [{
-    name: TOOLCHAIN_ID_CONTAINER, image: c.toolchainImage, imagePullPolicy: "IfNotPresent",
+/** Layout 2's init container that prepares the volume's dirs and links before anything mounts its subPaths (LAYOUT_SH). */
+const layoutContainer = (ci: WorkspaceCiLayout, toolchainImage: string) => ({
+  name: LAYOUT_CONTAINER, image: toolchainImage, imagePullPolicy: "IfNotPresent",
+  command: ["/bin/sh", "-c", LAYOUT_SH, "layout", ci.checkout, ...ci.prepared.checkouts.filter((x) => x.ref).map((x) => x.repo)],
+  resources: HELPER_RESOURCES, securityContext: SECURITY,
+  volumeMounts: [{ name: "work", mountPath: "/work" }],
+});
+
+/**
+ * The init containers that copy warm version `use` into the target (`target`, mounted at the checkout's target) and CARGO_HOME
+ * before the checkout arrives (its mtimes are set once it does). A copy of CARGO_HOME only does not check the toolchain, so it
+ * needs no toolchain-id. `cargoLock`: what the checkout's Cargo.lock must hash to for a volume-backed target.
+ */
+function warmCopyContainers(s: KubeSettings, use: WarmUse, o: { ci: WorkspaceCiLayout; appImage: string; toolchainImage: string; target: { name: string; subPath?: string }; cargoLock: string | null }) {
+  const cargoOnly = use.cargoOnly === true;
+  return [...(cargoOnly ? [] : [{
+    name: TOOLCHAIN_ID_CONTAINER, image: o.toolchainImage, imagePullPolicy: "IfNotPresent",
     ...toolchainIdParts([{ name: "tmp", mountPath: "/tmp" }]),
-    resources: helper.resources, securityContext: SECURITY,
+    resources: HELPER_RESOURCES, securityContext: SECURITY,
   }]), {
-    name: WARM_COPY_CONTAINER, image: c.appImage, imagePullPolicy: "IfNotPresent",
-    ...warmCopyParts(ci.copy, {
-      checkout: ci.checkout, image: c.toolchainImage, envHash: workspaceEnvHash(ci.prepared), targetVolume: target!, tmpVolume: "tmp", cargoOnly,
-      env: { ...(ci.prepared.cargoLock ? { AUTOCRAFT_WARM_CARGO_LOCK: ci.prepared.cargoLock } : {}), AUTOCRAFT_WARM_MTIMES: "later" },
+    name: WARM_COPY_CONTAINER, image: o.appImage, imagePullPolicy: "IfNotPresent",
+    ...warmCopyParts(use, {
+      checkout: o.ci.checkout, image: o.toolchainImage, envHash: workspaceEnvHash(o.ci.prepared), targetVolume: o.target, tmpVolume: "tmp", cargoOnly,
+      env: { ...(o.cargoLock ? { AUTOCRAFT_WARM_CARGO_LOCK: o.cargoLock } : {}), AUTOCRAFT_WARM_MTIMES: "later" },
     }),
     resources: {
       requests: { cpu: "500m", memory: "1Gi", "ephemeral-storage": "64Mi" },
       limits: { cpu: s.workspaceCpuLimit, memory: "2Gi", "ephemeral-storage": "256Mi" },
     },
     securityContext: SECURITY,
-  }] : [];
+  }];
+}
+
+export function workspacePodSpec(c: WorkspacePodCtx) {
+  const { s, ci } = c;
+  const env = podEnv(s, ci, c.toolchain);
+  const helper = helperContainer(c.appImage);
+  const layout = ci ? [layoutContainer(ci, c.toolchainImage)] : [];
+  const copy = ci?.copy ? warmCopyContainers(s, ci.copy, { ci, appImage: c.appImage, toolchainImage: c.toolchainImage, target: { name: "work", subPath: "cargo-target" }, cargoLock: ci.prepared.cargoLock }) : [];
   return {
     apiVersion: "v1", kind: "Pod",
     metadata: { name: c.pod ?? workspaceName(c.id), namespace: s.namespace, labels: labels(c.envId, c.id) },
@@ -344,17 +356,19 @@ export const buildSelector = (id: number, n?: number): string =>
  * process: SIGTERM (the pod deleted) kills the command's process group through `ws kill`, which a signal to `ws run` alone
  * would not reach (the command runs in a session of its own).
  */
-export const BUILD_SH = `ws=$1; in=$2; n=$3; shift 2
-if command -v Xvfb >/dev/null 2>&1; then
+const BUILD_XVFB_SH = `if command -v Xvfb >/dev/null 2>&1; then
   setsid Xvfb :0 -screen 0 2880x1800x24 -dpi 96 -nolisten tcp -noreset </dev/null >/dev/null 2>&1 &
   i=0; while [ ! -S /tmp/.X11-unix/X0 ] && [ $i -lt 40 ]; do sleep 0.05; i=$((i + 1)); done
 fi
-trap '"$ws" kill "$n" >/dev/null 2>&1; exit 143' TERM INT
+`;
+const BUILD_RUN_SH = `trap '"$ws" kill "$n" >/dev/null 2>&1; exit 143' TERM INT
 "$ws" run "$@" <"$in" &
 wait $!
 rc=$?
 [ "$in" = /dev/null ] || rm -f "$in"
-exit $rc`;
+`;
+export const BUILD_SH = `ws=$1; in=$2; n=$3; shift 2
+${BUILD_XVFB_SH}${BUILD_RUN_SH}exit $rc`;
 
 /** A build pod's size: CPU in millicores, memory as quantities, and the jobs and test threads its commands get. */
 export type BuildPodSize = { cpuM: number; cpuLimitM: number; memoryRequest: string; memoryLimit: string; threads: number };
@@ -422,6 +436,106 @@ export function workspaceBuildPodSpec(c: BuildPodCtx) {
       }],
     },
   };
+}
+
+// ---- moved build pods (src/build/workspace-move.ts) ------------------------------------------------------------------
+
+/** Label of a build pod that runs its call on another node than the workspace's: the node its warm claim pins it to. */
+export const MOVED_LABEL = "craft.build/build-moved";
+/** On a moved build pod's own volume: the working tree has arrived; the call's end has been copied back to the workspace. */
+export const MOVED_TREE_FILE = "/work/.ws/tree.ok";
+export const MOVED_RELAYED_FILE = "/work/.ws/relayed";
+/** How long a moved build pod waits, after its command ended, for its call's end to be copied back before it ends anyway. */
+export const MOVED_RELAY_WAIT_SEC = 600;
+/** How long a moved build pod waits for the working tree before it ends without running the command. */
+export const MOVED_TREE_WAIT_SEC = 900;
+/** A moved build pod's deadline beyond a build pod's: the warm copy, the working tree's copy and the wait for the copy back. */
+const MOVED_DEADLINE_ROOM_SEC = 900 + MOVED_TREE_WAIT_SEC + MOVED_RELAY_WAIT_SEC;
+
+/**
+ * A moved build pod's command: BUILD_SH's, after `$1` (MOVED_TREE_FILE), which the command waits for (at most
+ * MOVED_TREE_WAIT_SEC, then the pod ends with 125 and never runs it), and `$2` (MOVED_RELAYED_FILE), which the pod waits for
+ * after the command ended, so the call's files are still there to copy back.
+ */
+export const MOVED_SH = `ok=$1; relayed=$2; ws=$3; in=$4; n=$5; shift 4
+i=0; while [ ! -e "$ok" ]; do [ $i -ge ${MOVED_TREE_WAIT_SEC * 5} ] && { echo "the working tree did not arrive" >&2; exit 125; }; sleep 0.2; i=$((i + 1)); done
+${BUILD_XVFB_SH}${BUILD_RUN_SH}i=0; while [ ! -e "$relayed" ] && [ $i -lt ${MOVED_RELAY_WAIT_SEC * 5} ]; do sleep 0.2; i=$((i + 1)); done
+exit $rc`;
+
+/**
+ * `container`: the on-node build pod's main container, whose image, env and resources the moved pod keeps; `appImage`: its
+ * helper's image; `use`: the warm version on the chosen node; `storageBytes`: the size of the pod's own volume; `cargoLock`: the
+ * sha256 the working tree's Cargo.lock has.
+ */
+export type MovedBuildPodCtx = {
+  s: KubeSettings; name: string; labels: Record<string, string>; appImage: string; ci: WorkspaceCiLayout; use: WarmUse; storageBytes: number; cargoLock: string;
+  container: { image: string; env?: unknown; resources?: { requests?: Record<string, string>; limits?: Record<string, string> } };
+  n: number; limitSec: number; cwd: string; command: string; stdinFile: string | null;
+};
+
+/**
+ * A build pod that runs one call of a workspace on another node (src/build/workspace-move.ts). The warm claim pins it to
+ * `use.node`. It has a volume of its own (a generic ephemeral volume, created and deleted with the pod) in layout 2's shape: the
+ * layout and warm-copy init containers fill its target and CARGO_HOME from that node's warm version, as a workspace pod's do,
+ * and the job copies the working tree in over exec. Otherwise it is the on-node build pod: the same mounts, env, size, image,
+ * uid, network class (none) and priority, no credentials and no service account token. The volume's claim carries none of the
+ * labels the launchers' sweeps select, so only the pod's end deletes it.
+ */
+export function movedBuildPodSpec(c: MovedBuildPodCtx) {
+  const { s, ci, use } = c;
+  return {
+    apiVersion: "v1", kind: "Pod",
+    metadata: { name: c.name, namespace: s.namespace, labels: { ...c.labels, [MOVED_LABEL]: use.node } },
+    spec: {
+      restartPolicy: "Never", automountServiceAccountToken: false, enableServiceLinks: false,
+      activeDeadlineSeconds: c.limitSec + BUILD_DEADLINE_ROOM_SEC + MOVED_DEADLINE_ROOM_SEC, terminationGracePeriodSeconds: 10,
+      priorityClassName: "craft-workspace-shared",
+      nodeSelector: { "kubernetes.io/arch": s.arch === "aarch64" ? "arm64" : "amd64" },
+      affinity: { nodeAffinity: { requiredDuringSchedulingIgnoredDuringExecution: { nodeSelectorTerms: [{ matchExpressions: [{ key: "kubernetes.io/hostname", operator: "In", values: [use.node] }] }] } } },
+      ...(s.runtimeClassName ? { runtimeClassName: s.runtimeClassName } : {}),
+      securityContext: podSecurity,
+      volumes: [
+        {
+          name: "work",
+          ephemeral: { volumeClaimTemplate: { metadata: { labels: { [MOVED_LABEL]: use.node } }, spec: { accessModes: ["ReadWriteOnce"], storageClassName: s.storageClass, resources: { requests: { storage: String(c.storageBytes) } } } } },
+        },
+        { name: "ws-bin", emptyDir: { sizeLimit: "16Mi" } },
+        { name: "tmp", emptyDir: { sizeLimit: s.workspaceEphemeralLimit } },
+        { name: "run-user", emptyDir: { medium: "Memory", sizeLimit: "64Mi" } },
+        warmNodeVolume(use), warmVerifyVolume(),
+      ],
+      initContainers: [
+        helperContainer(c.appImage), layoutContainer(ci, c.container.image),
+        ...warmCopyContainers(s, use, { ci, appImage: c.appImage, toolchainImage: c.container.image, target: { name: "work", subPath: "cargo-target" }, cargoLock: c.cargoLock }),
+      ],
+      containers: [{
+        name: BUILD_CONTAINER, image: c.container.image, imagePullPolicy: "IfNotPresent",
+        command: ["/bin/sh", "-c", MOVED_SH, "build", MOVED_TREE_FILE, MOVED_RELAYED_FILE, WS_POD_PATH, c.stdinFile ?? "/dev/null", String(c.n), String(c.limitSec), "--cwd", c.cwd, "--build-pod", "--", "bash", "-c", c.command],
+        workingDir: "/work",
+        env: c.container.env,
+        resources: c.container.resources,
+        securityContext: SECURITY,
+        volumeMounts: [
+          { name: "work", mountPath: "/work" },
+          { name: "ws-bin", mountPath: "/opt/ws", readOnly: true },
+          { name: "tmp", mountPath: "/tmp" },
+          { name: "run-user", mountPath: "/run/user" },
+          ...ciMounts(ci),
+        ],
+      }],
+    },
+  };
+}
+
+/** A build pod's call as its command names it: the call number, limit, working directory, command text and stdin file. */
+export function buildCallOf(p: { spec?: { containers?: unknown[] } }): { n: number; limitSec: number; cwd: string; command: string; stdinFile: string | null } | null {
+  const argv = (p.spec?.containers?.[0] as { command?: unknown } | undefined)?.command;
+  if (!Array.isArray(argv) || !argv.every((a) => typeof a === "string")) return null;
+  const a = argv as string[];
+  const i = a.indexOf(WS_POD_PATH);
+  const n = Number(a[i + 2]), limitSec = Number(a[i + 3]);
+  if (i < 0 || a[i + 4] !== "--cwd" || a.at(-3) !== "bash" || a.at(-2) !== "-c" || !(n > 0) || !(limitSec > 0)) return null;
+  return { n, limitSec, cwd: a[i + 5]!, command: a.at(-1)!, stdinFile: a[i + 1] === "/dev/null" ? null : a[i + 1]! };
 }
 
 /**
