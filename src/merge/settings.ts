@@ -1,12 +1,13 @@
 // A repo's merge train settings (REPO_SETTINGS merge_quiet_minutes, merge_hold_minutes, merge_runs, merge_beta) and its review takeover
-// (review_takeover_days: the days a writer's changes-requested review stands untouched before AutoCraft makes its changes), read and set by the
-// server CLI (`merge settings`), the dashboard API (POST /api/repos/merge-settings) and MCP set_merge_settings. The train reads them
-// each pass (src/merge/train/params.ts), so a change counts from the repo's next pass; the item facts read the takeover's days at each item step.
+// (review_takeover_hours: the hours a writer's changes-requested review stands untouched before AutoCraft makes its changes), read and set by
+// the server CLI (`merge settings`), the dashboard API (POST /api/repos/merge-settings) and MCP set_merge_settings. The train reads them
+// each pass (src/merge/train/params.ts), so a change counts from the repo's next pass; the item facts read the takeover's hours at each item
+// step, and a change of them re-plans the repo's items held by a changes-requested review at once.
 import { freshConfig, REPO_SETTINGS, saveSettings, settingKey, type SettingPatch } from "../data/control/index.ts";
 import type { Db } from "../db/index.ts";
 import type { TrainSettings } from "./train/types.ts";
 
-const DEFS = [REPO_SETTINGS.mergeQuietMinutes, REPO_SETTINGS.mergeHoldMinutes, REPO_SETTINGS.mergeRuns, REPO_SETTINGS.mergeBeta, REPO_SETTINGS.mergeDryRun, REPO_SETTINGS.mergeCheck, REPO_SETTINGS.reviewTakeoverDays];
+const DEFS = [REPO_SETTINGS.mergeQuietMinutes, REPO_SETTINGS.mergeHoldMinutes, REPO_SETTINGS.mergeRuns, REPO_SETTINGS.mergeBeta, REPO_SETTINGS.mergeDryRun, REPO_SETTINGS.mergeCheck, REPO_SETTINGS.reviewTakeoverHours];
 
 /** The values each setting accepts; the readers in src/data/control/settings.ts fall back to the default outside them. */
 export const MERGE_SETTING_RANGES = {
@@ -14,18 +15,18 @@ export const MERGE_SETTING_RANGES = {
   holdMinutes: { min: 1, max: 120, whole: true },
   runs: { min: 1, max: 8, whole: true },
   beta: { min: 0, max: 10, whole: false },
-  takeoverDays: { min: 0, max: 90, whole: true },
+  takeoverHours: { min: 0, max: 2160, whole: true },
 } as const;
 
 /**
- * A change of some of the settings; `holdMinutes: "auto"` goes back to the repo's CI time / 6, clamped to 5–15 minutes. `takeoverDays`:
- * the review takeover's days (0: off).
+ * A change of some of the settings; `holdMinutes: "auto"` goes back to the repo's CI time / 6, clamped to 5–15 minutes. `takeoverHours`:
+ * the review takeover's hours (0: off).
  */
-export type MergeSettingsPatch = { quietMinutes?: number; holdMinutes?: number | "auto"; runs?: number; beta?: number; takeoverDays?: number };
+export type MergeSettingsPatch = { quietMinutes?: number; holdMinutes?: number | "auto"; runs?: number; beta?: number; takeoverHours?: number };
 
 /** Why `p` cannot be saved, or null. */
 export function mergeSettingsProblem(p: MergeSettingsPatch): string | null {
-  if (p.quietMinutes === undefined && p.holdMinutes === undefined && p.runs === undefined && p.beta === undefined && p.takeoverDays === undefined) return "no setting given";
+  if (p.quietMinutes === undefined && p.holdMinutes === undefined && p.runs === undefined && p.beta === undefined && p.takeoverHours === undefined) return "no setting given";
   for (const [k, r] of Object.entries(MERGE_SETTING_RANGES) as [keyof typeof MERGE_SETTING_RANGES, (typeof MERGE_SETTING_RANGES)[keyof typeof MERGE_SETTING_RANGES]][]) {
     const v = p[k];
     if (v === undefined || (k === "holdMinutes" && v === "auto")) continue;
@@ -38,16 +39,16 @@ export function mergeSettingsProblem(p: MergeSettingsPatch): string | null {
 
 /**
  * A repo's train settings with its merge switches: the queue's dry run (src/merge/dry-run.ts) and the merge check (src/merge/check.ts),
- * and the review takeover's days (0: off).
+ * and the review takeover's hours (0: off).
  */
-export type MergeRepoSettings = TrainSettings & { dryRun: boolean; check: boolean; takeoverDays: number };
+export type MergeRepoSettings = TrainSettings & { dryRun: boolean; check: boolean; takeoverHours: number };
 
 /** The merge settings of each of `repos`, read past any snapshot. */
 export async function mergeSettingsOf(db: Db, repos: readonly string[]): Promise<Map<string, MergeRepoSettings>> {
   const cfg = await freshConfig(db, repos.flatMap((repo) => DEFS.map((d) => settingKey(d.name, repo))));
   return new Map(repos.map((repo) => {
     const c = cfg.repo(repo);
-    return [repo, { quietMinutes: c.mergeQuietMinutes, holdMinutes: c.mergeHoldMinutes, runs: c.mergeRuns, beta: c.mergeBeta, dryRun: c.mergeDryRun, check: c.mergeCheck, takeoverDays: c.reviewTakeoverDays }] as const;
+    return [repo, { quietMinutes: c.mergeQuietMinutes, holdMinutes: c.mergeHoldMinutes, runs: c.mergeRuns, beta: c.mergeBeta, dryRun: c.mergeDryRun, check: c.mergeCheck, takeoverHours: c.reviewTakeoverHours }] as const;
   }));
 }
 
@@ -61,16 +62,33 @@ export async function saveMergeSettings(db: Db, repo: string, p: MergeSettingsPa
   if (p.holdMinutes !== undefined) rows.push({ key: REPO_SETTINGS.mergeHoldMinutes.name, repo, value: p.holdMinutes === "auto" ? null : String(p.holdMinutes) });
   if (p.runs !== undefined) rows.push({ key: REPO_SETTINGS.mergeRuns.name, repo, value: String(p.runs) });
   if (p.beta !== undefined) rows.push({ key: REPO_SETTINGS.mergeBeta.name, repo, value: String(p.beta) });
-  if (p.takeoverDays !== undefined) rows.push({ key: REPO_SETTINGS.reviewTakeoverDays.name, repo, value: String(p.takeoverDays) });
+  if (p.takeoverHours !== undefined) rows.push({ key: REPO_SETTINGS.reviewTakeoverHours.name, repo, value: String(p.takeoverHours) });
   await saveSettings(db, rows, by, { action: "merge-settings", target: repo, details: p });
-  return { was, now: (await mergeSettingsOf(db, [repo])).get(repo)! };
+  const now = (await mergeSettingsOf(db, [repo])).get(repo)!;
+  if (now.takeoverHours !== was.takeoverHours) await replanHeld(db, repo);
+  return { was, now };
 }
 
-/** One line: `quiet 2 min, hold auto (C / 6, 5–15 min), 4 runs, beta 1, review takeover after 3 days`. */
-export function mergeSettingsText(s: TrainSettings & { takeoverDays?: number }): string {
-  const takeover = s.takeoverDays === undefined ? "" : `, review takeover ${takeoverDaysText(s.takeoverDays)}`;
+/**
+ * Re-plans the repo's items held by a writer's changes-requested review after its takeover hours changed: their wait's takeover
+ * time (and whether there is one) follows the setting, and one already past starts the takeover. A failed re-plan is logged; the
+ * sweep re-runs every such item.
+ */
+async function replanHeld(db: Db, repo: string): Promise<void> {
+  // Loaded here: the item core sits above this module.
+  const [{ recheckItem }, { changesRequestedWaits }, { itemId }] = await Promise.all([import("../item/reduce.ts"), import("../data/item/index.ts"), import("../item/contract.ts")]);
+  const at = new Date().toISOString();
+  for (const item of await changesRequestedWaits(db, repo)) {
+    await recheckItem(db, item, at, "recheck", { event: "time-due" })
+      .catch((e: unknown) => console.error(`merge settings: ${itemId(item)} not re-planned after the review takeover changed: ${e instanceof Error ? e.message : String(e)}`));
+  }
+}
+
+/** One line: `quiet 2 min, hold auto (C / 6, 5–15 min), 4 runs, beta 1, review takeover after 24 hours`. */
+export function mergeSettingsText(s: TrainSettings & { takeoverHours?: number }): string {
+  const takeover = s.takeoverHours === undefined ? "" : `, review takeover ${takeoverHoursText(s.takeoverHours)}`;
   return `quiet ${s.quietMinutes} min, hold ${s.holdMinutes === null ? "auto (C / 6, 5–15 min)" : `${s.holdMinutes} min`}, ${s.runs} run${s.runs === 1 ? "" : "s"} at most, beta ${s.beta}${takeover}`;
 }
 
-/** The review takeover's days in words: `after 3 days`, or `off`. */
-export const takeoverDaysText = (days: number): string => (days === 0 ? "off" : `after ${days} day${days === 1 ? "" : "s"}`);
+/** The review takeover's hours in words: `after 24 hours`, or `off`. */
+export const takeoverHoursText = (hours: number): string => (hours === 0 ? "off" : `after ${hours} hour${hours === 1 ? "" : "s"}`);

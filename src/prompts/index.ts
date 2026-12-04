@@ -737,7 +737,7 @@ Reply with ONLY one JSON object:
   extra: [{ label: "Run", value: "At the end of a post-merge review's run, for a blocking finding with no class when Jev is unsure or unavailable, on the Task Runner of the person who approved the merge, else any; no tools" }],
 };
 
-const TAKEOVER_EFFECT = "A review takeover (src/task/takeover.ts) makes the changes a maintainer's changes-requested review asked for when it stood for the repository's review_takeover_days with no activity of the author, then proves them and dismisses the review.";
+const TAKEOVER_EFFECT = "A review takeover (src/task/takeover.ts) makes the changes a maintainer's changes-requested review asked for when it stood for the repository's review_takeover_hours with no activity of the author, then proves them and dismisses the review.";
 
 const TAKEOVER_CLASSIFY: ClaudePrompt = {
   id: "takeover.classify",

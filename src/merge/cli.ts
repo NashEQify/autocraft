@@ -13,7 +13,7 @@ import { carLines, closeWaitNow, closeWaitText } from "./queue-view.ts";
 import { loadMergeReport, reportText } from "./report.ts";
 import { mergeSettingsOf, mergeSettingsText, saveMergeSettings, type MergeSettingsPatch } from "./settings.ts";
 
-const USAGE = "usage: merge queue --repo R | merge report --repo R [--days N] [--json] | merge settings --repo R [--quiet M] [--hold M|auto] [--runs K] [--beta B] [--takeover-days D]"
+const USAGE = "usage: merge queue --repo R | merge report --repo R [--days N] [--json] | merge settings --repo R [--quiet M] [--hold M|auto] [--runs K] [--beta B] [--takeover-hours H]"
   + " | merge dry-run --repo R [on|off] | merge flakes --repo R forget <test or location>";
 
 type Args = { sub: string; repo: string; days: number; json: boolean; settings: MergeSettingsPatch; rest: string[] };
@@ -31,7 +31,7 @@ function parse(args: string[]): Args {
     else if (a === "--hold") { const v = more[++i]; out.settings.holdMinutes = v === "auto" ? "auto" : num(v); }
     else if (a === "--runs") out.settings.runs = num(more[++i]);
     else if (a === "--beta") out.settings.beta = num(more[++i]);
-    else if (a === "--takeover-days") out.settings.takeoverDays = num(more[++i]);
+    else if (a === "--takeover-hours") out.settings.takeoverHours = num(more[++i]);
     else out.rest.push(a);
   }
   if (!out.repo || !Number.isInteger(out.days) || out.days < 1 || out.days > 90) throw new Error(USAGE);
@@ -43,7 +43,7 @@ export const commands = {
   merge: {
     summary: "merge queue --repo R: the repo's queued PRs in merge order, its cars (car n, its integration PR, CI minutes left) and what the next car waits for; "
       + "merge report --repo R [--days N] [--json]: its merge report per day with the train's CI time, approval rate, ejection share, runner queue time, CI minutes, culprit accuracy and known flakes; "
-      + "merge settings --repo R [--quiet M] [--hold M|auto] [--runs K] [--beta B] [--takeover-days D]: show or set its train settings and the days after which AutoCraft takes over a standing changes-requested review (0: off); "
+      + "merge settings --repo R [--quiet M] [--hold M|auto] [--runs K] [--beta B] [--takeover-hours H]: show or set its train settings and the hours after which AutoCraft takes over a standing changes-requested review (0: off); "
       + "merge dry-run --repo R [on|off]: show or set its dry run; merge flakes --repo R forget E: forget one known flake",
     async run(args: string[]): Promise<void> {
       const a = parse(args);
