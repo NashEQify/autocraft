@@ -19,7 +19,7 @@ import { adoptSeedFetches, DEPENDENCIES_CALL_MS, fetchDependencies, latestSeedFe
 import { READY_LIMIT_MS } from "./workspace-launch.ts";
 import { isHeavyCommand, workspaceCpu, workspaceCpuIo } from "./workspace-cpu.ts";
 import { BUILD_CONTAINER } from "./workspace-pods.ts";
-import { awaitBuildStart, buildEnd, buildPodOf, buildPodsOn, buildWait, markKilled, runsInBuildPod, startBuildPod, stopBuildCall, workspaceHelperBuilds, type BuildCommand } from "./workspace-build.ts";
+import { awaitBuildStart, buildCallWait, buildEnd, buildPodOf, buildPodsOn, markKilled, resumeMoved, runsInBuildPod, startBuildPod, stopBuildCall, workspaceHelperBuilds, type BuildCommand } from "./workspace-build.ts";
 import type { InfraLayer } from "../task/contract.ts";
 import { CALL_GRACE_MS, cleanOutput, execHelper, isWorkspaceInfra, resumeWorkspace, takeCallNumber, type WsHeader, type WsRaw } from "./workspaces.ts";
 
@@ -631,7 +631,7 @@ export class WorkspaceSession {
     const found = await buildPodOf(this.io(), n).catch(() => null);
     const phase = found?.pod.status?.phase;
     if (!found || phase === "Succeeded" || phase === "Failed") return null;
-    return buildWait(found.pod, found.node) ?? "the build pod is starting the command";
+    return buildCallWait(this.io(), n, found) ?? "the build pod is starting the command";
   }
 
   /**
@@ -745,6 +745,7 @@ export class WorkspaceSession {
     if (r.header?.kind !== "status") return helperFailure(r, "no status");
     const h = r.header;
     const ended = h.state !== "running";
+    if (!ended && this.cmds.get(id)?.build !== false) await resumeMoved(this.io(), n);
     const c = this.cmds.get(id);
     const ms = c && ended ? this.ended(c) : h.ms;
     this.seen.set(id, h.bytes);
@@ -790,6 +791,7 @@ export class WorkspaceSession {
     if (r.header?.kind !== "status") return helperFailure(r, "no status");
     const h = r.header;
     const ended = h.state !== "running";
+    if (!ended && this.cmds.get(id)?.build !== false) await resumeMoved(this.io(), n);
     const c = this.cmds.get(id);
     const ms = c && ended ? this.ended(c) : h.ms;
     return { text: statusLine(h), acct: { ref: id, ms, ended: ended ? 1 : 0 } };
