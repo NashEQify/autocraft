@@ -67,7 +67,7 @@ describe("long-polling claims", async () => {
     await db.prepare("UPDATE remote_helpers SET idle_claim_at = NULL WHERE token_id = ?").run(tokens[login]!.id);
     const reply = claim(login, extra, signal);
     let answered = false;
-    reply.then(() => (answered = true), () => (answered = true));
+    void reply.then(() => (answered = true), () => (answered = true));
     for (const end = Date.now() + 20_000; !answered && !(await idleAt(login)); await sleep(20)) assert.ok(Date.now() < end, `${login}'s claim was not held within 20 s`);
     return { reply };
   };
