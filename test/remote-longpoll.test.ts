@@ -94,7 +94,7 @@ describe("long-polling claims", async () => {
     assert.equal(reply.lease, null);
     assert.equal(reply.retryAfter, 0.2);
     // The hold ends 400 ms after the claim arrived; its first try and idle record, before the hold starts, come out of that.
-    assert.ok(ms >= 400 && held > 0 && held < 4000, `answered after ${ms} ms, held ${held} ms of a 400 ms hold (a hold without the requested wait would run 5 s)`);
+    assert.ok(ms >= 400 && ms < 5000 && held > 0 && held < 4000, `answered after ${ms} ms, held ${held} ms of a 400 ms hold (a hold without the requested wait would run 5 s)`);
     assert.ok((await db.prepare("SELECT idle_claim_at FROM remote_helpers WHERE token_id = ?").get(tokens.bob!.id) as { idle_claim_at: number | null }).idle_claim_at !== null);
   });
 

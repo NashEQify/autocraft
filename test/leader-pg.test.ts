@@ -134,7 +134,7 @@ test("a leader that stops renewing is replaced once its lease expires; its write
       assert.ok(Date.now() < end, "the first copy wrote its status within 30 s");
     }
     child.kill("SIGSTOP");
-    await Promise.race([bWon, timeout(30_000)]);
+    await Promise.race([bWon, timeout(30_000 + RUNNING.leaseMs)]);
     const leaseB = b as Lease | null;
     assert.ok(leaseB && leaseB.epoch > epochA, "the standby leads under a later epoch");
     await sleep(300); // B's first status write, which is not awaited
