@@ -3,12 +3,12 @@
 // the cheaper task goes first; strict people-first keeps a person's work ahead of automatic work in its band.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DEFAULT_SCORE_CTX, quantize, score, type ScoreCtx, type ScoreInput } from "../src/sched/score.ts";
+import { DEFAULT_SCORE_CTX, quantize, score, taskInput, type ScoreCtx, type ScoreInput } from "../src/sched/score.ts";
 import { ANY_REPO, AUTO_MIN_BUILDS, estimateKey, type EstimateRow } from "../src/data/sched/index.ts";
 
 const NOW = Date.parse("2026-12-04T12:00:00Z");
 const HOUR = 3600_000;
-const ctx: ScoreCtx = { ...DEFAULT_SCORE_CTX, tauMs: HOUR };
+const ctx: ScoreCtx = { ...DEFAULT_SCORE_CTX, tauMs: HOUR, strict: false };
 const input = (o: Partial<ScoreInput> = {}): ScoreInput => ({
   repo: "app", kind: "fix", band: 0, stage: "started-pr", weight: 5, level: null, size: null, person: false, kept: false, since: NOW, ...o,
 });
@@ -58,4 +58,11 @@ test("strict people-first puts a person's lighter task ahead of heavier automati
   assert.ok(at(theirs, strict) > at(automatic, strict));
   assert.ok(at(theirs, ctx) < at(automatic, ctx), "off, weight and waiting order them together");
   assert.ok(at({ ...automatic, band: 1 }, strict) > at({ ...theirs, band: 0 }, strict), "the band still comes first");
+});
+
+test("a task ages from the end of its retry backoff, not from its creation", () => {
+  const task = (notBefore: string | null) => ({ item: { repo: "app", number: 1 }, kind: "fix" as const, scope: null, pushes: true, trigger: {}, requestedBy: null, createdAt: new Date(NOW - 24 * HOUR).toISOString(), notBefore });
+  const row = { kind: "pr" as const, goal: "review" as const, weight: 5, redMain: null, approved: null, started: null };
+  const backedOff = score(taskInput(task(new Date(NOW - HOUR).toISOString()), row), ctx, NOW);
+  assert.ok(backedOff < score(taskInput(task(null), row), ctx, NOW));
 });

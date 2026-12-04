@@ -1015,7 +1015,7 @@ CREATE TABLE IF NOT EXISTS remote_calls (
   base_stdin TEXT,                    -- the bundle's stdin as queued, once a lease rewrote it (a workspace session's resume note)
   refusals INTEGER NOT NULL DEFAULT 0, -- retries after a model's safety filter declined the call (submitCall): at most one, and none uses an attempt
   refused_token INTEGER,              -- the runner token whose model declined the call, when it was queued again for another Task Runner: not offered it again
-  sched_score REAL                    -- while queued: the scheduler's score of the call's task (src/sched/score.ts), written by the leader's pass (src/sched/pass.ts); NULL: no task
+  sched_score REAL                    -- while queued: the scheduler's score of the call's task (src/sched/score.ts), for the model-call dispatcher; NULL: not scored
 );
 CREATE INDEX IF NOT EXISTS remote_calls_state ON remote_calls(state, tier);
 CREATE INDEX IF NOT EXISTS remote_calls_ended ON remote_calls(state, ended_at);
@@ -1280,7 +1280,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
   warm_commit TEXT,                   -- the warm version the target was copied from; null when it started cold
   fail_kind TEXT,                     -- failed: capacity (its pod was never scheduled: no node had room or the quota was used); null for any other failure
   toolchain TEXT NOT NULL DEFAULT 'rust-stable', -- the toolchain image the workspace was made with (src/build/toolchain-choice.ts); a repo whose toolchain changed gets a new workspace
-  sched_score REAL                    -- while requested: the scheduler's score of the workspace's task (src/sched/score.ts), written by the leader's pass (src/sched/pass.ts); NULL: no task
+  sched_score REAL                    -- while requested: the scheduler's score of the workspace's task (src/sched/score.ts), for the workspace launcher; NULL: not scored
 );
 CREATE INDEX IF NOT EXISTS workspaces_env ON workspaces(env_id, state);
 

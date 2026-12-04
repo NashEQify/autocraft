@@ -95,8 +95,8 @@ test("with strict people-first on, approved work takes a shared runner before he
   assert.deepEqual(routed(v, automatic, theirs), { 1: "mira" });
 });
 
-test("by default the score orders people's and automatic work together: the heavier first, a lighter task that waited past its aging bound before it, and never past an urgent one", () => {
-  const v = () => view([runner("mira", { slots: 2 })]);
+test("with strict people-first off the score orders people's and automatic work together: the heavier first, a lighter task that waited past its aging bound before it, and never past an urgent one", () => {
+  const v = () => ({ ...view([runner("mira", { slots: 2 })]), score: { ...DEFAULT_SCORE_CTX, strict: false } });
   const theirs = { task: task(1, "review"), row: row(1, { weight: 2 }) };
   const automatic = { task: task(2, "review"), row: row(2, { ...auto, weight: 6 }) };
   assert.deepEqual(routed(v(), theirs, automatic), { 2: "mira" });

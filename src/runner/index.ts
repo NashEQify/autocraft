@@ -279,7 +279,7 @@ async function schedCmd(args: string[]): Promise<void> {
   const { SETTINGS, readConfig, saveSettings } = await import("../data/control/index.ts");
   const db = await openDb();
   const tauKey = SETTINGS.schedTauMinutes.name, strictKey = SETTINGS.schedStrictPeopleFirst.name;
-  const rows = [...(tau !== undefined ? [{ key: tauKey, value: tau }] : []), ...(strict !== undefined ? [{ key: strictKey, value: strict === "on" ? "1" : null }] : [])];
+  const rows = [...(tau !== undefined ? [{ key: tauKey, value: tau }] : []), ...(strict !== undefined ? [{ key: strictKey, value: strict === "on" ? null : "off" }] : [])];
   if (rows.length) await saveSettings(db, rows, "cli", { action: "runner-sched", target: tauKey, details: { tauMinutes: tau === undefined ? null : Number(tau), strict: strict ?? null } });
   const cfg = await readConfig(db, [tauKey, strictKey]);
   console.log(`sched_tau_minutes is ${cfg.schedTauMinutes}, sched_strict_people_first ${cfg.schedStrictPeopleFirst ? "on (people's work first in each band)" : "off (weight and waiting time order people's and automatic work together)"}`);

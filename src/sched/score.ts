@@ -13,14 +13,15 @@
 //   W     item weight × p_merge(merge stage) × U, where p_merge is how likely work at that stage ends in a merge (the fixed P_MERGE
 //         table, replaced per stage by the last days' history once it has MIN_ODDS_SAMPLES samples) and U the item's urgency from
 //         its priority rating (P2 or unrated: 1).
-//   A     1 + waited ÷ τ, τ from the `sched_tau_minutes` setting, waited from the task's creation: in a tier, a weight-2 task
+//   A     1 + waited ÷ τ, τ from the `sched_tau_minutes` setting, waited from when the task became runnable (its creation, or
+//         the end of its retry backoff `not_before` when later): in a tier, a weight-2 task
 //         passes a fresh weight-6 one of the same stage and cost after (6/2 − 1)·τ.
 //   C     the remaining cost to merge as a dominant share: for each resource, the p50 time of the task's remaining stages
 //         (resource_estimates, src/data/sched estimateOf) over the units it has now, in minutes; the largest share, at least C_FLOOR.
 //         A kept workspace volume drops the seeding stage; the item's size rating scales its session and model calls.
 //
-// With `sched_strict_people_first` on, a person's task adds STRICT_SPLIT inside its band, above the tiers: people's work before
-// automatic work in each band, as the claim classes did. A score orders only the next free unit:
+// With `sched_strict_people_first` on (the default), a person's task adds STRICT_SPLIT inside its band, above the tiers: people's
+// work before automatic work in each band, as the claim classes did. A score orders only the next free unit:
 // nothing running is pre-empted.
 import { estimateOf, type EstimateTable } from "../data/sched/index.ts";
 import { AUTO_RULE, onMergePath, WEIGHT_WORDS, type ItemRow } from "../item/contract.ts";
@@ -73,7 +74,7 @@ export type ScoreCtx = {
   units: Readonly<Record<CostResource, number>>;
 };
 
-export const DEFAULT_SCORE_CTX: ScoreCtx = { tauMs: TAU_MS, strict: false, estimates: new Map(), odds: new Map(), units: DEFAULT_UNITS };
+export const DEFAULT_SCORE_CTX: ScoreCtx = { tauMs: TAU_MS, strict: true, estimates: new Map(), odds: new Map(), units: DEFAULT_UNITS };
 
 /** One task as the score reads it. */
 export type ScoreInput = {
@@ -91,7 +92,7 @@ export type ScoreInput = {
   person: boolean;
   /** Its session holds a workspace volume: no seeding. */
   kept: boolean;
-  /** When it became runnable, ms since the epoch. */
+  /** When it became runnable (taskInput: its creation, or its retry backoff's end when later), ms since the epoch. */
   since: number;
   /** The stage it waits at (its remaining stages start there); absent: its first. */
   from?: string;
@@ -158,9 +159,12 @@ export function score(i: ScoreInput, ctx: ScoreCtx, nowMs: number): number {
   const waited = Number.isFinite(i.since) ? Math.max(0, nowMs - i.since) : 0;
   const a = 1 + waited / Math.max(1, ctx.tauMs);
   const part = (w * a) / costOf(i, ctx);
-  const split = ctx.strict && i.person ? STRICT_SPLIT : 0;
-  return i.band * BAND_SPAN + split + weightTierOf(i.weight) * TIER_SPAN + Math.min(part, TIER_SPAN - 1);
+  return baseOf(i.band, i.weight, i.person, ctx.strict) + Math.min(part, TIER_SPAN - 1);
 }
+
+/** The part of a score that its band, people-first split and weight tier give; the rest stays under TIER_SPAN. */
+export const baseOf = (band: number, weight: number, person: boolean, strict: boolean): number =>
+  band * BAND_SPAN + (strict && person ? STRICT_SPLIT : 0) + weightTierOf(weight) * TIER_SPAN;
 
 /** The item row fields a task's score reads. */
 export type ScoreRow = Pick<ItemRow, "kind" | "goal" | "weight" | "redMain" | "approved" | "started">;
@@ -169,12 +173,18 @@ export type ScoreRow = Pick<ItemRow, "kind" | "goal" | "weight" | "redMain" | "a
  * The ScoreInput of a task of `row`, waiting since its creation: `sched` the item's rank score and whether its session keeps a
  * workspace (unknown: unrated, not kept), `from` the stage it waits at.
  */
-export function taskInput(task: Pick<Task, "item" | "kind" | "scope" | "pushes" | "trigger" | "requestedBy" | "createdAt">, row: ScoreRow, sched?: { rank: number | null; kept: boolean } | null, from?: string): ScoreInput {
+export function taskInput(task: Pick<Task, "item" | "kind" | "scope" | "pushes" | "trigger" | "requestedBy" | "createdAt"> & { notBefore?: string | null }, row: ScoreRow, sched?: { rank: number | null; kept: boolean } | null, from?: string): ScoreInput {
   const { level, size } = ratingsOf(sched?.rank ?? null);
   return {
     repo: task.item.repo, kind: task.kind, band: schedBand(task, row), stage: mergeStageOf(task, row), weight: row.weight, level, size,
-    person: personsWork(task.requestedBy?.login, row), kept: sched?.kept ?? false, since: Date.parse(task.createdAt), ...(from !== undefined && { from }),
+    person: personsWork(task.requestedBy?.login, row), kept: sched?.kept ?? false, since: runnableSince(task), ...(from !== undefined && { from }),
   };
+}
+
+/** When a task became runnable: its creation, or the end of its retry backoff when that is later. */
+function runnableSince(task: { createdAt: string; notBefore?: string | null }): number {
+  const created = Date.parse(task.createdAt), backoff = task.notBefore ? Date.parse(task.notBefore) : NaN;
+  return Number.isFinite(backoff) && backoff > created ? backoff : created;
 }
 
 /** The band of a score. */
@@ -193,11 +203,29 @@ export function quantize(s: number): number {
 
 /** Build priorities per band: a gate build's priority is BUILD_BAND_SPAN × band plus 0 to BUILD_BAND_SPAN − 1 from its in-band part. */
 export const BUILD_BAND_SPAN = 30;
-/** The merge train's own builds (a car's tip, a repin) at the top of band 1: no band-1 gate build goes before them. */
+/**
+ * The merge train's own builds (a car's tip, a repin), AutoCraft CI on the default branch and on a PR on the merge path: the top of
+ * band 1, which band-1 gate builds stay below.
+ */
 export const TRAIN_PRIORITY = 2 * BUILD_BAND_SPAN - 1;
 
-/** build_tasks.priority of a gate build of a task with score `s`: its band's span, placed in it on a log scale. At least 0, so above pr-build, warm and nightly. */
+/**
+ * build_tasks.priority of a gate build of a task with score `s`: its band's span, placed in it on a log scale; in band 1 below
+ * TRAIN_PRIORITY. At least 0, so above pr-build, warm and nightly.
+ */
 export function priorityOf(s: number): number {
   const band = Math.max(0, Math.min(2, bandOfScore(s))), part = Math.max(0, s - band * BAND_SPAN);
-  return band * BUILD_BAND_SPAN + Math.min(BUILD_BAND_SPAN - 1, Math.floor(2 * Math.log2(1 + part)));
+  const top = band === 1 ? TRAIN_PRIORITY - BUILD_BAND_SPAN - 1 : BUILD_BAND_SPAN - 1;
+  return band * BUILD_BAND_SPAN + Math.min(top, Math.floor(2 * Math.log2(1 + part)));
+}
+
+/**
+ * build_tasks.priority of an AutoCraft CI run (`autocraft-ci`): on the default branch (it tells whether main is red) and on a PR
+ * whose live work is on the merge path, TRAIN_PRIORITY; on a red-main PR the top of band 2; else band 1's floor, so CI never waits
+ * behind gate builds of work nobody approved. `band`: the highest band of the PR's live tasks (null: none, or the default branch).
+ */
+export function ciPriorityOf(onMain: boolean, band: number | null): number {
+  if (onMain || band === 1) return TRAIN_PRIORITY;
+  if (band === 2) return 3 * BUILD_BAND_SPAN - 1;
+  return BUILD_BAND_SPAN;
 }

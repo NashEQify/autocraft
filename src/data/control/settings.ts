@@ -139,10 +139,10 @@ export const SETTINGS = {
    */
   schedTauMinutes: reg("sched_tau_minutes", "int", 60, { live: true, owner: "core", shown: false }, (r) => intIn(r, 1, 24 * 60, 60)),
   /**
-   * "1": the scheduler puts people's work (asked for, started or approved by a person) before automatic work in each band, as the
-   * claim classes did before the score; anything else lets weight and waiting time order them together. Read with τ.
+   * On (the default): the scheduler puts people's work (asked for, started or approved by a person) before automatic work in each
+   * band, as the claim classes did before the score; "off" lets weight and waiting time order them together. Read with τ.
    */
-  schedStrictPeopleFirst: reg("sched_strict_people_first", "bool", false, { live: true, owner: "core", shown: false }, (r) => r === "1"),
+  schedStrictPeopleFirst: reg("sched_strict_people_first", "bool", true, { live: true, owner: "core", shown: false }, (r) => r !== "off"),
   /** The `now` of the core's last time-due re-check (src/runner/core-steps.ts itemStep): the next one re-checks the waits due after it. */
   coreDueAt: reg<string | null>("core_due_at", "text", null, { live: true, owner: "core", shown: false }, (r) => r ?? null),
   /** AutoCraft's own faults in item core tasks (src/runner/core-health.ts). */
