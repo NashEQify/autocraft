@@ -12,6 +12,7 @@ import { onMergePath, type Goal, type ItemKind } from "../../item/contract.ts";
 import type { TaskKind, TaskScope } from "../../task/contract.ts";
 import { hasFilter, nowIso, numberOf, octets, perItemOf, repoVisible } from "./sql.ts";
 import { JOB_HOLD_MS } from "./leases.ts";
+import { SAVED_STATE_VERSION } from "../../runner/saved-state.ts";
 import type { CliJob, HiddenRepos, JobRow, JobState, LiveJob, LogCursor, NewJob, QueuedJob, RunningState } from "./types.ts";
 
 /** Longest a Task Runner caller may go unseen and still count as polling; the runner passes `CALLER_STALE_MS` of the remote protocol. */
@@ -153,7 +154,8 @@ function limitOf(params: string): number | null {
  * one per `task`. Under the job queue's domain: under READ COMMITTED two claims whose rules clash would each find the other's
  * job still queued.
  * The claim takes the job's lease for `holder` (src/data/jobs/leases.ts): `held_by`, `held_until` JOB_HOLD_MS ahead of the server's clock, and the next
- * claim number, which it returns; null when no row changed.
+ * claim number, which it returns; null when no row changed. A job whose saved_version is newer than this build's
+ * SAVED_STATE_VERSION (src/runner/saved-state.ts) is not claimed: it stays queued for a newer worker.
  */
 export async function claimJob(db: Db, c: ClaimRules & { id: number; holder: string }): Promise<number | null> {
   const q = queryDb(db);
@@ -185,6 +187,8 @@ export async function claimJob(db: Db, c: ClaimRules & { id: number; holder: str
         ]));
       }
       if (c.mutexSteps.length) conds.push(eb.not(eb.exists(running(eb, "m").where("m.step", "in", c.mutexSteps).select(eb.lit(1).as("one")))));
+      // A job whose saved state a newer build wrote stays queued for a worker of that build.
+      conds.push(eb.or([eb("jobs.saved_version", "is", null), eb("jobs.saved_version", "<=", eb.lit(SAVED_STATE_VERSION))]));
       return eb.and(conds);
     }).returning("hold_epoch")]);
   const row = res!.rows[0];

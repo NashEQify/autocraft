@@ -9,6 +9,7 @@ import { failRunning } from "../data/inference/index.ts";
 import { clearJobReplies, withdrawJobCalls } from "../data/runners/index.ts";
 import { MAX_RESUMES } from "./resuming.ts";
 import { PARKED_EXIT } from "./park.ts";
+import { NEWER_STATE_EXIT } from "./saved-state.ts";
 import { hasConnectionLost } from "../db/errors.ts";
 import { mayTakeOver } from "../build/holder.ts";
 
@@ -132,7 +133,9 @@ export async function resumeJob(db: Db, id: number, why: string, kind: ResumeKin
  * Records the end of a job whose process closed: done on exit 0, cancelled when a cancel was asked, else failed with the
  * reason; either way its lease ends. A job its process parked (src/runner/park.ts) is `waiting`, or `queued` when its wait ended as it parked: nothing to record. With `stopping` (the runner stops) a job that the stop ended resumes (resumeJob): state `queued`. So does a job
  * whose database connection broke (DB_LOST_EXIT), counted as a crash resume (MAX_RESUMES), so a database that stays away
- * ends it failed; its error then counts as AutoCraft's own (INFRA_ERROR), not its items'. With `hold` (the lease the process ran the
+ * ends it failed; its error then counts as AutoCraft's own (INFRA_ERROR), not its items'. A job whose run found saved state
+ * newer than its build (NEWER_STATE_EXIT, src/runner/saved-state.ts) is handed over: back in the queue for a newer worker, counted
+ * as neither a crash nor a failure. With `hold` (the lease the process ran the
  * job under) nothing is recorded once another process holds the job: its lease ran out and it was taken back (a job with no lease,
  * a row from before leases, is recorded).
  */
@@ -150,6 +153,7 @@ export async function endJob(db: Db, id: number, code: number | null, signal: No
   if (stopped && !finished && !row.cancel_requested_at && await resumeJob(db, id, "the runner stopped", "graceful")) return { state: "queued", error: null };
   const lost = !stopped && code === DB_LOST_EXIT;
   if (lost && !row.cancel_requested_at && await resumeJob(db, id, "the job's database connection was lost", "crash")) return { state: "queued", error: null };
+  if (!stopped && code === NEWER_STATE_EXIT && !row.cancel_requested_at && await resumeJob(db, id, "its saved state is newer than this build", "handover")) return { state: "queued", error: null };
   let state: "done" | "failed" | "cancelled";
   let error: string | null = row.error;
   if (row.cancel_requested_at) state = "cancelled";

@@ -684,6 +684,11 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // The scheduler's score of a queued call's and a requested workspace's task (src/sched/pass.ts); NULL: no task.
   ["remote_calls", "sched_score", "REAL"],
   ["workspaces", "sched_score", "REAL"],
+  // The saved-state version (src/runner/saved-state.ts) of the build that last parked the job or handed it over because its saved
+  // state was newer than that build: a build older than it does not claim the job. NULL: written before versioning.
+  ["jobs", "saved_version", "INTEGER"],
+  // The saved-state version a journal stage's data and result were written in (src/data/task/stages.ts).
+  ["task_run_stages", "version", "INTEGER NOT NULL DEFAULT 1"],
 ];
 
 const STATE_INDEXES = [
