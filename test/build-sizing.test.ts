@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
-import { groupsOf, parseSettings, planCpu, preferWorkers, quantity, stepCpu, stepPod, taskRequest, type Prepared } from "../src/build/pods.ts";
+import { groupsOf, parseSettings, planCpu, preferWorkers, quantity, shrunkCpu, stepCpu, stepCpuOf, stepPod, taskRequest, type Prepared } from "../src/build/pods.ts";
 import { createEnv } from "../src/build/envs.ts";
 import { raiseAfterOom, repoMemory, repoSizing, repoWarmTarget, setWarmTarget } from "../src/build/sizing.ts";
 import { warmKeyOf } from "../src/build/tasks.ts";
@@ -110,5 +110,40 @@ test("a step's CPU request is the median of the cores its measured runs used, be
   assert.deepEqual(steps.map((c: { resources: { requests: { cpu: string } } }) => Math.round(quantity(c.resources.requests.cpu) * 1000)), plan.map((p) => stepCpu(s, cpu, p.name)));
   assert.ok(steps.every((c: { resources: { limits: { cpu: string } } }) => quantity(c.resources.limits.cpu) === quantity(s.cpuLimit)), "the limit stays the environment's");
   assert.equal(taskRequest(s, null, 0, false, planCpu(s, cpu, plan)).cpuM, cap, "the run reserves its largest step's request");
+  await db.close();
+});
+
+test("a test step is sized from its CPU-seconds for the target time, not from the cores its throttled runs used, and the pinned-stage shrink keeps that size", async () => {
+  const db = await connectDb(":memory:");
+  await putRepos(db, { name: "app" });
+  const s = parseSettings({ cpuRequest: "3", cpuLimit: "32", testTargetSec: 120 });
+  await createEnv(db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 1, settings: s }, "op");
+  const at = new Date().toISOString();
+  await db.run(db.k.insertInto("main_ci").values({ repo: "app", head_sha: "a".repeat(40), branch: "main", state: "green", failing: "[]", checks: "[]", committed_at: at, headline: null, first_seen_at: at, state_changed_at: at, updated_at: at }));
+  const plan: TaskStep[] = [
+    { name: "fetch deps", cmd: ["true"], network: "fetch", timeoutSec: 600 },
+    ...["lint", "test", "test:pg:ci"].map((name): TaskStep => ({ name, cmd: ["true"], network: "none", timeoutSec: 3600 })),
+  ];
+  // A test run held to 2 cores for 750 s: 1,500 CPU-seconds.
+  const runs = [{ step: "lint", cores: 20, ms: 60_000 }, { step: "test", cores: 2, ms: 750_000 }];
+  for (let i = 0; i < 3; i++) await db.run(db.k.insertInto("build_tasks").values({
+    step: "nightly", repo: "app", head_sha: "a".repeat(40), requires: "{}", plan: JSON.stringify(plan), state: "done", env_id: "pods", queued_at: at, ended_at: at,
+    results: JSON.stringify(runs.map((r) => ({ step: r.step, exitCode: 0, durationMs: r.ms, timedOut: false, cpuMs: r.cores * r.ms }))),
+  }));
+  const sizing = await repoSizing(db, "app");
+  const cpu = stepCpuOf(s, sizing);
+  const test = stepCpu(s, cpu, "test");
+  assert.ok(test > stepCpu(s, sizing.cpu, "test"), "more than the cores of the throttled runs");
+  assert.ok((test / 1000) * s.testTargetSec >= 1500, "enough cores to finish within the target");
+  assert.equal(stepCpu(s, cpu, "lint"), stepCpu(s, sizing.cpu, "lint"), "other steps keep their cores");
+  assert.ok(stepCpu(s, cpu, "test:pg:ci") > quantity(s.cpuRequest) * 1000, "a test step without history gets more than the environment's request");
+
+  const offline = groupsOf(plan)[1]!;
+  const lint = stepCpu(s, cpu, "lint");
+  assert.ok(lint > test);
+  const shrunk = shrunkCpu(s, cpu, plan, offline, lint);
+  assert.ok(shrunk !== null && shrunk < lint && shrunk >= stepCpu(s, cpu, "test:pg:ci") && shrunk >= test, "smaller, but not below what the test steps request");
+  assert.equal(shrunkCpu(s, cpu, plan, offline, Math.max(test, stepCpu(s, cpu, "test:pg:ci"))), null, "a pod at its test steps' size is not shrunk");
+  assert.ok(shrunkCpu(s, cpu, plan.slice(0, 2), groupsOf(plan.slice(0, 2))[1]!, lint)! < shrunk!, "a stage without test steps is halved");
   await db.close();
 });

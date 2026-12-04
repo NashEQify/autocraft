@@ -160,6 +160,8 @@ export type RepoSizing = {
   history: (StepMemory & { builds: number }) | null;
   /** Per plan step name, the millicores its measured runs typically used (sizes.ts cpuHistory); a step without enough runs is absent. */
   cpu: Record<string, number>;
+  /** Per plan step name, the CPU-seconds its measured runs typically took (the same runs as `cpu`). */
+  cpuSeconds: Record<string, number>;
   warmTarget: WarmTarget; warmSource: WarmSource; autoWarmTarget: WarmTarget; warmBytes: number | null; updatedAt: string | null; reason: string | null;
   /** Whether the build nodes reflink a warm copy into a pod's volume (loadWarmReflink). */
   reflink: boolean;

@@ -1090,6 +1090,8 @@ export type KubeSettings = {
   deadlineSec: number;
   /** Longest one step may run, below its own limit. */
   maxStepSec: number;
+  /** The wall time a test step's CPU request is sized for, from its measured CPU-seconds (src/build/pods.ts testStepCpu); never enforced. */
+  testTargetSec: number;
   runtimeClassName: string | null;
   arch: "x86_64" | "aarch64";
   /** Workspace pods: how many run at once in the environment, and each one's resources and volume size. */

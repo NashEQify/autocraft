@@ -16,7 +16,7 @@ import { BuildError, createEnv, KINDS, listEnvs, rotateKey, updateEnv } from "./
 import { cancelTask, createTask, getTaskDetail, listTasks, memorySummary } from "./tasks.ts";
 import { autoBuildSize, clearBuildSize, gib, listSizings, setBuildSize, setWarmTarget, type RepoSizing } from "./sizing.ts";
 import { scopeRepos } from "../runner/scope.ts";
-import { quantity } from "./pods.ts";
+import { isTestStep, quantity } from "./pods.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
 import { inClusterApi } from "./kube-api.ts";
@@ -38,7 +38,7 @@ const USAGE = `usage: autocraft-server envs list
        autocraft-server envs set <id> [--label TEXT] [--enabled yes|no] [--slots N] [--confidential yes|no] [POD SETTINGS]
          POD SETTINGS (kubernetes): --namespace NS  --image REF|runner  --toolchain-image NAME=REF|NAME=none  --worker-url URL
            --cpu-request Q --cpu-limit Q --memory-request Q --memory-limit Q --ephemeral-request Q --ephemeral-limit Q
-           --storage Q --storage-class NAME --deadline-sec N --max-step-sec N --runtime-class NAME|none --arch x86_64|aarch64
+           --storage Q --storage-class NAME --deadline-sec N --max-step-sec N --test-target-sec N --runtime-class NAME|none --arch x86_64|aarch64
            --workspace-slots N --workspace-cpu-request Q --workspace-cpu-limit Q --workspace-memory-request Q --workspace-memory-limit Q
            --workspace-ephemeral-request Q --workspace-ephemeral-limit Q --workspace-storage Q --sccache-url URL|none
            --crate-mirror IP|none  --display yes|no  --warm-writer yes|no --cache-write-url URL|none --writer-secret NAME|none --signing-secret NAME|none
@@ -128,7 +128,7 @@ function keyFile(opt: Map<string, string>): { write: (key: string) => void; remo
 const POD_OPTIONS: Record<string, keyof KubeSettings> = {
   namespace: "namespace", image: "image", "worker-url": "workerUrl", "cpu-request": "cpuRequest", "cpu-limit": "cpuLimit", "memory-request": "memoryRequest",
   "memory-limit": "memoryLimit", "ephemeral-request": "ephemeralRequest", "ephemeral-limit": "ephemeralLimit", storage: "storage", "storage-class": "storageClass",
-  "deadline-sec": "deadlineSec", "max-step-sec": "maxStepSec", "runtime-class": "runtimeClassName", arch: "arch",
+  "deadline-sec": "deadlineSec", "max-step-sec": "maxStepSec", "test-target-sec": "testTargetSec", "runtime-class": "runtimeClassName", arch: "arch",
   "workspace-slots": "workspaceSlots", "workspace-cpu-request": "workspaceCpuRequest", "workspace-cpu-limit": "workspaceCpuLimit",
   "workspace-memory-request": "workspaceMemoryRequest", "workspace-memory-limit": "workspaceMemoryLimit", "workspace-ephemeral-request": "workspaceEphemeralRequest",
   "workspace-ephemeral-limit": "workspaceEphemeralLimit", "workspace-storage": "workspaceStorage", "sccache-url": "sccacheUrl",
@@ -145,7 +145,7 @@ function podSettings(opt: Map<string, string>, current: KubeSettings | null): Pa
     if (!opt.has(name)) continue;
     const v = opt.get(name)!;
     if ((key === "warmWriter" || key === "display") && v !== "yes" && v !== "no") die(`--${name} must be yes or no`);
-    out[key] = key === "deadlineSec" || key === "maxStepSec" || key === "workspaceSlots" ? Number(v) : key === "warmWriter" || key === "display" ? v === "yes"
+    out[key] = key === "deadlineSec" || key === "maxStepSec" || key === "testTargetSec" || key === "workspaceSlots" ? Number(v) : key === "warmWriter" || key === "display" ? v === "yes"
       : (key === "image" && v === "runner") || (NULLABLE.has(key) && v === "none") ? null : v;
   }
   if (opt.has("toolchain-image")) {
@@ -162,7 +162,7 @@ const settingsLine = (s: KubeSettings): string =>
   `namespace ${s.namespace}, image ${s.image ?? "the runner's own"}, toolchains ${Object.entries(s.toolchainImages).map(([t, i]) => `${t}=${i}`).join(" ") || "none"}, ` +
   `capacity ${s.capacity}${s.capacity === "cluster" ? ` (node reserve cpu ${s.nodeReserveCpu}, memory ${s.nodeReserveMemory})` : ""}, priority class ${s.priorityClassName ?? "none"}, ` +
   `step cpu ${s.cpuRequest}/${s.cpuLimit}, memory ${s.memoryRequest}/${s.memoryLimit} (at most ${s.maxPodMemory}), ephemeral ${s.ephemeralRequest}/${s.ephemeralLimit}, volume ${s.storage} (${s.storageClass}), ` +
-  `deadline ${s.deadlineSec} s, step limit ${s.maxStepSec} s${s.runtimeClassName ? `, runtime class ${s.runtimeClassName}` : ""}, ` +
+  `deadline ${s.deadlineSec} s, step limit ${s.maxStepSec} s, test target ${s.testTargetSec} s${s.runtimeClassName ? `, runtime class ${s.runtimeClassName}` : ""}, ` +
   `workspaces ${s.workspaceSlots} (cpu ${s.workspaceCpuRequest}/${s.workspaceCpuLimit}, memory ${s.workspaceMemoryRequest}/${s.workspaceMemoryLimit}, ` +
   `ephemeral ${s.workspaceEphemeralRequest}/${s.workspaceEphemeralLimit}, volume ${s.workspaceStorage}), display ${s.display ? "yes" : "no"}, compile cache ${s.sccacheUrl ?? "none"}, crate mirror ${s.crateMirror ?? "none"}, postgres ${s.postgresImage ?? "none"}` +
   (s.warmWriter ? `, warm writer (writes ${s.cacheWriteUrl}, credentials ${s.writerSecret}, signing key ${s.signingSecret})` : "");
@@ -299,7 +299,7 @@ const OS = ["linux", "macos", "windows"];
 
 const MEMORY_WHY: Record<RepoSizing["memorySource"], string> = { operator: "override", history: "automatic", oom: "automatic, raised after an OOM kill", environment: "automatic: the environment's" };
 
-/** One repo's effective step memory and warm target, each marked automatic or override, and its steps' typical cores. */
+/** One repo's effective step memory and warm target, each marked automatic or override, its steps' typical cores and its test steps' CPU-seconds. */
 function sizingLine(r: RepoSizing): string {
   const mem = r.memory ? `${gib(r.memory.requestBytes)} / ${gib(r.memory.limitBytes)}` : "environment's";
   const hist = r.history ? `${r.history.builds} builds: ${gib(r.history.requestBytes)} / ${gib(r.history.limitBytes)}` : "fewer than 3 measured builds";
@@ -307,7 +307,8 @@ function sizingLine(r: RepoSizing): string {
   const version = r.warmBytes ? `${(r.warmBytes / 1e9).toFixed(1)} GB version` : "no version yet";
   const warmWhy = r.warmSource === "operator" ? `override (automatic would be ${r.autoWarmTarget}, ${version})` : `automatic (${version})`;
   const cpu = Object.entries(r.cpu).map(([step, m]) => `${safe(step)} ${(m / 1000).toFixed(1)}`).join(", ");
-  return `${safe(r.repo).padEnd(24)} memory ${mem}, ${memWhy}; ${cpu ? `typical cores ${cpu}; ` : ""}warm ${r.warmTarget}, ${warmWhy}${r.reason && r.updatedAt ? `  [${r.updatedAt.slice(0, 16)} ${safe(r.reason)}]` : ""}`;
+  const tests = Object.entries(r.cpuSeconds).filter(([step]) => isTestStep(step)).map(([step, sec]) => `${safe(step)} ${Math.round(sec)}`).join(", ");
+  return `${safe(r.repo).padEnd(24)} memory ${mem}, ${memWhy}; ${cpu ? `typical cores ${cpu}; ` : ""}${tests ? `test CPU-seconds ${tests}; ` : ""}warm ${r.warmTarget}, ${warmWhy}${r.reason && r.updatedAt ? `  [${r.updatedAt.slice(0, 16)} ${safe(r.reason)}]` : ""}`;
 }
 
 const ago = (at: string | null): string => {

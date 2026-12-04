@@ -27,7 +27,7 @@ export const DEFAULT_SETTINGS: KubeSettings = {
   namespace: "craft-builds", image: null, toolchainImages: {}, workerUrl: "http://autocraft-worker-api.craft.svc:8981",
   cpuRequest: "4", cpuLimit: "16", memoryRequest: "4Gi", memoryLimit: "8Gi", ephemeralRequest: "4Gi", ephemeralLimit: "16Gi",
   maxPodMemory: "64Gi", capacity: "cluster", nodeReserveCpu: "0", nodeReserveMemory: "0", priorityClassName: "craft-build-task",
-  storage: "40Gi", storageClass: "local-path", deadlineSec: 3 * 3600, maxStepSec: 7200, runtimeClassName: null, arch: "x86_64",
+  storage: "40Gi", storageClass: "local-path", deadlineSec: 3 * 3600, maxStepSec: 7200, testTargetSec: 120, runtimeClassName: null, arch: "x86_64",
   workspaceSlots: 12, workspaceCpuRequest: "2", workspaceCpuLimit: "16", workspaceMemoryRequest: "12Gi", workspaceMemoryLimit: "40Gi",
   workspaceEphemeralRequest: "4Gi", workspaceEphemeralLimit: "16Gi", workspaceStorage: "40Gi", sccacheUrl: null,
   warmWriter: false, display: false, cacheWriteUrl: null, writerSecret: null, signingSecret: null, crateMirror: null,
@@ -140,6 +140,10 @@ export function parseSettings(input: unknown, base: KubeSettings = DEFAULT_SETTI
       case "maxStepSec":
         if (typeof v !== "number" || !Number.isInteger(v) || v < 60 || v > 7200) throw new BuildError(400, "maxStepSec must be 60 to 7200");
         out.maxStepSec = v;
+        break;
+      case "testTargetSec":
+        if (typeof v !== "number" || !Number.isInteger(v) || v < 30 || v > 3600) throw new BuildError(400, "testTargetSec must be 30 to 3600");
+        out.testTargetSec = v;
         break;
       case "runtimeClassName":
         if (v !== null && (typeof v !== "string" || !DNS_LABEL.test(v))) throw new BuildError(400, "runtimeClassName must be a runtime class name or null");
@@ -498,16 +502,49 @@ export function stepMemory(s: KubeSettings, m: StepMemory | null | undefined): {
   return { request: String(Math.min(Math.ceil(m.requestBytes), limit)), limit: String(limit) };
 }
 
-/** Per plan step name, the millicores the repository's runs of it typically used (src/build/sizing.ts). */
+/** Per plan step name, the millicores the step asks for before the environment's bounds (stepCpuOf). */
 export type StepCpu = Record<string, number>;
+/** A step that runs the repository's tests: `test` (cargo test, the npm script) or an npm `test:*` script. */
+export const isTestStep = (step: string): boolean => step === "test" || step.startsWith("test:");
 /**
- * A plan step's CPU request in millicores: the cores its runs typically used, at least the environment's cpuRequest (also what a
- * step without history gets) and at most its cpuLimit.
+ * A test step's millicores from the CPU-seconds its runs typically took: the cores that finish them within the environment's
+ * testTargetSec (a soft target, never a limit), rounded up to a power of two of at least 2.
+ */
+export function testStepCpu(s: Pick<KubeSettings, "testTargetSec">, cpuSeconds: number): number {
+  const cores = Math.ceil(cpuSeconds / s.testTargetSec);
+  return 2 ** Math.ceil(Math.log2(Math.max(2, cores))) * 1000;
+}
+/**
+ * The repository's per-step CPU: the cores each step's runs typically used, except that a test step is sized from its CPU-seconds
+ * (testStepCpu). The cores of a test run are what its pod allowed (a test runner sets its concurrency from the CPU request), so
+ * they would keep a small request small.
+ */
+export function stepCpuOf(s: KubeSettings, sizing: { cpu: Record<string, number>; cpuSeconds: Record<string, number> }): StepCpu {
+  const out: StepCpu = { ...sizing.cpu };
+  for (const step of Object.keys(out)) if (isTestStep(step)) delete out[step];
+  for (const [step, sec] of Object.entries(sizing.cpuSeconds)) if (isTestStep(step)) out[step] = testStepCpu(s, sec);
+  return out;
+}
+/**
+ * A plan step's CPU request in millicores: its stepCpuOf entry, at least the environment's cpuRequest (also what a step without
+ * history gets; a test step without history gets half the cpuLimit) and at most its cpuLimit.
  */
 export function stepCpu(s: KubeSettings, cpu: StepCpu | null | undefined, step: string): number {
   const floor = Math.ceil(quantity(s.cpuRequest) * 1000), cap = Math.ceil(quantity(s.cpuLimit) * 1000);
-  const used = cpu && Object.hasOwn(cpu, step) ? cpu[step]! : 0;
+  const used = cpu && Object.hasOwn(cpu, step) ? cpu[step]! : isTestStep(step) ? cap / 2 : 0;
   return Math.min(cap, Math.max(floor, Number.isFinite(used) ? Math.ceil(used) : 0));
+}
+/** The least CPU request (millicores) the pinned-stage shrink goes down to. */
+export const SHRINK_MIN_CPU_M = 1000;
+/**
+ * The CPU request (millicores) of a pinned step pod of group `g` that its node had no room for, which requested `oldM`: half of
+ * it, at least SHRINK_MIN_CPU_M and at least what the group's test steps request (stepCpu), since a test runner sets its
+ * concurrency from the request; null when that is not below `oldM`.
+ */
+export function shrunkCpu(s: KubeSettings, cpu: StepCpu | null | undefined, plan: readonly TaskStep[], g: Group, oldM: number): number | null {
+  const tests = g.steps.map((i) => plan[i]!.name).filter(isTestStep);
+  const request = Math.max(SHRINK_MIN_CPU_M, Math.floor(oldM / 2), ...tests.map((n) => Math.min(oldM, stepCpu(s, cpu, n))));
+  return request < oldM ? request : null;
 }
 /** The largest CPU request (millicores) of the plan's steps (stepCpu); the environment's cpuRequest for an empty plan. */
 export const planCpu = (s: KubeSettings, cpu: StepCpu | null | undefined, plan: readonly { name: string }[]): number =>
