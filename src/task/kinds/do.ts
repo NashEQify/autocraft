@@ -8,7 +8,7 @@
 import type { Db } from "../../db/index.ts";
 import type { KindModule, RunEnd, SessionInput, SessionReport, Task, TaskResult } from "../contract.ts";
 import { t } from "../../i18n/index.ts";
-import { questionOf, unreadQuestionEnd } from "./report.ts";
+import { followUpsOf, questionOf, unreadQuestionEnd } from "./report.ts";
 import { turnText } from "./prompt-text.ts";
 import { AUTOREPIN_INSTRUCTION, autorepinInstruction, repinDeps, repinPin, repinTarget, type RepinDeps } from "./autorepin.ts";
 import { runTask } from "../session.ts";
@@ -80,7 +80,8 @@ function prompt(input: SessionInput): string {
 const failed = (why: string): RunEnd => ({ end: "outcome", outcome: "failed", why });
 
 function end(task: Task, r: SessionReport): RunEnd {
-  const base: TaskResult = { summary: r.summary, ...(r.reply?.trim() && { reply: r.reply }), ...(r.followUps?.length && { followUps: r.followUps }) };
+  const followUps = followUpsOf(r);
+  const base: TaskResult = { summary: r.summary, ...(r.reply?.trim() && { reply: r.reply }), ...(followUps && { followUps }) };
   switch (r.outcome) {
     case "pushed":
       if (readOnly(task)) return failed("a read-only task reported a push");
