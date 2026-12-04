@@ -1,14 +1,14 @@
 // The scheduler's leader pass (the resource-aware scheduler, step 3): every CORE_EVERY_MS, and soon after a job or build task ends
 // or the model queue moves (src/runner/runner.ts schedTick), it scores every live task once (src/sched/score.ts), hands the scores
 // to the runner's task-job order, and stores build_tasks.priority of each queued gate build, train build and AutoCraft CI run, in
-// bands above pr-build, warm and nightly. Only the values that changed are written, as row writes (no writer lock). Budget:
+// bands above pr-build, warm and nightly; a gate build its item waits on alone at the top of its band. Only the values that changed are written, as row writes (no writer lock). Budget:
 // PASS_CPU_MS of CPU and PASS_ROUND_TRIPS round trips; a pass over it says so in the runner's log, beside the stalls.
 import type { Db } from "../db/index.ts";
 import { loadSchedRequests, saveSchedScores, type SchedRequests, type SchedTask, type SchedWrites } from "../data/sched/index.ts";
 import { AUTOCRAFT_CI_STEP } from "../data/build/index.ts";
 import { BUILD_STAGES } from "./estimates.ts";
 import { loadScoreContext } from "./score-read.ts";
-import { bandOfScore, ciPriorityOf, priorityOf, score, taskInput, TRAIN_PRIORITY, type ScoreCtx, type ScoreInput } from "./score.ts";
+import { bandOfScore, ciPriorityOf, priorityOf, score, taskInput, topPriorityOf, TRAIN_PRIORITY, type ScoreCtx, type ScoreInput } from "./score.ts";
 import type { Task, TaskKind } from "../task/contract.ts";
 import type { ItemRow } from "../item/contract.ts";
 
@@ -46,7 +46,9 @@ function inputOf(t: SchedTask, from?: string): ScoreInput {
 /**
  * The scores of one pass and the build priorities that changed, from the rows read. Pure. A build task is banded only when it is a
  * gate build of a live task (BUILD_STAGES), one of the merge train's (TRAIN_STEPS) or an AutoCraft CI run (ciPriorityOf, by the
- * highest band of its PR's live tasks), and never when its priority is below 0 (pr-build, warm, nightly).
+ * highest band of its PR's live tasks), and never when its priority is below 0 (pr-build, warm, nightly). A fully ready gate build
+ * (the only queued build of its task, whose item has no other live task: the item waits only on it) gets the top of its band
+ * (topPriorityOf), so it is served before the band's other gate builds.
  */
 export function planScores(rows: SchedRequests, ctx: ScoreCtx, nowMs: number): { scores: Map<number, number>; writes: SchedWrites } {
   const tasks = new Map(rows.tasks.map((t) => [t.id, t]));
@@ -56,13 +58,20 @@ export function planScores(rows: SchedRequests, ctx: ScoreCtx, nowMs: number): {
     const key = `${t.repo}#${t.number}`, band = bandOfScore(scores.get(t.id)!);
     if (band > (itemBand.get(key) ?? -1)) itemBand.set(key, band);
   }
+  // Fully ready: a gate build that is the only queued build of its task, whose item has no other live task.
+  const buildsOf = new Map<number, number>(), tasksOf = new Map<string, number>();
+  for (const b of rows.builds) if (b.task !== null) buildsOf.set(b.task, (buildsOf.get(b.task) ?? 0) + 1);
+  for (const t of rows.tasks) tasksOf.set(`${t.repo}#${t.number}`, (tasksOf.get(`${t.repo}#${t.number}`) ?? 0) + 1);
   const writes: SchedWrites = { builds: [] };
   for (const b of rows.builds) {
     if (b.priority < 0) continue;
     let p: number | null = null;
     if (TRAIN_STEPS.includes(b.step)) p = TRAIN_PRIORITY;
     else if (b.step === AUTOCRAFT_CI_STEP) p = ciPriorityOf(b.number === null, b.number === null ? null : itemBand.get(`${b.repo}#${b.number}`) ?? null);
-    else if (BUILD_STAGES.includes(b.step) && b.task !== null && tasks.has(b.task)) p = priorityOf(score(inputOf(tasks.get(b.task)!, b.step), ctx, nowMs));
+    else if (BUILD_STAGES.includes(b.step) && b.task !== null && tasks.has(b.task)) {
+      const t = tasks.get(b.task)!, s = score(inputOf(t, b.step), ctx, nowMs);
+      p = buildsOf.get(b.task) === 1 && tasksOf.get(`${t.repo}#${t.number}`) === 1 ? topPriorityOf(s) : priorityOf(s);
+    }
     if (p !== null && p !== b.priority) writes.builds.push({ id: b.id, priority: p });
   }
   return { scores, writes };

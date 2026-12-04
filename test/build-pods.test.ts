@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { decodeManifest, encodeManifest, makeHeader } from "../src/warm/manifest.ts";
 import { authenticate, createEnv, kubeReport } from "../src/build/envs.ts";
+import { deleteSetting, writeSetting } from "../src/data/control/index.ts";
 import type { CapacityApi, ExecResult, KNode, KPod, KPvc, KResourceQuota, KubeApi } from "../src/build/kube-api.ts";
 import { launcherPass, LauncherState, MAX_RESTARTS } from "../src/build/launcher.ts";
 import { computeChecks } from "../src/health-checks.ts";
@@ -343,7 +344,7 @@ const node = (name: string, cpu: string) => ({ metadata: { name, labels: { "kube
 const UNSCHEDULABLE = { phase: "Pending" as const, conditions: [{ type: "PodScheduled", status: "False", reason: "Unschedulable", message: "0/1 nodes are available: 1 Insufficient cpu." }] };
 const SHORT_MEMORY = { phase: "Pending" as const, conditions: [{ type: "PodScheduled", status: "False", reason: "Unschedulable", message: "0/1 nodes are available: 1 Insufficient memory." }] };
 
-test("under cluster capacity, claims stop at the first task that does not fit and while one of our pods is unschedulable", async () => {
+test("under cluster capacity, claims take the tasks that fit and stop while one of our pods is unschedulable", async () => {
   kube.nodes = [node("node-a", "6")];
   const a = await simple(), b = await simple();
   await capacityPass();
@@ -368,6 +369,45 @@ test("under cluster capacity, claims stop at the first task that does not fit an
   await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "in", [a, b]));
   await capacityPass();
   assert.equal(kube.pods.size, 0);
+  kube.nodes = [];
+});
+
+test("under cluster capacity, a small task backfills behind a head that does not fit; once the head has waited, its room is held until it starts", async () => {
+  kube.nodes = [node("node-a", "10")];
+  const reserveMinutes = 30;
+  await writeSetting(db, "build_head_reserve_minutes", String(reserveMinutes));
+  const health = async () => JSON.parse((await db.get(db.k.selectFrom("build_envs").select("health").where("id", "=", "pods")))!.health ?? "null") as { text: string } | null;
+  const a = await simple();
+  await capacityPass();
+  assert.equal((await queued(a)).state, "running");
+  // A test step sized from the CPU request asks for more than a default step: more than the room a's run leaves.
+  const head = await createTask(db, { step: "verify", repo: "open-app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [{ name: "test", cmd: ["true"], network: "none", timeoutSec: 60, cpuFromRequest: true }] });
+  const small = await simple();
+  const queuedAt = async (id: number, at: number) => await db.run(db.k.updateTable("build_tasks").set({ queued_at: new Date(at).toISOString() }).where("id", "=", id));
+  await queuedAt(head, clock);
+  await capacityPass();
+  assert.equal((await queued(head)).state, "queued", "the head does not fit beside a's run");
+  assert.equal((await queued(small)).state, "running", "a smaller task behind it takes the room that is free");
+  assert.doesNotMatch((await health())?.text ?? "", /held/);
+
+  // The head has waited past build_head_reserve_minutes; a's run ends, which leaves room for a small task but not for the head.
+  await queuedAt(head, clock - (reserveMinutes + 1) * 60_000);
+  const later = await simple();
+  await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", a));
+  await capacityPass();
+  assert.equal((await queued(head)).state, "queued");
+  assert.equal((await queued(later)).state, "queued", "the room the head needs is held for it");
+  assert.match((await health())?.text ?? "", /held for it/);
+
+  await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", small));
+  await capacityPass();
+  assert.equal((await queued(head)).state, "running", "the head starts as soon as its room frees");
+  assert.equal((await queued(later)).state, "queued", "before the task queued after it");
+
+  await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "in", [head, later]));
+  await capacityPass();
+  assert.equal(kube.pods.size, 0);
+  await deleteSetting(db, "build_head_reserve_minutes");
   kube.nodes = [];
 });
 

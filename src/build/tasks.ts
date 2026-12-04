@@ -15,7 +15,7 @@ import { readConfig, type Config } from "../data/control/index.ts";
 import { removeArtifactDirs } from "./artifacts.ts";
 import { BuildError, envSettings } from "./envs.ts";
 import { toolchainImage } from "./pods.ts";
-import { chooseTasks, claimConfigKeys, satisfies, type ClaimFit } from "./choose.ts";
+import { chooseTasks, claimConfigKeys, satisfies, type ChooseOptions, type Chosen, type ClaimFit, type FitTask } from "./choose.ts";
 import { knownOwners, slugOf } from "../owners.ts";
 import { checkoutsOf, NO_GATE, type GateConfig } from "../worker/ext-checkouts.ts";
 import { gateConfig } from "./gate-settings.ts";
@@ -26,7 +26,7 @@ export {
   ARTIFACT_KEEP_MS, CONFIDENTIAL_WAIT, KEEP_MS, LOG_TAIL_BYTES, LOST_AFTER_MS, MAX_ATTEMPTS, MAX_CHUNK_BYTES, MAX_LOG_BYTES, MAX_QUEUED, PRIVATE_STEPS, TERMINAL, WARM_STEP,
 } from "../data/build/index.ts";
 export type { MemRow, NewTask, Warm } from "../data/build/index.ts";
-export type { ClaimFit };
+export type { ClaimFit, FitTask };
 export { satisfies };
 
 const SHA_RE = /^[0-9a-f]{40}$/;
@@ -221,12 +221,16 @@ const sourceUrl = (repo: string, head: string): string => `https://codeload.gith
  * What an environment with `free` slots would claim now, and the tasks no environment can run (their `fail` summaries): the
  * oldest of the highest priority whose requirements it meets, at most min(free, its slots minus the tasks it is running). A
  * disabled, paused or unreported environment gets none. Claims nothing: `claim` and the pod launcher write the picks.
- * With `fit`, its slots are only the ceiling (not the slots it reported) and `fit` decides each task.
+ * With `fit`, its slots are only the ceiling (not the slots it reported) and `fit` decides each task; `hold` and `holdAfterMs`
+ * hold room for the head that did not fit (chooseTasks), which comes back as `head`.
  */
 export async function pickTasks(
   db: Db, envId: string, free: number, nowMs: number,
-  o: { fit?: ClaimFit; warm?: { version: string; rev: number; image: string | null }; inputs?: ClaimInputs; config?: Config; warmMinIntervalMinutes?: number } = {},
-): Promise<{ inputs: ClaimInputs; picks: ClaimPick[]; failed: { id: number; summary: string }[] }> {
+  o: {
+    fit?: ClaimFit; hold?: ChooseOptions["hold"]; holdAfterMs?: number; warm?: { version: string; rev: number; image: string | null }; inputs?: ClaimInputs; config?: Config;
+    warmMinIntervalMinutes?: number;
+  } = {},
+): Promise<{ inputs: ClaimInputs } & Chosen> {
   let warm = o.warm;
   if (!o.inputs && warm === undefined) {
     // A warm writer's claim reads the warm facts of its toolchain image.
@@ -237,7 +241,7 @@ export async function pickTasks(
   const read = o.inputs ?? await loadClaimInputs(db, envId, nowMs, warm);
   const config = o.config ?? await readConfig(db, claimConfigKeys(read));
   const warmMinIntervalMinutes = o.warmMinIntervalMinutes ?? await warmMinInterval(db);
-  const out = await chooseTasks(read, { free, nowMs, fit: o.fit, config, warmMinIntervalMinutes });
+  const out = await chooseTasks(read, { free, nowMs, fit: o.fit, hold: o.hold, holdAfterMs: o.holdAfterMs, config, warmMinIntervalMinutes });
   return { inputs: read, ...out };
 }
 

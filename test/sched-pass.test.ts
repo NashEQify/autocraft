@@ -56,6 +56,24 @@ test("one pass bands a red main's builds over the merge path over the rest, puts
   assert.deepEqual([...again.scores.keys()].sort(), [...first.scores.keys()].sort());
 });
 
+test("a gate build its item waits on alone goes before the other gate builds of its band, still below the train's builds", async () => {
+  const db = await connectDb(":memory:");
+  const approved = { goal: "merge", approved_by: "mira", approved_at: T, approved_via: "github" };
+  const ready = await seedItem(db, 1, approved);
+  const twoBuilds = await seedItem(db, 2, approved);
+  await db.run(db.k.insertInto("build_tasks").values({ job_id: twoBuilds.job, step: "gate-lint", repo: "app", number: 2, head_sha: "h", requires: "{}", priority: 0, plan: "[]", state: "queued", queued_at: T }));
+  const twoTasks = await seedItem(db, 3, approved);
+  await db.run(db.k.insertInto("tasks").values({ repo: "app", number: 3, kind: "review", pushes: 0, state: "queued", created_at: T }));
+
+  await schedPass(db, NOW);
+  const builds = await db.all(db.k.selectFrom("build_tasks").select(["job_id", "priority"]).where("job_id", "is not", null));
+  const of = (job: number) => Math.max(...builds.filter((b) => Number(b.job_id) === job).map((b) => Number(b.priority)));
+  assert.ok(of(ready.job) > of(twoBuilds.job), "another queued build of the same task: the item waits on more than this one");
+  assert.ok(of(ready.job) > of(twoTasks.job), "another live task of the item: the item waits on more than this build");
+  assert.ok(Math.min(of(twoBuilds.job), of(twoTasks.job)) >= BUILD_BAND_SPAN, "all in the same band");
+  assert.ok(of(ready.job) < TRAIN_PRIORITY);
+});
+
 test("a pass over a thousand queued builds takes no more statements than over a few, within its round trips", async () => {
   const db = await connectDb(":memory:");
   await seedItem(db, 1, { goal: "review" });
