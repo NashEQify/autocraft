@@ -10,7 +10,8 @@
 // reading the router proposes is recorded as a `proposal` event and becomes the item's open question, so a yes runs exactly its
 // commands, checked as if they were typed. A command for several items is applied to each
 // separately. On an item with an open question the commands are its answer, unless they only set the weight, park the item,
-// take it over or ask about it.
+// take it over or ask about it. After a plan, free text is plan feedback: on one issue whose open question is its plan's, text
+// the exact match cannot read changes the plan as written (planAsked), and no model reads it.
 //
 // A surface that takes a late reply (`replyLater`) never waits on a model: text that needs a reading is recorded on each item
 // as a `message` at once, and a `read` job keyed by the message reads it (readMessage); its outcome is a `reply` event on each
@@ -26,6 +27,7 @@ import { loadTrackedRepos, setting, SETTINGS } from "../data/control/index.ts";
 import { addNotes, eventApplied, loadMessage, saidEventOf, noteAudience, questionsOf, loadQuestion } from "../data/item/index.ts";
 import { enqueueJobs } from "../data/jobs/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
+import { commentLines } from "../github/comment-lines.ts";
 import { actRefusal } from "../github/identity.ts";
 import { mentionNames } from "../github/slugs.ts";
 import { ownedBy } from "../owners.ts";
@@ -36,7 +38,7 @@ import { reduceItem } from "../item/reduce.ts";
 import { loadRouteView, ownRunner, talkFor } from "../runner/core-route.ts";
 import { view } from "../item/view.ts";
 import { itemId, proposalOf, type By, type Facts, type ItemEvent, type ItemKey, type ItemRow, type Part, type Question, type Reduced, type ReplyLine, type RunnerFacts, type RunnerWhy, type Surface, type Talk, type View } from "../item/contract.ts";
-import type { CommandPart, Parsed } from "./parsed.ts";
+import { COMMAND_TEXT_MAX, type CommandPart, type Parsed } from "./parsed.ts";
 import { answersQuestion, applicable, applyCommands, expandAnswer, holdsOf, linkedOf, reviewedOf, taskAgain, type Applied } from "./apply.ts";
 import { findCycle, loadWaitGraph, type WaitEdge } from "../data/deps/index.ts";
 import { loadItems, loadRepos } from "../data/mirror/index.ts";
@@ -324,10 +326,35 @@ const ambiguousReply = (p: Extract<Parsed, { kind: "ambiguous" }>, text: string)
     ? t("I read “{understood}”, but not “{rest}”. Nothing runs: send it again in other words.", { understood: p.understood, rest: p.rest })
     : t("I could not read “{rest}” as a command. Nothing runs.", { rest: (p.rest || text).slice(0, 200) });
 
-/** A started issue with a current plan and no implementation PR yet: words that are no command change its plan. */
+/**
+ * A started issue with a current plan and no implementation PR yet: words that are no command change its plan. While its plan's
+ * question is open (planAsked), any text the exact match cannot read is a change to the plan, with no model asked.
+ */
 export function plannedIssue(f: Facts): boolean {
   return f.kind === "issue" && f.row.goal !== null && f.plan !== null && f.implementationPr === null;
 }
+
+/** A planned issue whose open question is its plan's (next.ts planAsk): after a plan, free text is feedback on it. */
+export function planAsked(f: Facts): boolean {
+  const q = f.question?.state === "open" ? f.question : null;
+  return plannedIssue(f) && q?.cause.kind === "recommendation" && q.cause.plan !== undefined;
+}
+
+/**
+ * Text that answers a plan's question as the change to the plan it is: the sender's own words without the app's mention. Quoted
+ * lines, code and HTML comments are not their words (commentLines) and are left out, as the parser leaves them out.
+ */
+export function planChange(text: string, slug?: string | readonly string[]): Command[] {
+  const said = commentLines(slug ? withoutMention(text, slug) : text).filter(Boolean).join("\n").trim().slice(0, COMMAND_TEXT_MAX);
+  return said ? [{ word: "plan", instructions: said }] : [];
+}
+
+/** The plan change free text on one item makes, when that item's open question is its plan's; else null. */
+const planFeedback = (req: Request, o: RequestOptions, targets: readonly Target[]): Command[] | null => {
+  if (targets.length !== 1 || !planAsked(targets[0]!.facts)) return null;
+  const commands = planChange(req.text, o.slug);
+  return commands.length ? commands : null;
+};
 
 /** What the readers see of one item, from its facts (read.ts ReadContext). */
 function readItemOf(f: Facts, veiled: boolean): { read: ReadItem; choice: ChoiceItem } {
@@ -424,6 +451,9 @@ async function readTargets(db: Db, req: Request, s: RequestStore, o: RequestOpti
     const items = plain.items.map((i) => ({ repo: i.repo.split("/").pop()!, number: i.number }));
     return { kind: "commands", commands: commandsOf(plain.parsed, { repo: repo ?? "", parts: one, planned: targets.length === 1 && plannedIssue(targets[0]!.facts) }), items, reader: "parser" };
   }
+  // After a plan, free text is feedback on it: a new revision with the words, which no model needs to read.
+  const change = planFeedback(req, o, targets);
+  if (change) return { kind: "commands", commands: change, items: [], reader: "parser" };
   return await modelReading(db, req, s, o, targets, waits);
 }
 
@@ -522,7 +552,10 @@ export async function request(db: Db, req: Request, o: RequestOptions = {}): Pro
   const { targets, results, by, now, login } = g;
 
   // A surface that takes a late reply never waits on a model reading: the message is recorded now and its `read` job reads it.
-  if (o.replyLater && o.readers !== false && !req.commands && classifyOf(req.text, { ...o, notes: false }, targets[0]!.key.repo).kind === "ambiguous") {
+  // Feedback on a plan needs no model and applies at once.
+  if (o.replyLater && o.readers !== false && !req.commands && classifyOf(req.text, { ...o, notes: false }, targets[0]!.key.repo).kind === "ambiguous" && !planFeedback(req, o, targets)) {
+    // A copy of a message whose plan change applied already (its plan question is answered now) is not recorded as a new message.
+    if (req.replyTo && await s.applied(db, targets[0]!.key, saidKey(req, "said"))) return refused("already-answered", t("This message was applied already. Nothing runs again."));
     const talk = await s.talk(db, login, targets.map((x) => x.key));
     const key = `${MESSAGE_PREFIX}${messageId(req)}`;
     const first = targets[0]!.key;
