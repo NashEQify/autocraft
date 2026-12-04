@@ -31,6 +31,7 @@ import { buildManifestOf, repoToolchain } from "../build/toolchain-choice.ts";
 import type { MadePush } from "../data/control/types.ts";
 import { envSettings, sessionEnvProblem } from "../build/envs.ts";
 import { idleReady } from "../build/workspace-idle.ts";
+import { promisedSlots, sessionEnvs, unplacedRuns } from "../build/slot-promises.ts";
 import { isOutsideAuthor, loadInsiders } from "../data/intake/index.ts";
 import { optionalChecksOf } from "../optional-checks.ts";
 import { optionalMatcher } from "../core/optional-checks.ts";
@@ -983,10 +984,6 @@ function failingOf(lines: readonly EventLine[], car: number): FailingTest[] {
   return [];
 }
 
-/** The environments item sessions may run in (src/task/workspace.ts sessionEnv): enabled, kubernetes, neither confidential nor a warm producer. */
-export const sessionEnvs = (envs: readonly EnvRecord[]): EnvRecord[] =>
-  envs.filter((e) => e.enabled && e.kind === "kubernetes" && !e.confidential && !envSettings(e).warmWriter);
-
 /**
  * Whether pods can start. Every repo's workspace runs in the one session environment: a workspace can start while it is the
  * only one, its health check does not fail, and it has a free workspace slot (`pool.active`, the workspaces requested, starting,
@@ -1021,8 +1018,9 @@ const SLOT_STATES: WorkspaceStateName[] = ["requested", ...POD_STATES];
 /**
  * The session environment's slot use for podsOf at `nowMs`: the workspaces that hold a slot (SLOT_STATES, less the idle ready
  * ones), plus the claimed model runs that have none yet (a run's workspace is recorded only once it is ready) and whose session
- * holds no workspace counted already; and, only when no slot is free, the items whose live pushing session holds a ready one (by `<repo>#<n>`). Availability is a read: a
- * claim checks it again inside its write transaction (workspaceSlotFree), so task jobs claiming at once cannot over-claim.
+ * holds no workspace counted already (src/build/slot-promises.ts promisedSlots); and, only when no slot is free, the items whose live pushing session holds a ready one (by `<repo>#<n>`). Availability is a read: a
+ * claim checks it again inside its write transaction (workspaceSlotFree), so task jobs claiming at once cannot over-claim. The
+ * workspace launcher keeps the slots promised to those runs free from workspaces that are not an item session's.
  * `readyAt`: per repo, when its newest ready workspace got ready.
  */
 export async function workspacePool(db: Db, envs: readonly EnvRecord[], nowMs: number): Promise<{ active: number; holders: Set<string>; readyAt: Map<string, string> }> {
@@ -1042,24 +1040,15 @@ export async function workspacePool(db: Db, envs: readonly EnvRecord[], nowMs: n
     const ready = new Set(all.filter((w) => w.state === "ready").map((w) => String(w.id)));
     return new Set(sessions.filter((s) => s.form === "push" && s.workspaceId !== null && ready.has(s.workspaceId)).map((s) => keyOf(s.item)));
   };
-  const unplaced = runs.filter((r) => r.runner !== null && r.workspaceId === null);
+  const unplaced = unplacedRuns(runs);
   // Leaving idle ready workspaces out matters only once the count could reach the slots: below that, skip the idle check.
   const idle = all.some((w) => w.state === "ready") && all.length + unplaced.length >= slots ? await idleReady(db, env.id, nowMs) : new Set<number>();
   const rows = all.filter((w) => !idle.has(w.id));
-  let active = rows.length;
+  const active = rows.length;
   if (active >= slots) return { active, holders: holders(), readyAt };
   if (active + unplaced.length < slots) return { active: active + unplaced.length, holders: new Set(), readyAt };
-  const counted = new Set(rows.map((w) => String(w.id)));
-  const holding = new Set(sessions.filter((s) => s.workspaceId !== null && counted.has(s.workspaceId)).map((s) => s.id));
-  const formHolding = new Set(sessions.filter((s) => holding.has(s.id)).map((s) => `${keyOf(s.item)} ${s.form}`));
-  for (const r of unplaced) {
-    const t = runTasks.get(r.taskId);
-    if (!t || HARNESS_KINDS.includes(t.kind)) continue;
-    // The run's session reuses (or is making) a workspace counted above.
-    if ((t.sessionId !== null && holding.has(t.sessionId)) || formHolding.has(`${keyOf(t.item)} ${t.pushes ? "push" : "read-only"}`)) continue;
-    active++;
-  }
-  return { active, holders: active >= slots ? holders() : new Set(), readyAt };
+  const used = active + promisedSlots(rows, unplaced, sessions, runTasks);
+  return { active: used, holders: used >= slots ? holders() : new Set(), readyAt };
 }
 
 /**

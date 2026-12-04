@@ -1,6 +1,8 @@
 // The workspace half of the pod launcher: one pass every PASS_MS, per kubernetes environment, after the build-task pass.
 //
-//   requested  → starting  volume and pod created when a workspace slot is free
+//   requested  → starting  volume and pod created when a workspace slot is free, item sessions' workspaces first; any other
+//                          one also leaves free the slots that claims promised to runs whose workspace is not requested yet
+//                          (src/build/slot-promises.ts)
 //   starting   → seeding   the pod runs and its container is ready; the node is recorded
 //   seeding    → ready     `git archive <base_sha>` from AutoCraft's clone streamed into `ws untar`, which commits it
 //                          and, when the tree needs its dependencies fetched, records that fetch before ready and starts
@@ -72,6 +74,7 @@ import { workspaceSlotWaiters } from "../data/item/index.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
 import { workspaceFreed, workspaceReady } from "./core-events.ts";
 import { backgroundRunning, boundCall, callRunning, idleReady, lastActive } from "./workspace-idle.ts";
+import { loadPromisedSlots, sessionEnvs } from "./slot-promises.ts";
 
 export const SEED_LIMIT_MS = 10 * 60_000;
 export const IDLE_PARK_MS = 30 * 60_000;
@@ -168,6 +171,8 @@ type Release = { kind: "ended" } | { kind: "idle"; item: ItemKey };
  */
 type WaitPark = { graceMs: number; when: "pool" | "pool-or-long"; pressure: boolean; items: Map<number, ItemKey>; gate: Map<string, { since: number; queued: boolean }> };
 type Ctx = { d: LauncherDeps; state: WorkspaceState; api: KubeApi; env: EnvRow; s: KubeSettings; now: () => number; pass: WorkspacePass; release: Map<number, Release>; waitPark: WaitPark | null;
+  /** The environment is the one item sessions run in, whose slots the item core promises to claimed runs (src/build/slot-promises.ts). */
+  promises: boolean;
   /** The pass's unusableNodes, once read. */
   unusable: Promise<ReadonlyMap<string, string>> | null };
 
@@ -190,11 +195,13 @@ export async function workspacePass(d: LauncherDeps, state: WorkspaceState): Pro
   const api = d.api;
   if (!api) return;
   const envs = (await loadEnvPass(d.db, "workspace")).envs;
+  const session = sessionEnvs(envs);
+  const sessionEnv = session.length === 1 ? session[0]!.id : null;
   for (const env of envs) {
     const s = envSettings(env);
     if (s.warmWriter) continue;
     try {
-      await envPass({ d, state, api, env, s, now: d.now ?? Date.now, pass: { rows: [], calls: new Map(), bound: new Map(), queuedSince: new Map() }, release: new Map(), waitPark: null, unusable: null });
+      await envPass({ d, state, api, env, s, now: d.now ?? Date.now, pass: { rows: [], calls: new Map(), bound: new Map(), queuedSince: new Map() }, release: new Map(), waitPark: null, promises: env.id === sessionEnv, unusable: null });
     } catch (e) {
       d.log(`workspace launcher: ${env.id}: ${(e as Error).stack ?? e}`);
     }
@@ -223,18 +230,29 @@ async function envPass(c: Ctx): Promise<void> {
   if (c.env.enabled && !(back && back > c.now())) {
     const rows = await liveRows(c);
     let active = rows.filter((w) => POD_STATES.includes(w.state as WorkspaceStateName)).length;
-    const order = launchOrder(rows, c.waitPark ? (w) => boundCall(c.pass, w) : null);
+    const order = launchOrder(rows, c.waitPark ? (w) => boundCall(c.pass, w) : null, (w) => itemSessionOf(w) !== null);
     // The requested workspaces left without a slot, a CI layout whose gate is still unread included: it starts once one is free.
     let waiting = 0;
+    // The item sessions' requested workspaces this pass leaves requested, which keep their slots from the other rows.
+    let sessionLeft = 0;
+    // The slots the other rows may not take: those claims promised to runs whose workspace is not requested yet, and sessionLeft.
+    // Read once, at the first other row while a slot is free, after every item session's row had its turn.
+    let held: number | null = null;
     for (const w of order) {
       if (w.state !== "requested") continue;
-      if (active >= s.workspaceSlots) {
+      const session = itemSessionOf(w) !== null;
+      if (!session && held === null && active < s.workspaceSlots) held = sessionLeft + (c.promises ? await loadPromisedSlots(c.d.db, rows.filter((r) => r.state === "requested" || POD_STATES.includes(r.state as WorkspaceStateName))) : 0);
+      if (active + (session ? 0 : held ?? 0) >= s.workspaceSlots) {
         waiting++;
         continue;
       }
-      if (c.state.busy.has(w.id)) continue;
+      if (c.state.busy.has(w.id)) {
+        if (session) sessionLeft++;
+        continue;
+      }
       if (w.layout === LAYOUT_CI && w.prepared === null) {
         if ((c.state.prepareTries.get(w.id)?.next ?? 0) <= c.now()) background(c, w.id, () => prepare(c, w.id));
+        if (session) sessionLeft++;
         continue;
       }
       if (!await start(c, w)) break;
