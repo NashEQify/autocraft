@@ -95,12 +95,15 @@ function memoryHistory(rows: { results: string; plan: string }[]): RepoSizing["h
   return { requestBytes: Math.min(roundUp(Math.max(median(peaks), AUTO_MIN_REQUEST_BYTES)), limit), limitBytes: limit, builds: peaks.length };
 }
 
+/** The share of its job count a run's average cores reach for the run to count as held back by it (cpuHistory). */
+export const SATURATED = 0.85;
 /**
  * The typical cores each plan step used, in millicores, and the CPU-seconds it took: per step name with at least AUTO_MIN_BUILDS
  * measured runs, the median of the newest AUTO_BUILDS runs' average cores (CPU time over run time), and with as many passing runs,
  * the median of the newest AUTO_BUILDS passing runs' CPU time. A run counts when the step ran to its end (for the cores any exit
  * code, the tests may fail; a failing test run may stop early, so its CPU time does not count), not when it timed out or was
- * OOM-killed, and only after AUTO_CPU_MIN_MS, below which the start dominates.
+ * OOM-killed, and only after AUTO_CPU_MIN_MS, below which the start dominates. A run that AutoCraft gave a cargo job count
+ * (TaskResult.jobs) and that averaged at least SATURATED of it counts as twice that job count instead of its average.
  */
 export function cpuHistory(rows: { results: string }[]): Pick<RepoSizing, "cpu" | "cpuSeconds"> {
   const cores = new Map<string, number[]>(), secs = new Map<string, number[]>();
@@ -118,7 +121,9 @@ export function cpuHistory(rows: { results: string }[]): Pick<RepoSizing, "cpu" 
     if (!Array.isArray(results)) continue;
     for (const x of results) {
       if (!x || typeof x.step !== "string" || typeof x.cpuMs !== "number" || !(x.cpuMs > 0) || !(x.durationMs >= AUTO_CPU_MIN_MS) || x.timedOut || x.oomKilled || x.exitCode === null) continue;
-      add(cores, x.step, x.cpuMs / x.durationMs);
+      const avg = x.cpuMs / x.durationMs;
+      // A run held to its job count cannot show that the step would use more, so a saturated one asks for twice that (stepCpu caps it at the environment's cpuLimit).
+      add(cores, x.step, typeof x.jobs === "number" && x.jobs > 0 && avg >= SATURATED * x.jobs ? 2 * x.jobs : avg);
       if (x.exitCode === 0) add(secs, x.step, x.cpuMs / 1000);
     }
   }

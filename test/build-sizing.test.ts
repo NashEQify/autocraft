@@ -12,6 +12,7 @@ import { raiseAfterOom, repoMemory, repoSizing, repoWarmTarget, setWarmTarget } 
 import { warmKeyOf } from "../src/build/tasks.ts";
 import { recordWarmBytes } from "../src/build/warm-queue.ts";
 import { saveWarmReflink } from "../src/data/build/index.ts";
+import { cpuHistory } from "../src/data/build/sizes.ts";
 import type { TaskStep } from "../web/src/api/types.ts";
 
 test("OOM kills raise a repo's step memory up to maxPodMemory; its step pod runs with it on the placed node", async () => {
@@ -112,12 +113,23 @@ test("a step's CPU request is the median of the cores its measured runs used, be
     const req = quantity(c.resources.requests.cpu), lim = quantity(c.resources.limits.cpu);
     assert.ok(lim >= req && lim <= 2 * req && lim <= quantity(s.cpuLimit), `the limit is within the request and twice it, at most the environment's (${req}/${lim})`);
     const env = Object.fromEntries(c.env.map((e) => [e.name, e.value]));
-    for (const k of ["CARGO_BUILD_JOBS", "RUST_TEST_THREADS", "NEXTEST_TEST_THREADS"]) assert.equal(Number(env[k]), Math.ceil(req), `${k} follows the request`);
-    assert.equal(env.MAKEFLAGS, `-j${Math.ceil(req)}`);
+    for (const k of ["CARGO_BUILD_JOBS", "RUST_TEST_THREADS"]) assert.equal(Number(env[k]), Math.ceil(req), `${k} follows the request`);
   }
   assert.ok(quantity(steps[0].resources.limits.cpu) < quantity(s.cpuLimit), "a light step does not get the environment's whole limit");
+  const pinned = stepPod({ s, envId: "pods", taskId: 1, stage: 2, name: "p", pvc: "v", deadlineSec: 600, cpu, node: "node-a" }, "rust-stable:test", "autocraft:test", plan, groupsOf(plan)[0]!, { ...prepared, env: { RUST_TEST_THREADS: "1" } }, false, "app") as { spec: Record<string, any> };
+  const pinnedEnv = Object.fromEntries([...pinned.spec.initContainers, ...pinned.spec.containers].find((c: { name: string }) => c.name === stepContainer(1)).env.map((e: { name: string; value: string }) => [e.name, e.value]));
+  assert.equal(pinnedEnv.RUST_TEST_THREADS, "1", "the repository's own value wins");
+  assert.equal(Number(pinnedEnv.CARGO_BUILD_JOBS), Math.ceil(stepCpu(s, cpu, "build") / 1000), "what it does not set still follows the request");
   assert.equal(taskRequest(s, null, 0, false, planCpu(s, cpu, plan)).cpuM, cap, "the run reserves its largest step's request");
   await db.close();
+});
+
+test("a run held to its job count asks for more next time; one that does not use its jobs settles near its use", () => {
+  const run = (step: string, cores: number, jobs: number) => ({ step, exitCode: 0, durationMs: 600_000, timedOut: false, cpuMs: cores * 600_000, jobs });
+  const rows = [0, 1, 2].map(() => ({ results: JSON.stringify([run("build", 3.9, 4), run("clippy", 1.5, 4)]) }));
+  const { cpu } = cpuHistory(rows);
+  assert.ok(cpu.build! > 4000, `a saturated step grows past its job count (${cpu.build})`);
+  assert.ok(cpu.clippy! < 2000, `an unsaturated step keeps its measured cores (${cpu.clippy})`);
 });
 
 test("a Node test step is sized from its CPU-seconds for the target time, not from the cores its throttled runs used, up to testCpuMax, and no pinned-stage shrink cuts it", async () => {

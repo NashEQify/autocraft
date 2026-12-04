@@ -41,7 +41,7 @@ import { CacheReporter } from "./caches.ts";
 import { MirrorAllowlistWriter } from "./mirror-sources.ts";
 import {
   APP_LABEL, ARCH_LABEL, DISK_CONTAINER, MIRROR_WAIT_CONTAINER, POSTGRES_CONTAINER, POSTGRES_WAIT_CONTAINER, envSelector, FIRST_GROUP, groupsOf, CREATE_TRIES, kubeCapabilities, LIST_GRACE_MS, PACKAGES_CONTAINER, parsePrepared, PENDING_LIMIT_MS, PENDING_WARN_MS, PULL_LIMIT_MS,
-  ciCheckout, PULL_REASONS, pvcSpec, stepMemory, warmEnvHash, quantity, sourcePod, STAGE_SOURCE, STAGE_TASK, stepCap, stepContainer, stepCpuMs, stepPod, STUCK_MS, taskLimits, taskPod, taskRequest, toolchainImage, uploadPod, uploadStage,
+  ciCheckout, PULL_REASONS, pvcSpec, stepMemory, warmEnvHash, quantity, sourcePod, STAGE_SOURCE, STAGE_TASK, stepCap, stepContainer, stepCpuMs, stepJobs, stepPod, STUCK_MS, taskLimits, taskPod, taskRequest, toolchainImage, uploadPod, uploadStage,
   stepPeak, WARM_GC_CONTAINER, WARM_PUBLISH_CONTAINER, WARM_RESTORE_CONTAINER, type Group, type KubeSettings, BUILD_CLASS_FLOOR, laneOf, type PodCtx, planCpu, shrunkCpu, stepCpuOf, type StepCpu, type Prepared, type StepMemory, type WarmPod, warmCopyMemory, warmMemory,
 } from "./pods.ts";
 import { autocraftVersion, recordTrimmedPublish, recordWarmBytes, releaseGc, takeGc, WARM_PRODUCER_REV, warmBytes } from "./warm-queue.ts";
@@ -1060,7 +1060,9 @@ async function endStage(c: EnvCtx, run: Run, t: TaskRow, pod: KPod): Promise<voi
       const spec = [...(pod.spec?.initContainers ?? []), ...(pod.spec?.containers ?? [])].find((x) => x.name === stepContainer(i));
       const peak = stepPeak(term?.message, quantity(spec?.resources?.limits?.memory ?? c.s.maxPodMemory));
       const cpuMs = stepCpuMs(term?.message, quantity(spec?.resources?.limits?.cpu ?? c.s.cpuLimit), durationMs);
-      results.push({ step: step.name, exitCode: timedOut ? null : term!.exitCode, durationMs, timedOut, ...(peak ? { peakMemBytes: peak } : {}), ...(cpuMs ? { cpuMs } : {}), ...(oomKilled ? { oomKilled } : {}) });
+      // A Node test step is sized from its CPU-seconds (stepCpuOf); its cores count as measured.
+      const jobs = step.cpuFromRequest ? null : stepJobs(spec?.env);
+      results.push({ step: step.name, exitCode: timedOut ? null : term!.exitCode, durationMs, timedOut, ...(peak ? { peakMemBytes: peak } : {}), ...(cpuMs ? { cpuMs } : {}), ...(jobs ? { jobs } : {}), ...(oomKilled ? { oomKilled } : {}) });
       ran = Math.max(ran, i + 1);
       if (timedOut) failed = `${step.name} timed out`;
       else if (oomKilled) {
