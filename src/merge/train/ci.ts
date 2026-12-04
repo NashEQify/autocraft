@@ -18,7 +18,7 @@ import { branchOf, forkOf } from "../../github/fork.ts";
 import { guardRepo, liveOf, type GuardedRepo } from "../../github/guard.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import { refreshChecks } from "../../github/pr-checks.ts";
-import { refusedWrite } from "../../github/unsent.ts";
+import { rateLimited, refusedWrite } from "../../github/unsent.ts";
 import { ghCancelOwnRuns, ghClosePr, ghOpenPr, ghRerunMainFailed, pushOwnBranch, type Writer } from "../../github/write.ts";
 import { ciReportBoundMs, MERGE_CHECK_NAME, type FailingTest } from "../../item/contract.ts";
 import { headFailures, readHead, UNREAD_BOUND_MS, type HeadRead } from "../../mainci/no-new.ts";
@@ -35,8 +35,11 @@ import type { Car, CarCheck, CarCi, CarCiReading, CarCiState, CarRun, FirstFailu
 
 /** The audit login of the train's CI writes (the login of the cars' `batch-start` rows). */
 const ACTOR = "batch";
-/** GitHub's refusal of a rerun that asking again does not change: the run is too old, or its workflow changed or is gone. */
-export const FINAL_RERUN_REFUSAL = /cannot be (re-?tried|re-?run)|over a month|too old|workflow file .*(changed|deleted|not found)|is disabled/i;
+/**
+ * GitHub's refusal of a rerun that asking again does not change: the run is too old, or its workflow is gone or disabled. gh's own
+ * "cannot be rerun" stands before any HTTP 403 of the rerun call, a rate limit's too, so it alone says nothing.
+ */
+export const FINAL_RERUN_REFUSAL = /cannot be re-?tried|over a month|too old|workflow file .*(deleted|not found)|workflow is disabled/i;
 /** start() refuses with this when a member is no longer open at its car head: the car is rebuilt without it, not retried. */
 export const MEMBER_LEFT = "a PR in the car was closed, merged, pushed to or turned into a draft";
 /** start() refuses with this when a control ended the car while its PR was being opened; the PR is closed again. */
@@ -565,7 +568,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
         if (r.code === 0) { started++; continue; }
         const why = oneLine(r.stderr || r.stdout, 160);
         const unsent = r.sent === false || refusedWrite(why) || why.startsWith(`run ${id} not rerun:`);
-        if (FINAL_RERUN_REFUSAL.test(why) || !unsent) kept = true;
+        if ((FINAL_RERUN_REFUSAL.test(why) && !rateLimited(why)) || !unsent) kept = true;
         log(`  ${car.branch}: run ${id} not rerun: ${why}`);
       }
       if (started === 0 && !kept) await back();

@@ -160,19 +160,21 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
     // The check a ruleset may require, as success on exactly the tip that lands now (src/merge/check.ts). Without it the landing
     // waits: a refusal of the app's permissions asks a person, any other failure is tried again by the next pass.
     const checked = (await mergeCheckOn(ctx.db, repo)) ? { number: plan.kind === "single" ? plan.item.number : topCar.pr?.number ?? topCar.members[topCar.members.length - 1]!.number } : null;
+    // A success left on a tip that did not land would let anyone's merge of that commit through the ruleset: every way out before a
+    // push that went through puts the check back in progress.
+    const reopen = async () => { if (checked) await reopenMergeCheck(ctx.db, w, g, ctx.deps.exec, { repo, number: checked.number, head: tip, details: { car: topCar.branch } }, ctx.log); };
     if (checked) {
       const posted = await postMergeSuccess(ctx.db, w, g, ctx.deps.exec, { repo, number: checked.number, head: tip, text: t("AutoCraft's merge train lands this commit"), details: { car: topCar.branch } });
       if (!posted.ok) {
         const why = `the "${MERGE_CHECK_NAME}" check could not be posted: ${posted.reason}`;
         ctx.log(`  ${topCar.branch}: not landed: ${why}`);
+        // GitHub may have taken the success before the failure (its row not saved): it is put back in progress too.
+        await reopen();
         await updateCars(ctx.db, ctx.repo, [{ id: topCar.id, at, set: { summary: `not landed: ${why}`.slice(0, 400) }, onlyIf: ACTIVE_BATCH }]);
         for (const m of members) await ctx.emit({ kind: "refused", item: { repo, number: m.number }, head: m.head, reason: why, canClear: !posted.denied, main: plan.expected, batch: topCar.id });
         return train;
       }
     }
-    // A success left on a tip that did not land would let anyone's merge of that commit through the ruleset: every way out before a
-    // push that went through puts the check back in progress.
-    const reopen = async () => { if (checked) await reopenMergeCheck(ctx.db, w, g, ctx.deps.exec, { repo, number: checked.number, head: tip, details: { car: topCar.branch } }, ctx.log); };
     let r: Awaited<ReturnType<typeof ghFastForward>>;
     try {
       for (const m of members) await ctx.emit({ kind: "merge-started", item: { repo, number: m.number }, head: m.head, call: { by: "batch", batch: topCar.id } });
