@@ -18,6 +18,7 @@ import { branchOf, forkOf } from "../../github/fork.ts";
 import { guardRepo, liveOf, type GuardedRepo } from "../../github/guard.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import { refreshChecks } from "../../github/pr-checks.ts";
+import { refusedWrite } from "../../github/unsent.ts";
 import { ghCancelOwnRuns, ghClosePr, ghOpenPr, ghRerunMainFailed, pushOwnBranch, type Writer } from "../../github/write.ts";
 import { ciReportBoundMs, MERGE_CHECK_NAME, type FailingTest } from "../../item/contract.ts";
 import { headFailures, readHead, UNREAD_BOUND_MS, type HeadRead } from "../../mainci/no-new.ts";
@@ -552,20 +553,22 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
           return false;
         }
       }
-      // A rerun GitHub did not start is no rerun: the stamp is taken back, so the next pass asks again. A refusal GitHub keeps
-      // (FINAL_RERUN_REFUSAL) or a rerun that started for some runs keeps it, and the car is handled as one whose rerun was used.
+      // A rerun GitHub surely did not start is no rerun: the stamp is taken back, so the next pass asks again. A request that may
+      // have gone out (no `sent: false`, no refusal, not the run read before it), a refusal GitHub keeps (FINAL_RERUN_REFUSAL) or a
+      // rerun that started for some runs keeps it, and the car is handled as one whose rerun was used.
       const back = () => updateCars(db, car.repo, [{ id: car.id, at: at(), set: { ciReruns: car.ciReruns, ciRerunAt: car.ciRerunAt, firstFailedAt: car.firstFailedAt, failedJob: car.failedJob } }]);
       const g = await carGrant(car);
       if (!g) { await back(); return false; }
-      let started = 0, final = false;
+      let started = 0, kept = false;
       for (const id of runIds) {
         const r = await ghRerunMainFailed(w, g, deps.exec, { repo: car.repo, head: car.tip, runId: id }, { batch: car.branch });
         if (r.code === 0) { started++; continue; }
         const why = oneLine(r.stderr || r.stdout, 160);
-        if (FINAL_RERUN_REFUSAL.test(why)) final = true;
+        const unsent = r.sent === false || refusedWrite(why) || why.startsWith(`run ${id} not rerun:`);
+        if (FINAL_RERUN_REFUSAL.test(why) || !unsent) kept = true;
         log(`  ${car.branch}: run ${id} not rerun: ${why}`);
       }
-      if (started === 0 && !final) await back();
+      if (started === 0 && !kept) await back();
       return started === runIds.length;
     },
 

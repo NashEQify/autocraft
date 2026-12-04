@@ -170,13 +170,21 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
         return train;
       }
     }
-    for (const m of members) await ctx.emit({ kind: "merge-started", item: { repo, number: m.number }, head: m.head, call: { by: "batch", batch: topCar.id } });
-    const r = await ghFastForward(w, g, ctx.git, { repo, branch: await branchOf(ctx.db, repo), expected: plan.expected, tip }, { car: topCar.branch, carried: landing.slice(0, -1).map((c) => c.branch) });
+    // A success left on a tip that did not land would let anyone's merge of that commit through the ruleset: every way out before a
+    // push that went through puts the check back in progress.
+    const reopen = async () => { if (checked) await reopenMergeCheck(ctx.db, w, g, ctx.deps.exec, { repo, number: checked.number, head: tip, details: { car: topCar.branch } }, ctx.log); };
+    let r: Awaited<ReturnType<typeof ghFastForward>>;
+    try {
+      for (const m of members) await ctx.emit({ kind: "merge-started", item: { repo, number: m.number }, head: m.head, call: { by: "batch", batch: topCar.id } });
+      r = await ghFastForward(w, g, ctx.git, { repo, branch: await branchOf(ctx.db, repo), expected: plan.expected, tip }, { car: topCar.branch, carried: landing.slice(0, -1).map((c) => c.branch) });
+    } catch (e) {
+      await reopen();
+      throw e;
+    }
     if (r.code !== 0) {
       const why = (r.stderr || r.stdout).replace(/\s+/g, " ").trim().slice(0, 300) || `exit code ${r.code}`;
       ctx.log(`  ${topCar.branch}: not landed: ${why}`);
-      // A success left on a tip that did not land would let anyone's merge of that commit through the ruleset.
-      if (checked) await reopenMergeCheck(ctx.db, w, g, ctx.deps.exec, { repo, number: checked.number, head: tip, details: { car: topCar.branch } }, ctx.log);
+      await reopen();
       if (plan.kind === "single") await updateCars(ctx.db, ctx.repo, [{ id: topCar.id, at, set: { state: "superseded", summary: `not landed: ${why}`.slice(0, 400), rebuildReason: "unlanded" }, onlyIf: ACTIVE_BATCH }]);
       else await updateCars(ctx.db, ctx.repo, [{ id: topCar.id, at, set: { summary: `not landed: ${why}`.slice(0, 400) }, onlyIf: ACTIVE_BATCH }]);
       // A push the rules refuse waits for a person; any other refusal (the default branch moved, GitHub or the network) is read

@@ -1129,7 +1129,7 @@ describe("a task past its infra retries", () => {
     assert.ok(failing?.kind === "infra" && failing.ref === "cluster", JSON.stringify(failing));
   });
 
-  test("a stop, an outcome or a given-back call after the last failure is not held", () => {
+  test("a stop or an outcome after the last failure is not held", () => {
     // The newest end was no infra failure: triesAt leaves no lastLayer.
     const { lastLayer: _, ...ended } = tries(6).review;
     const h = queuedHold(task("review", { infraFailures: 6 }), pr({ now: at(60_000), tries: { review: ended } }));

@@ -674,7 +674,7 @@ function layersOf(kind: TaskKind): InfraLayer[] {
  * workspace that got ready since also counts, readySince): the layer answers again, so the task runs again with its failure
  * count kept. A layer with no stored check (runner, call, or no checks at all) is tried again once the same backoff after the
  * last failure has ended (or once a workspace got ready, as above). The hold stands only while the newest run end was an infra
- * failure (Tries.lastLayer set): a stop, an outcome or a call given back since then runs the task again without it. New code deployed since the last failure tries again at once. A last
+ * failure (Tries.lastLayer set): a stop or an outcome since then runs the task again without it. A call given back does not end it. New code deployed since the last failure tries again at once. A last
  * end on AutoCraft's own fault (Tries.lastFault) waits `infra` on `harness` at once while it stands, which only new code (a
  * deploy) clears.
  */
@@ -692,7 +692,8 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
   if (tries?.lastFault) {
     if (f.infra.harness) return infraWait(f, "harness", id, "AutoCraft's own fault; a deploy re-checks it", { ends: "deploy" });
   } else if (failures >= INFRA_FAILURES_MAX && tries && "lastLayer" in tries) {
-    // Only while the newest end was itself an infra failure: a stop, an outcome or a call given back since says the layer worked.
+    // Only while the newest end was itself an infra failure: a stop or an outcome since says the layer worked (a call given back
+    // is no end, triesAt).
     const layer = tries.lastLayer ?? "runner";
     if (f.infra[layer]) return infraWait(f, layer, id, "Its health check fails");
     // New code deployed since the last failure tries again at once: the failure may have been its own (owner unknown, a ref it
