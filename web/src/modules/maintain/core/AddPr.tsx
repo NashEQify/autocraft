@@ -1,8 +1,10 @@
-// The paste box on the Merge train page: PR links or repo#12 refs, one or many, in any layout; one press approves each PR's merge and
-// puts it in its repo's merge train. It sends "merge" for those PRs through the one request call every surface uses
-// (src/dash/api/v2/request.ts), so the server checks the sender's rights and each PR as for a typed command; a PR nobody started goes
-// straight to the merge queue. Before the press it lists the PRs it read and what it could not; after, the reply says what ran.
-import { useId, useState, type FormEvent, type KeyboardEvent } from "react";
+// "Add" on the Merge train page: a button that opens an overlay with one large box for PR links or repo#12 refs, one or many, in any
+// layout; one press approves each PR's merge and puts it in its repo's merge train. It sends "merge" for those PRs through the one
+// request call every surface uses (src/dash/api/v2/request.ts), so the server checks the sender's rights and each PR as for a typed
+// command; a PR nobody started goes straight to the merge queue. The box lists the PRs it read and what it could not; once they are
+// added the overlay closes and the reply stays beside the button.
+import { useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { PlusIcon } from "@phosphor-icons/react";
 import { t } from "../../../../../src/i18n/index.ts";
 import { useApi } from "../../../api/client";
 import { readPrs } from "../../../lib/pastedPrs";
@@ -11,17 +13,20 @@ import { canRun } from "../../../registry/permissions";
 import { useUser } from "../../../shell/UserContext";
 import { Button } from "../../../ui/atoms/Button";
 import { Textarea } from "../../../ui/atoms/Textarea";
+import { Dialog } from "../../../ui/molecules/Dialog";
 
 const short = (repo: string) => repo.slice(repo.lastIndexOf("/") + 1);
 
-/** The box; nothing for a viewer who runs none of `repos`. */
+/** The button and its overlay; nothing for a viewer who runs none of `repos`. */
 export function AddPr({ repos, onAdded }: { repos: readonly string[]; onAdded: () => void }) {
   const user = useUser();
   const api = useApi();
   const mine = repos.filter((r) => canRun(user, r));
+  const [open, setOpen] = useState(false);
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [reply, setReply] = useState<{ ok: boolean; text: string } | null>(null);
+  const button = useRef<HTMLButtonElement>(null);
   const id = useId();
   if (!mine.length) return null;
   const { prs, skipped } = readPrs(text, mine);
@@ -34,7 +39,7 @@ export function AddPr({ repos, onAdded }: { repos: readonly string[]; onAdded: (
       const r = await api.v2.request({ items: prs, text: "merge" });
       const ok = taken(r.result);
       setReply({ ok, text: resultLine(r.result) });
-      if (ok) { setText(""); onAdded(); }
+      if (ok) { setText(""); setOpen(false); onAdded(); }
     } catch (err) {
       setReply({ ok: false, text: (err as Error).message });
     } finally {
@@ -42,22 +47,31 @@ export function AddPr({ repos, onAdded }: { repos: readonly string[]; onAdded: (
     }
   };
   const onKey = (e: KeyboardEvent) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void send(); };
-  const label = prs.length === 1 ? t("Approve and queue 1 PR") : t("Approve and queue {n} PRs", { n: prs.length });
+  const status = (cls?: string) => <div role="status" aria-live="polite" className={`whitespace-pre-line text-sm ${reply?.ok ? "text-ink/80" : "text-warn"} ${cls ?? ""}`}>{reply?.text ?? ""}</div>;
 
   return (
-    <form onSubmit={(e) => void send(e)} className="flex flex-col gap-2">
-      <label htmlFor={id} className="text-xs font-medium text-ink/70">{t("Add PRs to the merge train")}</label>
-      <Textarea id={id} rows={3} value={text} onChange={(e) => { setText(e.target.value); setReply(null); }} onKeyDown={onKey}
-        placeholder={t("Paste PR links or repo#123, one or many")} className="w-full font-mono text-xs" />
-      <div className="flex flex-wrap items-start gap-x-3 gap-y-1">
-        <div className="min-w-0 flex-1 text-xs">
-          {prs.length > 0 && <p className="text-ink/70">{prs.map((p) => `${short(p.repo)}#${p.number}`).join(", ")}</p>}
-          {skipped.length > 0 && <p className="text-warn">{t("Not read: {list}", { list: skipped.join(", ") })}</p>}
-          {!text.trim() && <p className="text-ink/55">{t("Approves each merge and queues it; CI and a final check of the code still run before it lands.")}</p>}
-        </div>
-        <Button type="submit" variant="primary" loading={busy} disabled={!prs.length}>{prs.length ? label : t("Approve and queue")}</Button>
-      </div>
-      <div role="status" aria-live="polite" className={reply?.ok ? "whitespace-pre-line text-sm text-ink/80" : "whitespace-pre-line text-sm text-warn"}>{reply?.text ?? ""}</div>
-    </form>
+    <>
+      <Button ref={button} icon={PlusIcon} onClick={() => { setReply(null); setOpen(true); }}>{t("Add")}</Button>
+      {!open && reply?.ok && status("basis-full")}
+      <Dialog open={open} onClose={() => setOpen(false)} title={t("Add PRs to the merge train")} size="lg" returnFocusRef={button}>
+        <form onSubmit={(e) => void send(e)} className="flex flex-col gap-3">
+          <label htmlFor={id} className="sr-only">{t("PR links or repo#123")}</label>
+          <Textarea id={id} rows={10} autoFocus value={text} onChange={(e) => { setText(e.target.value); setReply(null); }} onKeyDown={onKey}
+            placeholder={t("Paste PR links or repo#123, one or many")} className="w-full font-mono text-sm" />
+          <div className="text-xs">
+            {prs.length > 0 && <p className="text-ink/70">{prs.map((p) => `${short(p.repo)}#${p.number}`).join(", ")}</p>}
+            {skipped.length > 0 && <p className="text-warn">{t("Not read: {list}", { list: skipped.join(", ") })}</p>}
+            {!text.trim() && <p className="text-ink/55">{t("Approves each merge and queues it; CI and a final check of the code still run before it lands.")}</p>}
+          </div>
+          {status()}
+          <div className="flex justify-end gap-2">
+            <Button type="button" variant="ghost" onClick={() => setOpen(false)}>{t("Cancel")}</Button>
+            <Button type="submit" variant="primary" loading={busy} disabled={!prs.length}>
+              {prs.length === 0 ? t("Add") : prs.length === 1 ? t("Add 1 PR") : t("Add {n} PRs", { n: prs.length })}
+            </Button>
+          </div>
+        </form>
+      </Dialog>
+    </>
   );
 }

@@ -1,6 +1,6 @@
 // The merge trains on the Work queue as one list per repo, grouped by car: the car that lands next first, then the PRs waiting for the
 // next car. A group's head says when its car lands; each PR row says who queued it. Filters narrow it to the viewer's own PRs, one repo
-// or words in the title; the paste box above them approves PRs' merges and queues them. A car's head opens its checks and timeline. The last landed cars and the PRs ejected in the last day fold away.
+// or words in the title; "Add" beside them approves PRs' merges and queues them. A car's head opens its checks and timeline. The last landed cars and the PRs ejected in the last day fold away.
 import { useId, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { CaretRightIcon, CheckCircleIcon, CircleDashedIcon, CircleNotchIcon, XCircleIcon } from "@phosphor-icons/react";
@@ -239,7 +239,6 @@ export function MergeTrains({ repos, onAdded }: { repos: Repo[]; onAdded: () => 
   const list = queued.filter((r) => (!repo || r.repo === repo) && (!filtering || r.entries.some(keep)));
   return (
     <div className="flex flex-col gap-6">
-      <AddPr repos={repos.map((r) => r.repo)} onAdded={onAdded} />
       <div className="flex flex-wrap items-center gap-2">
         <Segmented<Show> label={t("Whose PRs")} value={show} onChange={(v) => set("show", v === "all" ? "" : v)}
           options={[{ value: "all", label: t("All") }, { value: "mine", label: t("Mine"), count: mineCount, tip: t("PRs you queued or wrote") }]} />
@@ -252,6 +251,7 @@ export function MergeTrains({ repos, onAdded }: { repos: Repo[]; onAdded: () => 
           </Select>
         )}
         <div className="min-w-[12rem] flex-1"><SearchField label={t("Find a PR")} placeholder={t("Title, number or login")} value={q} onChange={(v) => set("q", v)} /></div>
+        <AddPr repos={repos.map((r) => r.repo)} onAdded={onAdded} />
       </div>
       {list.map((r) => <RepoTrain key={r.repo} r={r} keep={keep} filtering={filtering} now={now} showName={!repo} />)}
       {list.length === 0 && (

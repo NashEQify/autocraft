@@ -121,10 +121,10 @@ export function MergeTrainV2View(_: ViewProps) {
   return (
     <Page narrow title={t("Merge train")}>
       {queued.length > 0 ? <MergeTrains repos={d.repos} onAdded={refetch} /> : (
-        <>
-          <AddPr repos={d.repos.map((r) => r.repo)} onAdded={refetch} />
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <Empty text={t("Nothing is queued to merge.")} />
-        </>
+          <AddPr repos={d.repos.map((r) => r.repo)} onAdded={refetch} />
+        </div>
       )}
       {queued.length > 0 && idle.length > 0 && <p className="text-sm text-ink/60">{t("Nothing queued in {repos}", { repos: idle.join(", ") })}</p>}
     </Page>
