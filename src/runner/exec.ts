@@ -18,7 +18,7 @@ import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
 import { budgetLine, pacedAt, stopWrites, WritePacedError } from "../github/write.ts";
 import { jobItem } from "./job-items.ts";
-import { JobScope } from "./job-scope.ts";
+import { JOB_LEASE_ENV, JobScope, parseLeaseEnv } from "./job-scope.ts";
 import { ParkedError, parkJob, parksIn, PARKED_EXIT, stopParking, withParking, type ParkRequest } from "./park.ts";
 
 const liveWrites = async (db: Db): Promise<boolean> => { const c = await loadLiveConfig(db); return c.pipelineEnabled || c.drain; };
@@ -164,7 +164,11 @@ export function runJobScoped(id: number, o: { db: Db; scope: JobScope; deadlineM
  */
 export async function execJob(id: number): Promise<number> {
   const db = await openDb();
-  const scope = new JobScope(id, (t) => void process.stdout.write(t));
+  // The runner's claim lease (src/runner/runner.ts spawnJob); a command-line run (src/runner/cli-job.ts) has none.
+  // The processes the job starts do not inherit it.
+  const lease = parseLeaseEnv(process.env[JOB_LEASE_ENV]);
+  delete process.env[JOB_LEASE_ENV];
+  const scope = new JobScope(id, (t) => void process.stdout.write(t), lease);
   const deadlineMin = Number(process.env[JOB_DEADLINE_ENV]);
   const job = runJobScoped(id, { db, scope, deadlineMin: deadlineMin > 0 ? deadlineMin : null });
   let stopping = false;

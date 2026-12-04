@@ -1,10 +1,11 @@
 // `autocraft-server runner worker <n>`: one process of the runner's worker pool (src/runner/pool.ts). It runs the jobs the
 // runner sends it side by side, each in its own scope (src/runner/job-scope.ts) with its own log file, on one database pool
 // (role `worker`) and the runner's listening connection (src/db/ipc-listener.ts). Messages on the IPC channel:
-//   runner → worker  start {id, step, logPath, deadlineMin}  stop {id}  hosts {fewest}
+//   runner → worker  start {id, step, logPath, deadlineMin, holder, epoch}  stop {id}  hosts {fewest}
 //   worker → runner  ready  ended {id, code}  stuck {id}  beat {rssMb, lagMs, jobs, hosts}
 // `ended` carries the exit code the job's own process would have exited with (src/runner/exec.ts), so the runner records
-// every end the same way (endJob).
+// every end the same way (endJob). `holder` and `epoch` are the lease of the runner's claim, which the job's writes are fenced
+// to (src/db/fence.ts).
 import { createWriteStream, type WriteStream } from "node:fs";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { startWorkspaceHost, toolHostMode, type WorkspaceHost } from "../build/workspace-host.ts";
@@ -14,7 +15,7 @@ import { JobScope, routeConsoleToJobs } from "./job-scope.ts";
 
 export const POOL_KIND = "pool";
 export type ToWorker =
-  | { k: typeof POOL_KIND; op: "start"; id: number; step?: string; logPath: string; deadlineMin: number }
+  | { k: typeof POOL_KIND; op: "start"; id: number; step?: string; logPath: string; deadlineMin: number; holder?: string; epoch?: number }
   | { k: typeof POOL_KIND; op: "stop"; id: number }
   /** The fewest workspaces another worker that takes workspaces hosts; null when no other takes them. */
   | { k: typeof POOL_KIND; op: "hosts"; fewest: number | null };
@@ -63,7 +64,8 @@ export async function workerMain(o: { settleMs?: number } = {}): Promise<void> {
     if (jobs.has(m.id) || !db) return;
     const log = createWriteStream(m.logPath, { flags: "a" });
     log.on("error", (e) => console.error(`job ${m.id}: log not written: ${e.message}`));
-    const scope = new JobScope(m.id, (t) => void log.write(t));
+    const lease = m.holder !== undefined && m.epoch !== undefined ? { holder: m.holder, epoch: m.epoch } : null;
+    const scope = new JobScope(m.id, (t) => void log.write(t), lease);
     const job = runJobScoped(m.id, { db, scope, deadlineMin: m.deadlineMin > 0 ? m.deadlineMin : null });
     jobs.set(m.id, { scope, job, log, step: m.step ?? null });
     void job.done.then(async (code) => {
