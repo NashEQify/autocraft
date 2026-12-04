@@ -47,7 +47,8 @@ after(async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-// A ceiling, not a timing: job processes start slowly on a busy CI node.
+// Ceilings, not timings: job processes start slowly on a busy CI node.
+const WAIT_MS = 120_000;
 async function until(cond: () => Promise<boolean>, ms = 180_000): Promise<void> {
   const end = Date.now() + ms;
   while (!await cond()) {
@@ -119,7 +120,7 @@ describe("runner", () => {
     const job = await enqueue(db, "test-remote", {}, "boss");
     const callOf = async () => await db.all(db.k.selectFrom("remote_calls").select(["id", "state", "run_id"]).where("job_id", "=", job.id));
     let lease = null;
-    for (let i = 0; i < 400 && !lease; i++) {
+    for (let i = 0, end = Date.now() + WAIT_MS; Date.now() < end && !lease; i++) {
       await first.tick();
       if ((await callOf()).length) lease = (await claimCall(db, bob, { requestId: `resume-${i}`, protocol: PROTOCOL_VERSION, helperVersion: "1.2.0", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" } }, async () => true)).lease;
       if (!lease) await new Promise((r) => setTimeout(r, 50));
@@ -135,7 +136,7 @@ describe("runner", () => {
     const second = new Runner(opts);
     try {
       await second.recover();
-      for (let i = 0; i < 400 && !["done", "failed"].includes(await state(job.id)); i++) {
+      for (let i = 0, end = Date.now() + WAIT_MS; Date.now() < end && !["done", "failed"].includes(await state(job.id)); i++) {
         await second.tick();
         await new Promise((r) => setTimeout(r, 50));
       }
@@ -231,7 +232,7 @@ describe("runner", () => {
     const stopper = new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 5000, log: () => {} });
     const job = await enqueue(db, "test-writes", { n: 5 }, "boss");
     const states = async () => (await db.all(db.k.selectFrom("audit").select("details").orderBy(rowid("audit")))).map((r) => JSON.parse(r.details || "{}") as { jobId?: number; state?: string }).filter((d) => d.jobId === job.id).map((d) => d.state!);
-    for (let i = 0; i < 400 && !(await states()).includes("started"); i++) {
+    for (let i = 0, end = Date.now() + WAIT_MS; Date.now() < end && !(await states()).includes("started"); i++) {
       await stopper.tick();
       await new Promise((r) => setTimeout(r, 20));
     }
@@ -249,7 +250,7 @@ describe("runner", () => {
     const stopper = new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 5000, log: () => {} });
     const job = await enqueue(db, "test-notes", {}, "boss");
     const noted = async () => { try { return readFileSync(join(dir, "logs", `job-${job.id}.log`), "utf8").includes("handled before the stop"); } catch { return false; } };
-    for (let i = 0; i < 1000 && !await noted(); i++) {
+    for (let i = 0, end = Date.now() + WAIT_MS; Date.now() < end && !await noted(); i++) {
       await stopper.tick();
       await new Promise((r) => setTimeout(r, 20));
     }
@@ -266,7 +267,7 @@ describe("runner", () => {
     const r = new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 2000, log: (l) => lines.push(l), detect: async () => ({ proposals: [], logs: [] }) });
     const job = await enqueue(db, "test-sleep", { ms: 600_000 }, "boss");
     const tickUntil = async (cond: () => Promise<boolean>) => {
-      for (let i = 0; i < 600 && !await cond(); i++) {
+      for (let i = 0, end = Date.now() + WAIT_MS; Date.now() < end && !await cond(); i++) {
         await r.tick();
         await new Promise((ok) => setTimeout(ok, 30));
       }
