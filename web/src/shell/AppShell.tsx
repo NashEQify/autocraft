@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { NavLink, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { Dialog } from "radix-ui";
-import { BookOpenIcon, CaretRightIcon, ChartLineUpIcon, CpuIcon, GaugeIcon, GearSixIcon, HouseIcon, ListBulletsIcon, ListIcon, MagnifyingGlassIcon, QuestionIcon, QueueIcon, RobotIcon, SidebarSimpleIcon, XIcon, type Icon } from "@phosphor-icons/react";
+import { AirplaneLandingIcon, BookOpenIcon, CaretRightIcon, ChartLineUpIcon, CpuIcon, GaugeIcon, GearSixIcon, HouseIcon, ListBulletsIcon, ListIcon, MagnifyingGlassIcon, QuestionIcon, QueueIcon, RobotIcon, SidebarSimpleIcon, XIcon, type Icon } from "@phosphor-icons/react";
 import { t, tk } from "../../../src/i18n/index.ts";
 import { modules } from "../registry";
 import { can } from "../registry/permissions";
@@ -40,6 +40,7 @@ const MAIN: Page[] = [
   { to: "/overview", label: tk("Overview"), icon: GaugeIcon },
   { to: "/items", label: tk("Items"), icon: ListBulletsIcon },
   { to: "/queue", label: tk("Work queue"), icon: QueueIcon },
+  { to: "/landings", label: tk("Landings"), icon: AirplaneLandingIcon },
   { to: "/agents", label: tk("Agents"), icon: RobotIcon },
   { to: "/stats", label: tk("Stats"), icon: ChartLineUpIcon, also: ["/main-ci"] },
 ];
@@ -267,6 +268,7 @@ export function AppShell() {
     "g o": () => navigate("/overview"),
     "g i": () => navigate("/items"),
     "g q": () => navigate("/queue"),
+    "g l": () => navigate("/landings"),
     "g s": () => navigate("/stats"),
   });
 

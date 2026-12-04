@@ -12,6 +12,7 @@ export const maintainHomeModule: FeatureModule = {
   commands: [
     { id: "go-home", keys: "g h", label: t("Go to Home"), group: "Go to" },
     { id: "go-queue", keys: "g q", label: t("Go to work queue"), group: "Go to" },
+    { id: "go-landings", keys: "g l", label: t("Go to landings"), group: "Go to" },
     { id: "go-stats", keys: "g s", label: t("Go to stats"), group: "Go to" },
   ],
   routes: [{ path: "/", scoped: true, view: { id: "maintain-home", title: t("Home"), phone: HomeView, panels: [{ id: "main", title: t("Home"), component: HomeView, defaultSize: 100 }] } }],

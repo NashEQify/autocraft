@@ -1,4 +1,4 @@
-// Home, the merge queue and the Work queue on the new core: each renders the one response of its /api/v2 read (design 8.3), with the same state line as every page.
+// Home, the Work queue, Landings and Agents on the new core: each renders the one response of its /api/v2 read (design 8.3), with the same state line as every page.
 import { Link } from "react-router-dom";
 import { t } from "../../../../../src/i18n/index.ts";
 import { useQuery } from "../../../api/client";
@@ -8,7 +8,7 @@ import { EmptyState } from "../../../ui/atoms/EmptyState";
 import { Pending } from "../../../ui/atoms/Pending";
 import { TimeAgo } from "../../../ui/atoms/TimeAgo";
 import { cn } from "../../../ui/cn";
-import { costText } from "../../../lib/format";
+import { clock, costText } from "../../../lib/format";
 import { ItemRef } from "../../../ui/molecules/ItemRef";
 import { RowList } from "../../../ui/molecules/RowList";
 import { Section } from "../../../ui/molecules/Section";
@@ -88,18 +88,38 @@ export function HomeV2View(_: ViewProps) {
   );
 }
 
+/** The tasks running and waiting; the merge trains are on Landings, which one line links to. */
 export function QueueV2View(_: ViewProps) {
+  const { data: agents, error } = useQuery("v2:agents", (a) => a.v2.agents());
+  const queue = useQuery("v2:queue", (a) => a.v2.queue()).data;
+  if (!agents) return <Pending error={error} />;
+  const live = [...agents.running, ...agents.queued];
+  const prs = queue?.repos.reduce((n, r) => n + r.entries.length, 0) ?? 0;
+  const ats = queue?.repos.flatMap((r) => r.cars.flatMap((c) => (c.lands ? [c.lands.at] : []))) ?? [];
+  const next = ats.length ? ats.reduce((a, b) => (b < a ? b : a)) : null;
+  return (
+    <Page narrow title={t("Work queue")}>
+      <Section title={t("Tasks")} count={live.length}>{live.length ? <TaskRows tasks={live} /> : <Empty text={t("Nothing is running or waiting.")} />}</Section>
+      {prs > 0 && (
+        <p className="text-sm text-ink/70">
+          {prs === 1 ? t("1 PR queued to merge") : t("{n} PRs queued to merge", { n: prs })}
+          {next && <span className="num">{` · ${t("next lands ~{time}", { time: clock(next) })}`}</span>}
+          {" · "}<Link to="/landings" className="text-accent-ink hover:underline">{t("Landings")}</Link>
+        </p>
+      )}
+    </Page>
+  );
+}
+
+/** When the queued PRs land: each repo's merge train, with filters. */
+export function LandingsV2View(_: ViewProps) {
   const { data: d, error } = useQuery("v2:queue", (a) => a.v2.queue());
-  const agents = useQuery("v2:agents", (a) => a.v2.agents()).data;
   if (!d) return <Pending error={error} />;
-  const live = [...(agents?.running ?? []), ...(agents?.queued ?? [])];
   const queued = d.repos.filter((r) => r.entries.length > 0);
   const idle = d.repos.filter((r) => r.entries.length === 0).map((r) => r.repo);
   return (
-    <Page narrow title={t("Work queue")}>
-      {live.length > 0 && <Section title={t("Tasks")}><TaskRows tasks={live} /></Section>}
-      {queued.length > 0 && <Section title={t("Merge trains")} count={queued.reduce((n, r) => n + r.entries.length, 0)}><MergeTrains repos={d.repos} /></Section>}
-      {queued.length === 0 && <Empty text={t("Nothing is queued to merge.")} />}
+    <Page narrow title={t("Landings")}>
+      {queued.length > 0 ? <MergeTrains repos={d.repos} /> : <Empty text={t("Nothing is queued to merge.")} />}
       {queued.length > 0 && idle.length > 0 && <p className="text-sm text-ink/60">{t("Nothing queued in {repos}", { repos: idle.join(", ") })}</p>}
     </Page>
   );
