@@ -99,7 +99,11 @@ export async function buildPodOf(io: BuildIo, n: number): Promise<{ ns: string; 
   const at = await where(io);
   if (!at) return null;
   const pods = (await io.api.listPods(at.ns, buildSelector(io.workspaceId, n))).filter((p) => !p.metadata.deletionTimestamp);
-  const pod = pods.find((p) => p.metadata.labels?.[MOVED_LABEL]) ?? pods[0];
+  // A live moved pod has taken over; an ended one has not when the on-node pod still waits.
+  const ended = (p: KPod) => p.status?.phase === "Succeeded" || p.status?.phase === "Failed";
+  const moved = pods.find((p) => p.metadata.labels?.[MOVED_LABEL]);
+  const onNode = pods.find((p) => !p.metadata.labels?.[MOVED_LABEL]);
+  const pod = (moved && !ended(moved) ? moved : onNode) ?? moved;
   return pod ? { ns: at.ns, pod, node: pod.spec?.nodeName ?? pod.metadata.labels?.[MOVED_LABEL] ?? at.w.node } : null;
 }
 
@@ -124,6 +128,11 @@ export function buildCallWait(io: BuildIo, n: number, found: { pod: KPod; node: 
   const why = buildWait(found.pod, found.node);
   const note = moveNote(io, n);
   return why && note ? `${why}; not moved to another node: ${note}` : why;
+}
+
+/** Starts the mover of call `n` again when `pod` is its moved pod and no mover in this process follows it (it gave up, or the job restarted). */
+export function keepMoving(io: BuildIo, n: number, pod: KPod | undefined): void {
+  if (pod?.metadata.labels?.[MOVED_LABEL] && !watched(io, n)) watchBuild(io, n);
 }
 
 /** For call `n` whose files show it running: a moved pod no mover in this process follows (the job restarted) gets one, so its files keep being copied back. */
@@ -282,12 +291,13 @@ export async function awaitBuildStart(io: BuildIo, n: number, onWait: OnWait, un
     if (why === null) return { waitedMs: lastWait === null ? 0 : now() - from, lastWait };
     const pull = [...(found.pod.status?.initContainerStatuses ?? []), ...(found.pod.status?.containerStatuses ?? [])].find((x) => PULL_REASONS.has(x.state?.waiting?.reason ?? ""));
     const startedAt = Date.parse(found.pod.status?.startTime ?? "");
-    if (pull && Number.isFinite(startedAt) && now() - startedAt > PULL_LIMIT_MS) {
-      await io.api.deletePod(found.ns, found.pod.metadata.name).catch(() => {});
+    // A moved pod's pulls are its mover's to judge: it falls back to the on-node pod or the next node.
+    if (pull && !found.pod.metadata.labels?.[MOVED_LABEL] && Number.isFinite(startedAt) && now() - startedAt > PULL_LIMIT_MS) {
+      await deleteCallPods(io, found.ns, n);
       return failed(`the build pod's container ${pull.name} could not start: ${pull.state!.waiting!.reason}`);
     }
     if (w?.state !== "ready" || !w.pod || !found.pod.metadata.name.startsWith(`${w.pod}-build-`)) {
-      await io.api.deletePod(found.ns, found.pod.metadata.name).catch(() => {});
+      await deleteCallPods(io, found.ns, n);
       return failed(`the workspace was ${w?.state ?? "removed"} while the command waited for its build pod`);
     }
     lastWait = why;
@@ -295,6 +305,12 @@ export async function awaitBuildStart(io: BuildIo, n: number, onWait: OnWait, un
     await onWait(why);
     await pause(POLL_MS);
   }
+}
+
+/** Deletes every pod of call `n` (its on-node and moved pods). */
+async function deleteCallPods(io: BuildIo, ns: string, n: number): Promise<void> {
+  const pods = await io.api.listPods(ns, buildSelector(io.workspaceId, n)).catch(() => [] as KPod[]);
+  for (const p of pods) await io.api.deletePod(ns, p.metadata.name).catch(() => {});
 }
 
 /** Why build pod `p` ended or is ending, for a command it did not finish. */

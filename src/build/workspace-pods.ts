@@ -447,15 +447,18 @@ export const MOVED_TREE_FILE = "/work/.ws/tree.ok";
 export const MOVED_RELAYED_FILE = "/work/.ws/relayed";
 /** How long a moved build pod waits, after its command ended, for its call's end to be copied back before it ends anyway. */
 export const MOVED_RELAY_WAIT_SEC = 600;
+/** How long a moved build pod waits for the working tree before it ends without running the command. */
+export const MOVED_TREE_WAIT_SEC = 900;
 /** A moved build pod's deadline beyond a build pod's: the warm copy, the working tree's copy and the wait for the copy back. */
-const MOVED_DEADLINE_ROOM_SEC = 1800 + MOVED_RELAY_WAIT_SEC;
+const MOVED_DEADLINE_ROOM_SEC = 900 + MOVED_TREE_WAIT_SEC + MOVED_RELAY_WAIT_SEC;
 
 /**
- * A moved build pod's command: BUILD_SH's, after `$1` (MOVED_TREE_FILE), which the command waits for, and `$2`
- * (MOVED_RELAYED_FILE), which the pod waits for after the command ended, so the call's files are still there to copy back.
+ * A moved build pod's command: BUILD_SH's, after `$1` (MOVED_TREE_FILE), which the command waits for (at most
+ * MOVED_TREE_WAIT_SEC, then the pod ends with 125 and never runs it), and `$2` (MOVED_RELAYED_FILE), which the pod waits for
+ * after the command ended, so the call's files are still there to copy back.
  */
 export const MOVED_SH = `ok=$1; relayed=$2; ws=$3; in=$4; n=$5; shift 4
-while [ ! -e "$ok" ]; do sleep 0.2; done
+i=0; while [ ! -e "$ok" ]; do [ $i -ge ${MOVED_TREE_WAIT_SEC * 5} ] && { echo "the working tree did not arrive" >&2; exit 125; }; sleep 0.2; i=$((i + 1)); done
 ${BUILD_XVFB_SH}${BUILD_RUN_SH}i=0; while [ ! -e "$relayed" ] && [ $i -lt ${MOVED_RELAY_WAIT_SEC * 5} ]; do sleep 0.2; i=$((i + 1)); done
 exit $rc`;
 
