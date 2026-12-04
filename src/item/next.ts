@@ -674,7 +674,7 @@ function layersOf(kind: TaskKind): InfraLayer[] {
  * workspace that got ready since also counts, readySince): the layer answers again, so the task runs again with its failure
  * count kept. A layer with no stored check (runner, call, or no checks at all) is tried again once the same backoff after the
  * last failure has ended (or once a workspace got ready, as above). The hold stands only while the newest run end was an infra
- * failure (Tries.lastLayer set): a stop or an outcome since then runs the task again without it. A call given back does not end it. New code deployed since the last failure tries again at once. A last
+ * failure (Tries.lastLayer set): a stop or an outcome since then clears it. A call given back does not end it. New code deployed since the last failure tries again at once. A last
  * end on AutoCraft's own fault (Tries.lastFault) waits `infra` on `harness` at once while it stands, which only new code (a
  * deploy) clears.
  */
