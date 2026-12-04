@@ -748,7 +748,8 @@ export class WorkspaceSession {
     if (r.header?.kind !== "status") return helperFailure(r, "no status");
     const h = r.header;
     const ended = h.state !== "running";
-    if (!ended && this.cmds.get(id)?.build === true) await resumeMoved(this.io(), n);
+    // A command known to run in the workspace pod has no moved pod; one a restarted job rebuilt from its row may have.
+    if (!ended && this.cmds.get(id)?.build !== false) await resumeMoved(this.io(), n);
     const c = this.cmds.get(id);
     const ms = c && ended ? this.ended(c) : h.ms;
     this.seen.set(id, h.bytes);

@@ -35,7 +35,6 @@ import type { Db } from "../db/index.ts";
 import { envVar } from "../env.ts";
 import { loadEnvs } from "../data/build/index.ts";
 import { readConfig, SETTINGS } from "../data/control/index.ts";
-import { warmKeyOfRepo } from "../data/build/warm-key.ts";
 import { nodeRefusal, podRequest, toCapNode } from "./capacity.ts";
 import { envSettings } from "./envs.ts";
 import { KubeError, type CapacityApi, type ConfigMapApi, type ExecResult, type KPod, type KubeApi } from "./kube-api.ts";
@@ -43,9 +42,10 @@ import { PULL_LIMIT_MS, PULL_REASONS, quantity } from "./pods.ts";
 import { repoSizing } from "./sizing.ts";
 import { COPY_MARK_FILE, decideWarm, type WarmUse } from "./warm-mount.ts";
 import { STATUS_NAMESPACE, WarmStatus } from "./warm-status.ts";
+import { warmKeyOf } from "./tasks.ts";
 import { WARM_NODE_MAX_FS_PCT, workspaceEnvHash, workspaceStorageBytes } from "./workspace-layout.ts";
 import { ciLayoutOf } from "./workspace-launch.ts";
-import { BUILD_CONTAINER, buildCallOf, buildSelector, MOVED_LABEL, MOVED_RELAYED_FILE, MOVED_TREE_FILE, movedBuildPodSpec } from "./workspace-pods.ts";
+import { BUILD_CONTAINER, buildCallOf, buildSelector, MOVED_LABEL, MOVED_RELAYED_FILE, MOVED_TREE_FILE, MOVED_TREE_WAIT_SEC, movedBuildPodSpec } from "./workspace-pods.ts";
 import { WS_POD_PATH } from "./workspace.ts";
 import { cleanOutput, execInWorkspace, getWorkspace } from "./workspaces.ts";
 
@@ -56,7 +56,8 @@ const PIPE_HIGH_BYTES = 8 * 1024 * 1024;
 /** Bytes of a call's log one copy pass moves. */
 const RELAY_CHUNK = 1024 * 1024;
 const CALLS = "/work/.ws/calls";
-const TREE_TIMEOUT_MS = 30 * 60_000;
+/** The tree copy's limit: inside the moved pod's own wait for the tree (MOVED_TREE_WAIT_SEC), so a copy never outlasts it. */
+const TREE_TIMEOUT_MS = Math.max(60, MOVED_TREE_WAIT_SEC - 180) * 1000;
 
 export type MoveIo = { db: Db; api: KubeApi; workspaceId: number };
 
@@ -67,7 +68,7 @@ export type MoveIo = { db: Db; api: KubeApi; workspaceId: number };
 const CARGO_READS = new Set(["check", "c", "clippy", "test", "t"]);
 const CARGO_WRITES = /^--(?:target-dir|fix|bless|out-dir|artifact-dir|allow-dirty|allow-staged)(?:=|$)/;
 // Env assignments that make tests or cargo write into the tree, or move the target.
-const TREE_ENV = /^(?:CARGO_TARGET_DIR|INSTA_UPDATE|INSTA_FORCE_PASS|UPDATE_EXPECT|TRYBUILD|BLESS|SNAPSHOTS|UPDATE_SNAPSHOTS?)=/;
+const TREE_ENV = /^(?:CARGO_TARGET_DIR|INSTA_UPDATE|INSTA_FORCE_PASS|UPDATE_EXPECT|TRYBUILD|TRYCMD|EXPECTORATE|GOLDIE_UPDATE|BLESS|SNAPSHOTS|UPDATE_SNAPSHOTS?)=/;
 // Commands that may stand around a cargo one without writing anything (output filters and the like; no sort, uniq or tee).
 const HARMLESS = new Set(["cd", "true", "pwd", "echo", "tail", "head", "grep", "egrep", "fgrep", "rg", "wc", "cut", "tr"]);
 
@@ -170,7 +171,8 @@ exit 0`;
  * In the workspace pod: appends stdin to call `$2`'s log in calls dir `$1` when the log is `$3` bytes long (`?` only reports),
  * making the call first (`$4` the host, `$5` the limit, its start now in this pod's clock); with exit `$6` (not `-`) also ends
  * it: `$7` ms after its start, killed when `$8` is 1. Prints `size <log bytes|none>`, and ` done` once the call has an exit.
- * One copy at a time per call (a lock in the volume's locks dir), so the size check and the append go together.
+ * One copy at a time per call (a lock in the volume's locks dir, removed once the call has its exit), so the size check and
+ * the append go together.
  */
 export const WRITE_SH = `c=$1; n=$2; off=$3; host=$4; lim=$5; x=$6; dur=$7; k=$8
 mkdir -p "$c/../locks" && exec 9>"$c/../locks/relay-$n" && flock 9 || exit 2
@@ -180,14 +182,15 @@ if [ ! -f "$c/$n.start" ]; then
   if [ "$off" != 0 ]; then cat >/dev/null; echo "size none"; exit 0; fi
   mkdir -p "$c" && echo "$lim" >"$c/$n.limit" && echo "$host" >"$c/$n.host" && : >"$c/$n.log" && now >"$c/$n.start" || exit 2
 fi
-if [ -f "$c/$n.exit" ]; then cat >/dev/null; echo "size $(size) done"; exit 0; fi
+unlock() { rm -f "$c/../locks/relay-$n"; }
+if [ -f "$c/$n.exit" ]; then cat >/dev/null; unlock; echo "size $(size) done"; exit 0; fi
 if [ "$off" = "?" ] || [ "$(size)" != "$off" ]; then cat >/dev/null; echo "size $(size)"; exit 0; fi
 cat >>"$c/$n.log" || exit 2
 if [ "$x" != - ]; then
   [ "$k" = 1 ] && : >"$c/$n.killed"
   echo $(($(cat "$c/$n.start") + dur)) >"$c/$n.end"
   echo "$x" >"$c/$n.exit.tmp" && mv "$c/$n.exit.tmp" "$c/$n.exit" || exit 2
-  echo "size $(size) done"; exit 0
+  unlock; echo "size $(size) done"; exit 0
 fi
 echo "size $(size)"`;
 
@@ -438,7 +441,7 @@ async function planMove(io: MoveIo, at: Place, onNode: KPod, tried: readonly str
   if (tree.submodules) return none("the working tree has submodules, which the copy to another node leaves out");
   const lock = tree.lock;
   if (!lock) return none("the working tree has no Cargo.lock");
-  const key = warmKeyOfRepo(w.repo);
+  const key = warmKeyOf(w.repo);
   const { free, refused } = await nodesOf(io.api, at.ns);
   const out: WarmUse[] = [];
   let why: string | null = null;
