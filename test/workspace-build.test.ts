@@ -7,9 +7,9 @@
 // of its own, which gets the working tree through the job.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { createEnv, envSettings } from "../src/build/envs.ts";
 import { KubeError, type ExecOptions, type ExecResult, type KPod, type KubeApi } from "../src/build/kube-api.ts";
@@ -67,6 +67,8 @@ class BuildKube implements Partial<KubeApi> {
   /** The read of a moved call's files (READ_SH) that fails, counting from 1; 0 for none. */
   failRead = 0;
   reads = 0;
+  /** Files a moved pod's warm copy leaves on its volume, by path below /work. */
+  movedFiles: Record<string, string> = {};
   async listConfigMaps(): Promise<object[]> {
     return this.warm;
   }
@@ -103,6 +105,10 @@ class BuildKube implements Partial<KubeApi> {
       // What the moved pod's init containers leave: the layout's dirs and a finished warm copy.
       for (const d of ["src", "ext", "home", ".ws/calls"]) mkdirSync(join(at, d), { recursive: true });
       writeFileSync(join(at, "warm-copy.json"), JSON.stringify({ state: "done" }));
+      for (const [f, body] of Object.entries(this.movedFiles)) {
+        mkdirSync(dirname(join(at, f)), { recursive: true });
+        writeFileSync(join(at, f), body);
+      }
       this.roots.set(p.metadata.name, at);
     }
     const c = this.created.find((x) => x.metadata.name === p.metadata.name)!.spec.containers[0];
@@ -263,11 +269,21 @@ test("commands that start a server, send work to the background or ask for the w
   assert.ok(kube.resized > 0, "the heavy ones were raised in place");
 });
 
-test("a command that only reads the tree moves to a warm node once its pod waits a minute for room; one that writes into the tree keeps waiting", async () => {
+test("a command that only reads the tree moves to a warm node once its pod waits a minute for room, with the crates its warm version lacks; one that writes into the tree keeps waiting", async () => {
   Object.assign(moveTiming, { unschedulableMs: 300, pollMs: 50, relayMs: 50, planEveryMs: 0 });
   // A git working tree with an uncommitted edit, and a cargo that shows where it runs and what tree it sees.
   const src = join(root, "src");
-  writeFileSync(join(src, "Cargo.lock"), "# lock\n");
+  const lockText = ["version = 3", "", "[[package]]", 'name = "open-app"', 'version = "0.1.0"', ""]
+    .concat(...["serde 1.0.1", "log 0.4.0"].map((p) => ["[[package]]", `name = "${p.split(" ")[0]}"`, `version = "${p.split(" ")[1]}"`, 'source = "registry+https://github.com/rust-lang/crates.io-index"', ""]))
+    .join("\n");
+  writeFileSync(join(src, "Cargo.lock"), lockText);
+  // The workspace's dependency fetch put both crates in its CARGO_HOME; node-b's warm version, from an older lock, has only log.
+  const idx = "cache/cargo/registry/cache/index.crates.io-0123";
+  for (const [f, body] of [[`${idx}/serde-1.0.1.crate`, "fetched serde"], [`${idx}/log-0.4.0.crate`, "fetched log"], ["cache/cargo/registry/index/index.crates.io-0123/.cache/se/rd/serde", "serde index"]]) {
+    mkdirSync(dirname(join(root, f!)), { recursive: true });
+    writeFileSync(join(root, f!), body!);
+  }
+  kube.movedFiles = { [`${idx}/log-0.4.0.crate`]: "warm log" };
   const git = (...a: string[]) => run(["git", "-C", src, ...a]);
   assert.equal((await git("init", "-q")).code, 0);
   writeFileSync(join(src, "edit.txt"), "uncommitted edit\n");
@@ -278,15 +294,15 @@ test("a command that only reads the tree moves to a warm node once its pod waits
   const path = process.env.PATH;
   process.env.PATH = `${bin}:${path}`;
   after(() => { process.env.PATH = path; });
-  // The workspace builds at the CI paths, and node-b holds the repository's warm version built from this Cargo.lock.
-  const lock = createHash("sha256").update("# lock\n").digest("hex");
+  // The workspace builds at the CI paths, and node-b holds the repository's warm version, built from another Cargo.lock.
+  const lock = createHash("sha256").update(lockText).digest("hex");
   const prepared = { env: {}, checkouts: [], cacheVersion: null, cargoLock: lock };
   await db.run(db.k.updateTable("workspaces").set({ layout: 2, prepared: JSON.stringify(prepared) }).where("id", "=", ws));
   await setSizes(db, [{ repo: "open-app", warmTarget: "pvc" }], "test");
   const key = warmKeyOfRepo("open-app");
   const status = {
     version: 1, node: "node-b", updated: Date.now(), fs: { sizeBytes: 1, usedBytes: 0, usedPct: 10 }, warmBytes: { current: 0, grace: 0 }, pending: {}, badBlobs: {},
-    keys: { [key]: { commit: "b".repeat(40), stored: Date.now(), bytes: 1e9, image: "toolchain:test", envHash: workspaceEnvHash(prepared), synced: Date.now(), cargoLock: lock } },
+    keys: { [key]: { commit: "b".repeat(40), stored: Date.now(), bytes: 1e9, image: "toolchain:test", envHash: workspaceEnvHash(prepared), synced: Date.now(), cargoLock: "d".repeat(64) } },
   };
   kube.warm = [{ metadata: { name: "warm-status-node-b" }, data: { "status.json": JSON.stringify(status) } }];
   kube.pendingReads = 1e9;
@@ -301,6 +317,9 @@ test("a command that only reads the tree moves to a warm node once its pod waits
   const at = kube.roots.get(moved[0]!.metadata.name)!;
   assert.ok(r.text.includes(`cargo check --workspace in ${at}/src: uncommitted edit\ndone`), `it ran on the moved pod's volume with the working tree: ${r.text}`);
   assert.ok(kube.reads > kube.failRead, "a read failed and the copy went on");
+  assert.equal(readFileSync(join(at, idx, "serde-1.0.1.crate"), "utf8"), "fetched serde", "the crate the warm version lacks came with the tree");
+  assert.equal(readFileSync(join(at, "cache/cargo/registry/index/index.crates.io-0123/.cache/se/rd/serde"), "utf8"), "serde index", "with its index entry");
+  assert.equal(readFileSync(join(at, idx, "log-0.4.0.crate"), "utf8"), "warm log", "a crate the warm version has is not sent");
   assert.match(r.text, /waited .* for the build pod/, r.text);
   assert.ok(![...kube.builds.values()].some((p) => p.metadata.labels?.["craft.build/build-call"] === moved[0]!.metadata.labels["craft.build/build-call"] && !p.metadata.labels?.[MOVED_LABEL]), "the on-node pod is gone");
 
