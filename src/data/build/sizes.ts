@@ -97,12 +97,17 @@ function memoryHistory(rows: { results: string; plan: string }[]): RepoSizing["h
 
 /**
  * The typical cores each plan step used, in millicores, and the CPU-seconds it took: per step name with at least AUTO_MIN_BUILDS
- * measured runs, the medians of the newest AUTO_BUILDS runs' average cores (CPU time over run time) and CPU time. A run counts
- * when the step ran to its end (any exit code, the tests may fail), not when it timed out or was OOM-killed, and only after
- * AUTO_CPU_MIN_MS, below which the start dominates.
+ * measured runs, the median of the newest AUTO_BUILDS runs' average cores (CPU time over run time), and with as many passing runs,
+ * the median of the newest AUTO_BUILDS passing runs' CPU time. A run counts when the step ran to its end (for the cores any exit
+ * code, the tests may fail; a failing test run may stop early, so its CPU time does not count), not when it timed out or was
+ * OOM-killed, and only after AUTO_CPU_MIN_MS, below which the start dominates.
  */
 export function cpuHistory(rows: { results: string }[]): Pick<RepoSizing, "cpu" | "cpuSeconds"> {
-  const byStep = new Map<string, { cores: number; sec: number }[]>();
+  const cores = new Map<string, number[]>(), secs = new Map<string, number[]>();
+  const add = (m: Map<string, number[]>, step: string, v: number) => {
+    const seen = m.get(step) ?? m.set(step, []).get(step)!;
+    if (seen.length < AUTO_BUILDS) seen.push(v);
+  };
   for (const r of rows) {
     let results: TaskResult[];
     try {
@@ -113,16 +118,13 @@ export function cpuHistory(rows: { results: string }[]): Pick<RepoSizing, "cpu" 
     if (!Array.isArray(results)) continue;
     for (const x of results) {
       if (!x || typeof x.step !== "string" || typeof x.cpuMs !== "number" || !(x.cpuMs > 0) || !(x.durationMs >= AUTO_CPU_MIN_MS) || x.timedOut || x.oomKilled || x.exitCode === null) continue;
-      const seen = byStep.get(x.step) ?? byStep.set(x.step, []).get(x.step)!;
-      if (seen.length < AUTO_BUILDS) seen.push({ cores: x.cpuMs / x.durationMs, sec: x.cpuMs / 1000 });
+      add(cores, x.step, x.cpuMs / x.durationMs);
+      if (x.exitCode === 0) add(secs, x.step, x.cpuMs / 1000);
     }
   }
   const cpu: Record<string, number> = {}, cpuSeconds: Record<string, number> = {};
-  for (const [step, runs] of byStep) {
-    if (runs.length < AUTO_MIN_BUILDS) continue;
-    cpu[step] = Math.ceil(median(runs.map((r) => r.cores)) * 10) * 100;
-    cpuSeconds[step] = Math.round(median(runs.map((r) => r.sec)));
-  }
+  for (const [step, xs] of cores) if (xs.length >= AUTO_MIN_BUILDS) cpu[step] = Math.ceil(median(xs) * 10) * 100;
+  for (const [step, xs] of secs) if (xs.length >= AUTO_MIN_BUILDS) cpuSeconds[step] = Math.round(median(xs));
   return { cpu, cpuSeconds };
 }
 

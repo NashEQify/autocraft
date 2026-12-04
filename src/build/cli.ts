@@ -16,7 +16,7 @@ import { BuildError, createEnv, KINDS, listEnvs, rotateKey, updateEnv } from "./
 import { cancelTask, createTask, getTaskDetail, listTasks, memorySummary } from "./tasks.ts";
 import { autoBuildSize, clearBuildSize, gib, listSizings, setBuildSize, setWarmTarget, type RepoSizing } from "./sizing.ts";
 import { scopeRepos } from "../runner/scope.ts";
-import { isTestStep, quantity } from "./pods.ts";
+import { quantity } from "./pods.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
 import { inClusterApi } from "./kube-api.ts";
@@ -299,7 +299,7 @@ const OS = ["linux", "macos", "windows"];
 
 const MEMORY_WHY: Record<RepoSizing["memorySource"], string> = { operator: "override", history: "automatic", oom: "automatic, raised after an OOM kill", environment: "automatic: the environment's" };
 
-/** One repo's effective step memory and warm target, each marked automatic or override, its steps' typical cores and its test steps' CPU-seconds. */
+/** One repo's effective step memory and warm target, each marked automatic or override, its steps' typical cores and CPU-seconds. */
 function sizingLine(r: RepoSizing): string {
   const mem = r.memory ? `${gib(r.memory.requestBytes)} / ${gib(r.memory.limitBytes)}` : "environment's";
   const hist = r.history ? `${r.history.builds} builds: ${gib(r.history.requestBytes)} / ${gib(r.history.limitBytes)}` : "fewer than 3 measured builds";
@@ -307,8 +307,8 @@ function sizingLine(r: RepoSizing): string {
   const version = r.warmBytes ? `${(r.warmBytes / 1e9).toFixed(1)} GB version` : "no version yet";
   const warmWhy = r.warmSource === "operator" ? `override (automatic would be ${r.autoWarmTarget}, ${version})` : `automatic (${version})`;
   const cpu = Object.entries(r.cpu).map(([step, m]) => `${safe(step)} ${(m / 1000).toFixed(1)}`).join(", ");
-  const tests = Object.entries(r.cpuSeconds).filter(([step]) => isTestStep(step)).map(([step, sec]) => `${safe(step)} ${Math.round(sec)}`).join(", ");
-  return `${safe(r.repo).padEnd(24)} memory ${mem}, ${memWhy}; ${cpu ? `typical cores ${cpu}; ` : ""}${tests ? `test CPU-seconds ${tests}; ` : ""}warm ${r.warmTarget}, ${warmWhy}${r.reason && r.updatedAt ? `  [${r.updatedAt.slice(0, 16)} ${safe(r.reason)}]` : ""}`;
+  const secs = Object.entries(r.cpuSeconds).map(([step, sec]) => `${safe(step)} ${Math.round(sec)}`).join(", ");
+  return `${safe(r.repo).padEnd(24)} memory ${mem}, ${memWhy}; ${cpu ? `typical cores ${cpu}; ` : ""}${secs ? `CPU-seconds of passing runs ${secs}; ` : ""}warm ${r.warmTarget}, ${warmWhy}${r.reason && r.updatedAt ? `  [${r.updatedAt.slice(0, 16)} ${safe(r.reason)}]` : ""}`;
 }
 
 const ago = (at: string | null): string => {

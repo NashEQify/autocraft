@@ -445,7 +445,7 @@ async function requestOf(c: EnvCtx, repo: string, step: string, requires: Requir
   // A task with a `postgres` step holds its sidecar's room too (the service is in its requirements, tasks.ts).
   const postgres = !!requires.services?.includes("postgres");
   const lim = taskLimits(c.s, memory, extra, postgres);
-  return { res: { ...toRes(taskRequest(c.s, memory, extra, postgres, planCpu(c.s, stepCpuOf(c.s, sizing), plan))), limCpu: lim.cpuM, limMem: lim.memBytes, ephReq: lim.ephRequest, ephLim: lim.ephLimit }, memory };
+  return { res: { ...toRes(taskRequest(c.s, memory, extra, postgres, planCpu(c.s, stepCpuOf(c.s, sizing, plan), plan))), limCpu: lim.cpuM, limMem: lim.memBytes, ephReq: lim.ephRequest, ephLim: lim.ephLimit }, memory };
 }
 
 /** This pass's capacity view for the env (see CapView); the reads happen on the first call that needs them. */
@@ -811,8 +811,7 @@ async function advance(c: EnvCtx, run: Run): Promise<void> {
         const stuck = sched?.reason === "Unschedulable" && age > STUCK_STAGE_MS;
         if (stuck && run.stage >= FIRST_GROUP && shrinkable(why)) {
           const plan = json<TaskStep[]>(t.plan, []);
-          const g = groupsOf(plan)[run.stage - FIRST_GROUP];
-          const request = g ? shrunkCpu(c.s, stepCpuOf(c.s, await sizingOf(c, t.repo)), plan, g, podCpuM(pod)) : null;
+          const request = shrunkCpu(c.s, stepCpuOf(c.s, await sizingOf(c, t.repo), plan), plan, run.stage - FIRST_GROUP, podCpuM(pod));
           if (request !== null) return shrink(c, run, t, pod, why, request);
         }
         if (run.stage !== STAGE_TASK && stuck && run.restarts < MAX_RESTARTS) return restart(c, run, t, pod, why);
@@ -876,7 +875,7 @@ const shrinkable = (why: string): boolean => /Insufficient cpu/.test(why) && !/I
 
 /**
  * A pinned step pod its node had no room for in CPU within STUCK_STAGE_MS runs on that node with a smaller CPU request (pods.ts
- * shrunkCpu: half, never below what its test steps need; the limit stays): CPU is compressible, and the finished earlier stages
+ * shrunkCpu: half, never below what its and later stages' test steps need; the limit stays): CPU is compressible, and the finished earlier stages
  * stay. The run's reservation drops to the new request, and createPod caps the step containers' requests by it. Not a failed attempt.
  */
 async function shrink(c: EnvCtx, run: Run, t: TaskRow, pod: KPod, why: string, request: number): Promise<void> {
@@ -1124,7 +1123,7 @@ async function createStage(c: EnvCtx, run: Run, t: TaskRow, stage: number): Prom
       };
     }
     memory = await repoMemory(db, t.repo, c.s);
-    cpu = stepCpuOf(c.s, await sizingOf(c, t.repo));
+    cpu = stepCpuOf(c.s, await sizingOf(c, t.repo), plan);
     let use: WarmUse | undefined;
     // A network group before an offline group (the dependency fetch) copies CARGO_HOME from the node's version, whether or not
     // the offline group starts warm from it, so the fetch downloads only what it lacks; a warm producer's fetch starts empty,

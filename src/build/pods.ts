@@ -188,7 +188,7 @@ export function parseSettings(input: unknown, base: KubeSettings = DEFAULT_SETTI
     ["workspaceCpuRequest", "workspaceCpuLimit"], ["workspaceMemoryRequest", "workspaceMemoryLimit"], ["workspaceEphemeralRequest", "workspaceEphemeralLimit"]] as const) {
     if (quantity(out[req]) > quantity(out[lim])) throw new BuildError(400, `${req} must not exceed ${lim}`);
   }
-  if (out.testCpuMax > quantity(out.cpuLimit)) throw new BuildError(400, "testCpuMax must not exceed cpuLimit");
+  if ("testCpuMax" in o && out.testCpuMax > quantity(out.cpuLimit)) throw new BuildError(400, "testCpuMax must not exceed cpuLimit");
   if (quantity(out.memoryLimit) > quantity(out.maxPodMemory)) throw new BuildError(400, "memoryLimit must not exceed maxPodMemory");
   if (out.warmWriter) {
     const missing = (["sccacheUrl", "cacheWriteUrl", "writerSecret", "signingSecret"] as const).filter((k) => !out[k]);
@@ -509,54 +509,62 @@ export function stepMemory(s: KubeSettings, m: StepMemory | null | undefined): {
 
 /** Per plan step name, the millicores the step asks for before the environment's bounds (stepCpuOf). */
 export type StepCpu = Record<string, number>;
-/** A step that runs the repository's tests: `test` (cargo test, the npm script) or an npm `test:*` script. */
-export const isTestStep = (step: string): boolean => step === "test" || step.startsWith("test:");
+/** A plan step as CPU sizing reads it; a bare name is a step without `cpuFromRequest`. */
+export type CpuStep = string | Pick<TaskStep, "name" | "cpuFromRequest">;
+const stepName = (step: CpuStep): string => (typeof step === "string" ? step : step.name);
+const fromRequest = (step: CpuStep): boolean => typeof step !== "string" && !!step.cpuFromRequest;
 /**
- * A test step's millicores from the CPU-seconds its runs typically took: the cores that finish them within the environment's
- * testTargetSec (a soft target, never a limit), rounded up to a power of two of at least 2.
+ * A `cpuFromRequest` step's millicores from the CPU-seconds its runs typically took: the cores that finish them within the
+ * environment's testTargetSec (a soft target, never a limit), rounded up to a power of two of at least 2.
  */
 export function testStepCpu(s: Pick<KubeSettings, "testTargetSec">, cpuSeconds: number): number {
   const cores = Math.ceil(cpuSeconds / s.testTargetSec);
   return 2 ** Math.ceil(Math.log2(Math.max(2, cores))) * 1000;
 }
 /**
- * The repository's per-step CPU: the cores each step's runs typically used, except that a test step is sized from its CPU-seconds
- * (testStepCpu). The cores of a test run are what its pod allowed (a test runner sets its concurrency from the CPU request), so
- * they would keep a small request small.
+ * The repository's per-step CPU for `plan`: the cores each step's runs typically used, except that a `cpuFromRequest` step (a test
+ * runner that sets its concurrency from the CPU request) is sized from its CPU-seconds (testStepCpu). The cores of such a run are
+ * what its pod allowed, so they would keep a small request small.
  */
-export function stepCpuOf(s: KubeSettings, sizing: { cpu: Record<string, number>; cpuSeconds: Record<string, number> }): StepCpu {
+export function stepCpuOf(s: KubeSettings, sizing: { cpu: Record<string, number>; cpuSeconds: Record<string, number> }, plan: readonly CpuStep[]): StepCpu {
   const out: StepCpu = { ...sizing.cpu };
-  for (const step of Object.keys(out)) if (isTestStep(step)) delete out[step];
-  for (const [step, sec] of Object.entries(sizing.cpuSeconds)) if (isTestStep(step)) out[step] = testStepCpu(s, sec);
+  for (const step of plan) {
+    if (!fromRequest(step)) continue;
+    const name = stepName(step);
+    if (Object.hasOwn(sizing.cpuSeconds, name)) out[name] = testStepCpu(s, sizing.cpuSeconds[name]!);
+    else delete out[name];
+  }
   return out;
 }
 /**
  * A plan step's CPU request in millicores: its stepCpuOf entry, at least the environment's cpuRequest (also what a step without
- * history gets; a test step without history gets half the cpuLimit) and at most its cpuLimit. A test step asks for at most
- * testCpuMax cores, since test builds stop getting faster above a few cores; the cpuRequest still wins.
+ * history gets) and at most its cpuLimit. A `cpuFromRequest` step without history gets half the cpuLimit, and asks for at most
+ * testCpuMax cores, since test runs stop getting faster above a few cores; the cpuRequest still wins.
  */
-export function stepCpu(s: KubeSettings, cpu: StepCpu | null | undefined, step: string): number {
+export function stepCpu(s: KubeSettings, cpu: StepCpu | null | undefined, step: CpuStep): number {
   const floor = Math.ceil(quantity(s.cpuRequest) * 1000), cap = Math.ceil(quantity(s.cpuLimit) * 1000);
-  const test = isTestStep(step);
-  let used = cpu && Object.hasOwn(cpu, step) ? cpu[step]! : test ? cap / 2 : 0;
-  if (test) used = Math.min(used, s.testCpuMax * 1000);
+  const name = stepName(step), sized = fromRequest(step);
+  let used = cpu && Object.hasOwn(cpu, name) ? cpu[name]! : sized ? cap / 2 : 0;
+  if (sized) used = Math.min(used, s.testCpuMax * 1000);
   return Math.min(cap, Math.max(floor, Number.isFinite(used) ? Math.ceil(used) : 0));
 }
 /** The least CPU request (millicores) the pinned-stage shrink goes down to. */
 export const SHRINK_MIN_CPU_M = 1000;
 /**
- * The CPU request (millicores) of a pinned step pod of group `g` that its node had no room for, which requested `oldM`: half of
- * it, at least SHRINK_MIN_CPU_M and at least what the group's test steps request (stepCpu), since a test runner sets its
- * concurrency from the request; null when that is not below `oldM`.
+ * The CPU request (millicores) of a pinned step pod of group `index` that its node had no room for, which requested `oldM`: half
+ * of it, at least SHRINK_MIN_CPU_M and at least what the `cpuFromRequest` steps of this and every later group request (stepCpu),
+ * since the run's reservation drops to it and caps every later stage's steps; null when that is not below `oldM`.
  */
-export function shrunkCpu(s: KubeSettings, cpu: StepCpu | null | undefined, plan: readonly TaskStep[], g: Group, oldM: number): number | null {
-  const tests = g.steps.map((i) => plan[i]!.name).filter(isTestStep);
-  const request = Math.max(SHRINK_MIN_CPU_M, Math.floor(oldM / 2), ...tests.map((n) => Math.min(oldM, stepCpu(s, cpu, n))));
+export function shrunkCpu(s: KubeSettings, cpu: StepCpu | null | undefined, plan: TaskStep[], index: number, oldM: number): number | null {
+  const first = groupsOf(plan)[index]?.steps[0];
+  if (first === undefined) return null;
+  const sized = plan.slice(first).filter((x) => x.cpuFromRequest);
+  const request = Math.max(SHRINK_MIN_CPU_M, Math.floor(oldM / 2), ...sized.map((x) => Math.min(oldM, stepCpu(s, cpu, x))));
   return request < oldM ? request : null;
 }
 /** The largest CPU request (millicores) of the plan's steps (stepCpu); the environment's cpuRequest for an empty plan. */
-export const planCpu = (s: KubeSettings, cpu: StepCpu | null | undefined, plan: readonly { name: string }[]): number =>
-  Math.max(stepCpu(s, null, ""), ...plan.map((p) => stepCpu(s, cpu, p.name)));
+export const planCpu = (s: KubeSettings, cpu: StepCpu | null | undefined, plan: readonly CpuStep[]): number =>
+  Math.max(stepCpu(s, null, ""), ...plan.map((p) => stepCpu(s, cpu, p)));
 
 /**
  * A step container's resources; `extraMemory` bytes (the in-memory warm target) are added to its memory request and limit.
@@ -869,7 +877,7 @@ export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskSt
       : { ...(offline ? prepared.env : {}), ...(mp ? mp.env : {}), HOME: "/tmp", CARGO_HOME: "/cache/cargo", CARGO_TARGET_DIR: "/target", CI: "1" };
     if (c.s.display && !writing) Object.assign(env, renderEnv(c.s.arch));
     if (step.postgres) Object.assign(env, POSTGRES_ENV);
-    return container(stepContainer(i), image, stepResources(c.s, c.memory, extraMemory ?? copyMemory ?? 0, stepCpu(c.s, c.cpu, step.name), c.cpuCap), {
+    return container(stepContainer(i), image, stepResources(c.s, c.memory, extraMemory ?? copyMemory ?? 0, stepCpu(c.s, c.cpu, step), c.cpuCap), {
       command: ["/bin/sh", "-c", writing && ci ? WARM_STEP_WRAPPER : cached(step) ? CACHE_STEP_WRAPPER : STEP_WRAPPER, "step", String(stepCap(c.s, step)), ...step.cmd],
       workingDir: ci ? checkout : "/src",
       env: [...envList(env), ...(writing && cached(step) ? writerEnv(c.s.writerSecret!, "SCCACHE_WEBDAV_USERNAME", "SCCACHE_WEBDAV_PASSWORD") : [])],

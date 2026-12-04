@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
-import { groupsOf, parseSettings, planCpu, preferWorkers, quantity, shrunkCpu, stepCpu, stepCpuOf, stepPod, taskRequest, type Prepared } from "../src/build/pods.ts";
+import { groupsOf, parseSettings, planCpu, preferWorkers, quantity, shrunkCpu, stepContainer, stepCpu, stepCpuOf, stepPod, taskRequest, type Prepared } from "../src/build/pods.ts";
 import { createEnv } from "../src/build/envs.ts";
 import { raiseAfterOom, repoMemory, repoSizing, repoWarmTarget, setWarmTarget } from "../src/build/sizing.ts";
 import { warmKeyOf } from "../src/build/tasks.ts";
@@ -113,49 +113,60 @@ test("a step's CPU request is the median of the cores its measured runs used, be
   await db.close();
 });
 
-test("a test step is sized from its CPU-seconds for the target time, not from the cores its throttled runs used, up to testCpuMax, and the pinned-stage shrink keeps that size", async () => {
+test("a Node test step is sized from its CPU-seconds for the target time, not from the cores its throttled runs used, up to testCpuMax, and no pinned-stage shrink cuts it", async () => {
   const db = await connectDb(":memory:");
   await putRepos(db, { name: "app" });
-  const s = parseSettings({ cpuRequest: "3", cpuLimit: "32", testTargetSec: 120, testCpuMax: 32 });
+  const s = parseSettings({ cpuRequest: "3", cpuLimit: "32", testTargetSec: 120, testCpuMax: 32, toolchainImages: { "node-24": "node-24:test" } });
   await createEnv(db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 1, settings: s }, "op");
   const at = new Date().toISOString();
   await db.run(db.k.insertInto("main_ci").values({ repo: "app", head_sha: "a".repeat(40), branch: "main", state: "green", failing: "[]", checks: "[]", committed_at: at, headline: null, first_seen_at: at, state_changed_at: at, updated_at: at }));
   const plan: TaskStep[] = [
     { name: "fetch deps", cmd: ["true"], network: "fetch", timeoutSec: 600 },
-    ...["lint", "test", "test:pg:ci"].map((name): TaskStep => ({ name, cmd: ["true"], network: "none", timeoutSec: 3600 })),
+    { name: "lint", cmd: ["true"], network: "none", timeoutSec: 3600 },
+    ...["test", "test:pg:ci"].map((name): TaskStep => ({ name, cmd: ["true"], network: "none", timeoutSec: 3600, cpuFromRequest: true })),
   ];
+  const [, , testStep, pgStep] = plan as [TaskStep, TaskStep, TaskStep, TaskStep];
   // A test run held to 2 cores for 750 s: 1,500 CPU-seconds.
-  const runs = [{ step: "lint", cores: 20, ms: 60_000 }, { step: "test", cores: 2, ms: 750_000 }];
+  const runs = [{ step: "fetch deps", cores: 20, ms: 60_000 }, { step: "lint", cores: 20, ms: 60_000 }, { step: "test", cores: 2, ms: 750_000 }];
   for (let i = 0; i < 3; i++) await db.run(db.k.insertInto("build_tasks").values({
     step: "nightly", repo: "app", head_sha: "a".repeat(40), requires: "{}", plan: JSON.stringify(plan), state: "done", env_id: "pods", queued_at: at, ended_at: at,
     results: JSON.stringify(runs.map((r) => ({ step: r.step, exitCode: 0, durationMs: r.ms, timedOut: false, cpuMs: r.cores * r.ms }))),
   }));
   const sizing = await repoSizing(db, "app");
-  const cpu = stepCpuOf(s, sizing);
-  const test = stepCpu(s, cpu, "test");
+  const cpu = stepCpuOf(s, sizing, plan);
+  const test = stepCpu(s, cpu, testStep);
   assert.ok(test > stepCpu(s, sizing.cpu, "test"), "more than the cores of the throttled runs");
+  const unmarked = plan.map(({ cpuFromRequest: _, ...x }) => x);
+  assert.equal(stepCpu(s, stepCpuOf(s, sizing, unmarked), unmarked[2]!), stepCpu(s, sizing.cpu, "test"), "an unmarked (cargo) test step keeps its cores");
   assert.ok((test / 1000) * s.testTargetSec >= 1500, "enough cores to finish within the target");
   assert.equal(stepCpu(s, cpu, "lint"), stepCpu(s, sizing.cpu, "lint"), "other steps keep their cores");
-  assert.ok(stepCpu(s, cpu, "test:pg:ci") > quantity(s.cpuRequest) * 1000, "a test step without history gets more than the environment's request");
+  assert.ok(stepCpu(s, cpu, pgStep) > quantity(s.cpuRequest) * 1000, "a test step without history gets more than the environment's request");
 
-  const offline = groupsOf(plan)[1]!;
   const lint = stepCpu(s, cpu, "lint");
   assert.ok(lint > test);
-  const shrunk = shrunkCpu(s, cpu, plan, offline, lint);
-  assert.ok(shrunk !== null && shrunk < lint && shrunk >= stepCpu(s, cpu, "test:pg:ci") && shrunk >= test, "smaller, but not below what the test steps request");
-  assert.equal(shrunkCpu(s, cpu, plan, offline, Math.max(test, stepCpu(s, cpu, "test:pg:ci"))), null, "a pod at its test steps' size is not shrunk");
-  assert.ok(shrunkCpu(s, cpu, plan.slice(0, 2), groupsOf(plan.slice(0, 2))[1]!, lint)! < shrunk!, "a stage without test steps is halved");
+  const shrunk = shrunkCpu(s, cpu, plan, 1, lint);
+  assert.ok(shrunk !== null && shrunk < lint && shrunk >= stepCpu(s, cpu, pgStep) && shrunk >= test, "smaller, but not below what the test steps request");
+  assert.equal(shrunkCpu(s, cpu, plan, 1, Math.max(test, stepCpu(s, cpu, pgStep))), null, "a pod at its test steps' size is not shrunk");
+  assert.ok(shrunkCpu(s, cpu, plan.slice(0, 2), 1, lint)! < shrunk!, "a stage without test steps is halved");
+
+  // The fetch stage's shrink lowers the reservation, which caps the later stages: their test steps keep their size.
+  const fetchCap = shrunkCpu(s, cpu, plan, 0, stepCpu(s, cpu, "fetch deps"));
+  assert.ok(fetchCap !== null && fetchCap < stepCpu(s, cpu, "fetch deps"));
+  const prepared: Prepared = { env: {}, mounts: [], packages: [], checkouts: [] };
+  const pod = stepPod({ s, envId: "pods", taskId: 1, stage: 3, name: "p", pvc: "v", deadlineSec: 600, cpu, node: "node-a", cpuCap: fetchCap }, "node-24:test", "autocraft:test", plan, groupsOf(plan)[1]!, prepared, false, "app") as { spec: Record<string, any> };
+  const testContainer = [...pod.spec.initContainers, ...pod.spec.containers].find((c: { name: string }) => c.name === stepContainer(2));
+  assert.equal(Math.round(quantity(testContainer.resources.requests.cpu) * 1000), test, "the test stage after a fetch-stage shrink keeps its size");
 
   // testCpuMax caps the test steps' request, and the shrink keeps the capped size.
   const capped = parseSettings({ testCpuMax: 4 }, s);
-  const cpuCapped = stepCpuOf(capped, sizing);
-  const small = stepCpu(capped, cpuCapped, "test");
+  const cpuCapped = stepCpuOf(capped, sizing, plan);
+  const small = stepCpu(capped, cpuCapped, testStep);
   assert.ok(small < test && small <= capped.testCpuMax * 1000 && small >= quantity(capped.cpuRequest) * 1000, "at most testCpuMax, at least the environment's request");
-  assert.ok(stepCpu(capped, cpuCapped, "test:pg:ci") <= capped.testCpuMax * 1000, "also without history");
+  assert.ok(stepCpu(capped, cpuCapped, pgStep) <= capped.testCpuMax * 1000, "also without history");
   const from = small * 1.5;
-  const shrunkCapped = shrunkCpu(capped, cpuCapped, plan, offline, from);
+  const shrunkCapped = shrunkCpu(capped, cpuCapped, plan, 1, from);
   assert.ok(shrunkCapped !== null && shrunkCapped < from && shrunkCapped >= small && shrunkCapped > from / 2, "smaller, held at the capped test size rather than half");
-  assert.equal(shrunkCpu(capped, cpuCapped, plan, offline, small), null, "a pod at the capped test size is not shrunk");
+  assert.equal(shrunkCpu(capped, cpuCapped, plan, 1, small), null, "a pod at the capped test size is not shrunk");
   assert.throws(() => parseSettings({ testCpuMax: 64 }, s), /testCpuMax/);
   await db.close();
 });

@@ -16,7 +16,7 @@ import { appDenied } from "../merge/check.ts";
 import { exec as realExec, type Exec } from "../github/exec.ts";
 import { REPO_SETTINGS, addAudit, listAudit, listSettings, loadTrackedRepos, saveSettings } from "../data/control/index.ts";
 import {
-  AUTOCRAFT_CI_STEP, cancelTasks, ciRunKey, clearCiCheckDenied, insertCiRun, saveCiCheckDenied, lastCompletedMainRun, loadCiRunsAt, loadLogSteps, loadLogTails, loadOpenCiRuns, loadTasks, restartCiRun, TERMINAL, updateCiRun,
+  AUTOCRAFT_CI_STEP, cancelTasks, ciRunKey, clearCiCheckDenied, insertCiRun, saveCiCheckDenied, lastCompletedMainRun, loadCiRunsAt, loadLogTails, loadOpenCiRuns, loadTasks, restartCiRun, TERMINAL, updateCiRun,
   type CiConclusion, type CiRunPatch, type CiRunRow, type TaskRecord,
 } from "../data/build/index.ts";
 import { listItems, loadItems, loadLatestMainHeads, loadRepos } from "../data/mirror/index.ts";
@@ -357,11 +357,7 @@ async function postChecks(db: Db, runs: CiRunRow[], c: PostCtx): Promise<number>
   // Live updates read their task's state and the log's tail now.
   const live = due.filter((r) => r.state === "active" && r.taskId !== null);
   const fresh = await loadTasks(db, live.map((r) => r.taskId!));
-  const running = live.filter((r) => fresh.get(r.taskId!)?.state === "running").map((r) => r.taskId!);
-  const [tails, logSteps] = await db.together(() => Promise.all([
-    loadLogTails(db, running.map((id) => ({ id })), { maxBytes: LIVE_TAIL_BYTES }),
-    loadLogSteps(db, running),
-  ]));
+  const tails = await loadLogTails(db, live.filter((r) => fresh.get(r.taskId!)?.state === "running").map((r) => ({ id: r.taskId! })), { maxBytes: LIVE_TAIL_BYTES });
   const w: Writer = { db, login: ACTOR, ...(c.deps.mint ? { mint: c.deps.mint } : {}), ...(c.deps.now ? { now: c.deps.now } : {}) };
   const exec = c.deps.exec ?? realExec;
   // Repos left for the next pass: paced, refused by the guard, or GitHub refused the app there.
@@ -392,7 +388,8 @@ async function postChecks(db: Db, runs: CiRunRow[], c: PostCtx): Promise<number>
       status = "in_progress";
       // -1: posted while no step ran yet.
       bytes = t?.state === "running" ? t.logBytes : -1;
-      out = liveOutput(t, t ? tails.get(t.id)?.text ?? "" : "", t ? logSteps.get(t.id) ?? null : null);
+      const tail = t ? tails.get(t.id) : undefined;
+      out = liveOutput(t, tail?.text ?? "", tail?.step ?? null);
       if (r.posted === "in_progress") {
         const stepChanged = out.title !== r.postedTitle;
         if (!stepChanged && (bytes === r.postedBytes || c.nowMs() - Date.parse(r.postedAt ?? "") < LIVE_EVERY_MS)) continue;
