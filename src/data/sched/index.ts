@@ -5,6 +5,7 @@ import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 
 export * from "./estimates.ts";
+export * from "./scores.ts";
 
 /** An item waiting on `pod` (src/item/contract.ts WaitRefs): `ref` workspace:<repo> or build:<repo>, `detail` the wait's JSON. */
 export type IdlePodWait = { ref: string; since: string; detail: string | null };

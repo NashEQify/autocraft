@@ -275,13 +275,13 @@ export async function claimCliJob(db: Db, o: { step: string; params: Record<stri
  * approved by someone other than the automatic merge rule, `person`), its weight, and whether the task is on the merge path
  * (src/item/contract.ts onMergePath); jobs whose item has no row are left out.
  */
-export async function taskJobItems(db: Db, jobs: readonly { id: number; repo: string; number: number; task: number | null }[], autoRule: string): Promise<Map<number, { person: boolean; weight: number; mergePath: boolean }>> {
-  const out = new Map<number, { person: boolean; weight: number; mergePath: boolean }>();
+export async function taskJobItems(db: Db, jobs: readonly { id: number; repo: string; number: number; task: number | null }[], autoRule: string): Promise<Map<number, { person: boolean; weight: number; mergePath: boolean; redMain: boolean }>> {
+  const out = new Map<number, { person: boolean; weight: number; mergePath: boolean; redMain: boolean }>();
   if (!jobs.length) return out;
   const q = queryDb(db);
   const taskIds = jobs.flatMap((j) => (j.task === null ? [] : [j.task]));
   const [rows, tasks] = await db.together(() => Promise.all([
-    q.all(q.k.selectFrom("main.item_state as s").select(["s.repo", "s.number", "s.kind", "s.goal", "s.started_by", "s.approved_by", "s.weight"])
+    q.all(q.k.selectFrom("main.item_state as s").select(["s.repo", "s.number", "s.kind", "s.goal", "s.started_by", "s.approved_by", "s.weight", "s.red_main"])
       .where(kx.refIn(db, "s", jobs.map((j) => [j.repo, j.number] as const))), { label: "jobs.taskJobItems" }),
     taskIds.length ? q.all(q.k.selectFrom("main.tasks").select(["id", "kind", "scope", "pushes"]).where("id", "in", taskIds), { label: "jobs.taskJobKinds" }) : Promise.resolve([]),
   ]));
@@ -294,7 +294,7 @@ export async function taskJobItems(db: Db, jobs: readonly { id: number; repo: st
     const t = j.task === null ? undefined : byTask.get(j.task);
     const row = { kind: r.kind as ItemKind, goal: r.goal as Goal | null, approved: r.approved_by ? { login: r.approved_by } : null };
     const mergePath = !!t && onMergePath({ kind: t.kind as TaskKind, scope: t.scope as TaskScope | null, pushes: !!t.pushes }, row);
-    out.set(j.id, { person, weight: Number(r.weight ?? 0), mergePath });
+    out.set(j.id, { person, weight: Number(r.weight ?? 0), mergePath, redMain: r.red_main !== null });
   }
   return out;
 }

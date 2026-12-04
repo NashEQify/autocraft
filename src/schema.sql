@@ -1014,7 +1014,8 @@ CREATE TABLE IF NOT EXISTS remote_calls (
   consumed_at INTEGER,                -- when the caller read the end (a done reply or a failure); a done call not yet read can still be adopted
   base_stdin TEXT,                    -- the bundle's stdin as queued, once a lease rewrote it (a workspace session's resume note)
   refusals INTEGER NOT NULL DEFAULT 0, -- retries after a model's safety filter declined the call (submitCall): at most one, and none uses an attempt
-  refused_token INTEGER               -- the runner token whose model declined the call, when it was queued again for another Task Runner: not offered it again
+  refused_token INTEGER,              -- the runner token whose model declined the call, when it was queued again for another Task Runner: not offered it again
+  sched_score REAL                    -- while queued: the scheduler's score of the call's task (src/sched/score.ts), for the model-call dispatcher; NULL: not scored
 );
 CREATE INDEX IF NOT EXISTS remote_calls_state ON remote_calls(state, tier);
 CREATE INDEX IF NOT EXISTS remote_calls_ended ON remote_calls(state, ended_at);
@@ -1278,7 +1279,8 @@ CREATE TABLE IF NOT EXISTS workspaces (
   warm TEXT,                          -- layout 2: JSON WorkspaceWarm, how the current volume's target started
   warm_commit TEXT,                   -- the warm version the target was copied from; null when it started cold
   fail_kind TEXT,                     -- failed: capacity (its pod was never scheduled: no node had room or the quota was used); null for any other failure
-  toolchain TEXT NOT NULL DEFAULT 'rust-stable' -- the toolchain image the workspace was made with (src/build/toolchain-choice.ts); a repo whose toolchain changed gets a new workspace
+  toolchain TEXT NOT NULL DEFAULT 'rust-stable', -- the toolchain image the workspace was made with (src/build/toolchain-choice.ts); a repo whose toolchain changed gets a new workspace
+  sched_score REAL                    -- while requested: the scheduler's score of the workspace's task (src/sched/score.ts), for the workspace launcher; NULL: not scored
 );
 CREATE INDEX IF NOT EXISTS workspaces_env ON workspaces(env_id, state);
 
@@ -4003,4 +4005,14 @@ CREATE TABLE IF NOT EXISTS resource_estimates (
   memory_bytes INTEGER,
   computed_at TEXT NOT NULL,
   PRIMARY KEY (resource, repo, kind, stage)
+) WITHOUT ROWID;
+
+-- How often work at each merge stage of the scheduler's score (src/sched/score.ts MergeStage) ended in a merge, over the pull
+-- request tasks that ended in the last days on items merged or closed since; the hourly `estimates` job replaces every row. The
+-- score takes merged / n in place of its fixed table only with at least MIN_ODDS_SAMPLES samples.
+CREATE TABLE IF NOT EXISTS merge_odds (
+  stage TEXT PRIMARY KEY,
+  n INTEGER NOT NULL,
+  merged INTEGER NOT NULL,
+  computed_at TEXT NOT NULL
 ) WITHOUT ROWID;

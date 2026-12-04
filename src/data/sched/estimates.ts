@@ -1,7 +1,8 @@
 // Resource estimates (resource_estimates): what each stage of a task needs, per (resource, repo, kind, stage) of
 // src/task/contract.ts KIND_STAGES. The hourly `estimates` job (src/sched/estimates.ts) reads its samples here and replaces the
-// table; the scheduler's later steps read it through `loadEstimates` and `estimateOf`.
-// reads: jobs, tasks, task_runs (task), remote_calls (runners), pod_phases, workspaces, build_tasks (build), audit (control)
+// table; the scheduler's later steps read it through `loadEstimates` and `estimateOf`. Beside it, merge_odds: how often work at each
+// merge stage of the score ended in a merge (`loadMergeOdds`).
+// reads: jobs, tasks, task_runs (task), item_state (item), remote_calls (runners), pod_phases, workspaces, build_tasks (build), audit (control)
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
@@ -99,6 +100,57 @@ export async function replaceEstimates(db: Db, rows: readonly EstimateRow[], at:
       }))));
     }
   });
+}
+
+// ---- merge odds (merge_odds) --------------------------------------------------------------------------------------------------
+
+/** One row of merge_odds: of `n` pull request tasks at `stage` that ended in the window on items resolved since, `merged` merged. */
+export type MergeOddsRow = { stage: string; n: number; merged: number };
+
+const oddsCache = new WeakMap<Db, { at: number; rows: Promise<readonly MergeOddsRow[]> }>();
+
+/** The whole merge_odds table, read at most once per ESTIMATES_TTL_MS per Db (a failed read is not kept). 1 statement. */
+export function loadMergeOdds(db: Db, nowMs: number = Date.now()): Promise<readonly MergeOddsRow[]> {
+  const hit = oddsCache.get(db);
+  if (hit && nowMs - hit.at < ESTIMATES_TTL_MS) return hit.rows;
+  const q = queryDb(db);
+  const rows = q.all(q.k.selectFrom("main.merge_odds").select(["stage", "n", "merged"]))
+    .then((rs) => rs.map((r) => ({ stage: r.stage, n: Number(r.n), merged: Number(r.merged) })));
+  const entry = { at: nowMs, rows };
+  oddsCache.set(db, entry);
+  void rows.catch(() => { if (oddsCache.get(db) === entry) oddsCache.delete(db); });
+  return rows;
+}
+
+/** Drops the cached merge odds, so the next loadMergeOdds reads them again. */
+export function forgetMergeOdds(db: Db): void {
+  oddsCache.delete(db);
+}
+
+/** Replaces the whole merge_odds table with `rows`, computed at `at` (ISO), in one write. */
+export async function replaceMergeOdds(db: Db, rows: readonly MergeOddsRow[], at: string): Promise<void> {
+  const q = queryDb(db);
+  await db.write(async () => {
+    await q.run(q.k.deleteFrom("main.merge_odds"));
+    if (rows.length) await q.run(q.k.insertInto("main.merge_odds").values(rows.map((r) => ({ stage: r.stage, n: r.n, merged: r.merged, computed_at: at }))));
+  });
+}
+
+/**
+ * A pull request task that ended since the window's start on an item merged or closed by now: its kind, whether it pushes, when it
+ * was made, and when the item was approved and started (null: not, or no longer).
+ */
+export type MergeOddsSample = { kind: string; pushes: boolean; createdAt: string; approvedAt: string | null; startedAt: string | null; merged: boolean };
+
+/** The merge odds' samples (MergeOddsSample) of the tasks ended since `since`: a scan of tasks, for the hourly job. 1 statement. */
+export async function loadMergeOddsSamples(db: Db, o: { since: string }): Promise<MergeOddsSample[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.tasks as t").innerJoin("main.item_state as s", (j) => j.onRef("s.repo", "=", "t.repo").onRef("s.number", "=", "t.number"))
+    .select(["t.kind", "t.pushes", "t.created_at", "s.approved_at", "s.started_at", "s.state"])
+    .where("t.ended_at", ">=", o.since).where("s.kind", "=", "pr").where("s.state", "in", ["merged", "closed"]));
+  return rows.map((r) => ({
+    kind: r.kind, pushes: Number(r.pushes) === 1, createdAt: r.created_at, approvedAt: r.approved_at ?? null, startedAt: r.started_at ?? null, merged: r.state === "merged",
+  }));
 }
 
 /** What the estimates are computed from, as read (ids as numbers, times as stored: ISO text or ms). */

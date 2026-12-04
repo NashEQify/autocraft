@@ -133,6 +133,16 @@ export const SETTINGS = {
    * also when the wait is known to be long (a gate build task still queued).
    */
   workspaceWaitParkWhen: reg<"pool" | "pool-or-long">("workspace_wait_park_when", "text", "pool-or-long", { live: true, owner: "build", shown: false }, (r) => (r === "pool" ? "pool" : "pool-or-long")),
+  /**
+   * The scheduler's aging time τ in minutes (src/sched/score.ts): a task's score grows by its weight's worth every τ it waits, so a
+   * weight-2 task passes a fresh weight-10 one after 4 τ. Read at every scheduler pass and routing pass.
+   */
+  schedTauMinutes: reg("sched_tau_minutes", "int", 60, { live: true, owner: "core", shown: false }, (r) => intIn(r, 1, 24 * 60, 60)),
+  /**
+   * On (the default): the scheduler puts people's work (asked for, started or approved by a person) before automatic work in each
+   * band, as the claim classes did before the score; "off" lets weight and waiting time order them together. Read with τ.
+   */
+  schedStrictPeopleFirst: reg("sched_strict_people_first", "bool", true, { live: true, owner: "core", shown: false }, (r) => r !== "off"),
   /** The `now` of the core's last time-due re-check (src/runner/core-steps.ts itemStep): the next one re-checks the waits due after it. */
   coreDueAt: reg<string | null>("core_due_at", "text", null, { live: true, owner: "core", shown: false }, (r) => r ?? null),
   /** AutoCraft's own faults in item core tasks (src/runner/core-health.ts). */
