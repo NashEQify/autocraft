@@ -509,3 +509,15 @@ test("only a line that states a dependency, or a Depends on section's list, hold
   const changed = await computeLinks(db, { repo: "app", number: 1 }, at);
   assert.deepEqual(changed.map((k) => k.number), [2], "the item the text no longer names hears it");
 });
+
+test("a long run of spaces on a Depends on line is read in linear time, and trailing whitespace still holds", { timeout: 10_000 }, async () => {
+  const { holdRefs } = await import("../src/deps/text.ts");
+  const self = { repo: "app", number: 9 };
+  const numbers = (body: string) => holdRefs(body, self, ["app"]).map((k) => `${k.repo}#${k.number}`);
+  const gap = " ".repeat(60_000);
+  for (const body of [`Depends on${gap}x`, `## Depends on${gap}x`, `## Depends on:${gap}#${gap}x`, `## Depends on\n#1${gap}x`]) {
+    assert.deepEqual(numbers(body), [], body.replace(/ {2,}/g, " … "));
+  }
+  assert.deepEqual(numbers("Depends on #3 \nBlocked by: #5. \t"), ["app#3", "app#5"]);
+  assert.deepEqual(numbers("## Depends on: ## \n- #6 \n##  \n- #7"), ["app#6"], "a heading with trailing spaces opens the section, a bare one ends it");
+});
