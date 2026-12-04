@@ -43,7 +43,7 @@ import { envSettings } from "./envs.ts";
 import { KubeError, type CapacityApi, type ConfigMapApi, type ExecResult, type KPod, type KubeApi } from "./kube-api.ts";
 import { PULL_LIMIT_MS, PULL_REASONS, quantity } from "./pods.ts";
 import { repoSizing } from "./sizing.ts";
-import { COPY_MARK_FILE, decideWarm, type WarmInputs, type WarmUse } from "./warm-mount.ts";
+import { COPY_MARK_FILE, decideWarm, WARM_COPY_CONTAINER, type WarmInputs, type WarmUse } from "./warm-mount.ts";
 import { STATUS_NAMESPACE, WarmStatus, type WarmNode } from "./warm-status.ts";
 import { warmKeyOf } from "./tasks.ts";
 import { WARM_NODE_MAX_FS_PCT, workspaceEnvHash, workspaceStorageBytes } from "./workspace-layout.ts";
@@ -69,9 +69,12 @@ export type MoveIo = { db: Db; api: KubeApi; workspaceId: number };
 // The cargo subcommands whose result is their output and exit status: they write only below the target dir and CARGO_HOME,
 // which is all the moved pod carries. Flags of them that write elsewhere.
 const CARGO_READS = new Set(["check", "c", "clippy", "test", "t"]);
-const CARGO_WRITES = /^--(?:target-dir|fix|bless|out-dir|artifact-dir|allow-dirty|allow-staged)(?:=|$)/;
-// Env assignments that make tests or cargo write into the tree, or move the target.
-const TREE_ENV = /^(?:CARGO_TARGET_DIR|INSTA_UPDATE|INSTA_FORCE_PASS|UPDATE_EXPECT|TRYBUILD|TRYCMD|EXPECTORATE|GOLDIE_UPDATE|BLESS|SNAPSHOTS|UPDATE_SNAPSHOTS?)=/;
+const CARGO_WRITES = /^--(?:target-dir|fix|bless|out-dir|artifact-dir|allow-dirty|allow-staged|config)(?:=|$)/;
+// The env assignments a moved command may make: logging, output style, test threads and compiler flags. Any other one may
+// move the target, bless snapshots into the tree or swap the compiler, so it waits.
+const SAFE_ENV = /^(?:RUST_LOG|RUST_BACKTRACE|RUST_LIB_BACKTRACE|RUST_TEST_THREADS|RUST_TEST_NOCAPTURE|RUST_MIN_STACK|RUSTFLAGS|RUSTDOCFLAGS|CARGO_TERM_[A-Z_]+|CARGO_INCREMENTAL|CARGO_BUILD_JOBS|NEXTEST_[A-Z_]+|TERM|NO_COLOR|CLICOLOR(?:_FORCE)?|COLUMNS|LANG|LC_[A-Z]+|TZ|CI)=/;
+// Compiler flags that write files of their own.
+const FLAGS_WRITE = /emit|out-dir|incremental|(?:^|\s)-o/;
 // Commands that may stand around a cargo one and only read (output filters and the like). sort, uniq and sed have their own
 // checks; tee, xargs and find never move. git is not here: the moved pod's repository is a one-commit snapshot, so log,
 // status and diff would print something else there.
@@ -81,7 +84,8 @@ const DURATION = /^\d+(?:\.\d+)?[smhd]?$/;
 const NESTED = "it redirects output or runs a nested command, which may write into the tree";
 const UNCLEAR = "its quoting is not clear enough to tell what it runs";
 
-type Word = { word: string; raw: string };
+/** `exp`: the shell expands the word after this check (`$`, a brace list or a glob outside single quotes). */
+type Word = { word: string; raw: string; exp: boolean };
 type Tok = Word | { op: string; fd?: string };
 const isOp = (t: Tok | undefined): t is { op: string; fd?: string } => !!t && "op" in t;
 
@@ -93,14 +97,21 @@ function shellTokens(s: string): Tok[] | string {
   const out: Tok[] = [];
   let word: string | null = null;
   let raw = "";
+  let bare = "";
+  let exp = false;
   const flush = () => {
-    if (word !== null) out.push({ word, raw });
+    if (word !== null) out.push({ word, raw, exp: exp || /\{[^{}]*(?:,|\.\.)[^{}]*\}|[*?[]/.test(bare) });
     word = null;
     raw = "";
+    bare = "";
+    exp = false;
   };
-  const add = (v: string, r: string) => {
+  /** `how`: bare text (expanded: `$`, braces, globs), double-quoted (`$` expanded) or literal. */
+  const add = (v: string, r: string, how: "bare" | "double" | "literal") => {
     word = (word ?? "") + v;
     raw += r;
+    if (how === "bare") bare += v;
+    if (how !== "literal" && v.includes("$")) exp = true;
   };
   let i = 0;
   while (i < s.length) {
@@ -117,12 +128,12 @@ function shellTokens(s: string): Tok[] | string {
       while (i < s.length && s[i] !== "\n") i++;
     } else if (c === "\\") {
       if (i + 1 >= s.length) return UNCLEAR;
-      if (s[i + 1] !== "\n") add(s[i + 1]!, s.slice(i, i + 2));
+      if (s[i + 1] !== "\n") add(s[i + 1]!, s.slice(i, i + 2), "literal");
       i += 2;
     } else if (c === "'") {
       const j = s.indexOf("'", i + 1);
       if (j < 0) return UNCLEAR;
-      add(s.slice(i + 1, j), s.slice(i, j + 1));
+      add(s.slice(i + 1, j), s.slice(i, j + 1), "literal");
       i = j + 1;
     } else if (c === '"') {
       let j = i + 1;
@@ -140,7 +151,7 @@ function shellTokens(s: string): Tok[] | string {
         v += d;
         j++;
       }
-      add(v, s.slice(i, j + 1));
+      add(v, s.slice(i, j + 1), "double");
       i = j + 1;
     } else if (c === "`" || (c === "$" && s[i + 1] === "(")) {
       return NESTED;
@@ -156,7 +167,7 @@ function shellTokens(s: string): Tok[] | string {
         if (r[2] === ">&" || r[2] === "<&") {
           const t = /^(?:\d+|-)(?![^\s;&|()<>])/.exec(s.slice(i));
           if (t) {
-            out.push({ word: t[0], raw: t[0] });
+            out.push({ word: t[0], raw: t[0], exp: false });
             i += t[0].length;
           }
         }
@@ -168,7 +179,7 @@ function shellTokens(s: string): Tok[] | string {
         out.push({ op: o[0] });
         i += o[0].length;
       } else {
-        add(c, c);
+        add(c, c, "bare");
         i++;
       }
     }
@@ -225,12 +236,50 @@ function sedWhy(words: string[]): string | null {
   return bad === undefined && scripts.length ? null : "its sed script may write files or run commands";
 }
 
+/** Null when sort's options are ones that only order its output (GNU sort takes abbreviated long options, so no prefixes), else why not. */
+function sortWhy(words: string[]): string | null {
+  for (let i = 1; i < words.length; i++) {
+    const w = words[i]!;
+    if (w === "--") break;
+    if (!w.startsWith("-") || w === "-") continue;
+    if (/^--(?:numeric-sort|reverse|unique|human-numeric-sort|version-sort|ignore-case|ignore-leading-blanks|stable|(?:key|field-separator)=.*)$/.test(w)) continue;
+    if (w === "--key" || w === "--field-separator") {
+      i++;
+      continue;
+    }
+    const m = /^-[nruhVfbs]*(?:([kt])(.*))?$/.exec(w);
+    if (!m) return `sort ${w} is not understood`;
+    if (m[1] && !m[2]) i++;
+  }
+  return null;
+}
+
+/** Null when uniq writes no output file (at most one file named), else why not. */
+function uniqWhy(words: string[]): string | null {
+  let files = 0;
+  for (let i = 1; i < words.length; i++) {
+    const w = words[i]!;
+    if (w === "--") {
+      files += words.length - i - 1;
+      break;
+    }
+    if (["-f", "-s", "-w"].includes(w)) i++;
+    else if (!w.startsWith("-") || w === "-") files++;
+  }
+  return files > 1 ? "uniq with an output file writes it" : null;
+}
+
 /** How a command's words go: "cargo" for a cargo command that moves, null for one that only reads, else why it may write. */
 function commandWhy(ws: Word[]): "cargo" | null | string {
   let k = 0;
   // Transparent wrappers in front of the command, and env assignments before and between them.
   for (;;) {
-    for (; k < ws.length && ASSIGN.test(ws[k]!.raw); k++) if (TREE_ENV.test(ws[k]!.word)) return `${ws[k]!.word.split("=")[0]} may write outside the target`;
+    for (; k < ws.length && ASSIGN.test(ws[k]!.raw); k++) {
+      const a = ws[k]!;
+      const name = a.word.split("=")[0]!;
+      if (!SAFE_ENV.test(a.word)) return `${name} may change what the command writes or runs`;
+      if (/^RUST(?:DOC)?FLAGS$/.test(name) && (a.exp || FLAGS_WRITE.test(a.word.slice(name.length + 1)))) return `${name} may make the compiler write elsewhere`;
+    }
     const w = ws[k]?.word;
     const next = () => ws[k]?.word;
     if (w === "env") {
@@ -261,21 +310,20 @@ function commandWhy(ws: Word[]): "cargo" | null | string {
       k++;
     } else break;
   }
+  // A wrapper's arguments, and those of the commands checked below, are checked as written: one the shell expands later
+  // (`$X`, `{--a,--b}`, a glob) could become any flag. Read-only commands may print expansions (`echo exit=$?`).
+  const wrapExp = ws.slice(0, k).find((x) => x.exp && !ASSIGN.test(x.raw));
+  if (wrapExp) return `\`${wrapExp.raw}\` expands after this check`;
   const rest = ws.slice(k).map((x) => x.word);
   const cmd = rest[0];
   if (cmd === undefined || HARMLESS.has(cmd)) return cmd === "rg" && rest.some((x) => x.startsWith("--pre")) ? "rg --pre runs a command" : null;
   const shown = rest.join(" ");
   const short = shown.length > 60 ? `${shown.slice(0, 57)}...` : shown;
   const own = (why: string | null): string | null => (why ? `\`${short}\`: ${why}` : null);
-  if (cmd === "sort") return own(rest.slice(1).some((x) => x.startsWith("--output") || /^-[a-zA-Z]*o/.test(x)) ? "sort -o writes a file" : null);
-  if (cmd === "uniq") {
-    let files = 0;
-    for (let i = 1; i < rest.length; i++) {
-      if (["-f", "-s", "-w"].includes(rest[i]!)) i++;
-      else if (!rest[i]!.startsWith("-") || rest[i] === "-") files++;
-    }
-    return own(files > 1 ? "uniq with an output file writes it" : null);
-  }
+  const expands = ws.slice(k).find((x) => x.exp);
+  if (expands && ["sort", "uniq", "sed", "cargo"].includes(cmd)) return own(`${expands.raw} expands after this check`);
+  if (cmd === "sort") return own(sortWhy(rest));
+  if (cmd === "uniq") return own(uniqWhy(rest));
   if (cmd === "sed") return own(sedWhy(rest));
   if (cmd !== "cargo") return `\`${short}\` may write into the tree`;
   return own(cargoWhy(rest)) ?? "cargo";
@@ -323,6 +371,8 @@ echo "submodules $(git ls-files -s 2>/dev/null | grep -c '^160000')"`;
 
 /** CARGO_HOME of layout 2 (/cache/cargo) as seen through the volume's root, in the workspace pod and in a moved one. */
 const VOLUME_CARGO_HOME = "cache/cargo";
+/** In a moved pod's volume while an unpack runs: a cut-off one may leave a crate file short or a git database without all its objects. */
+const MOVED_PARTIAL = ".ws/cargo-partial";
 
 /**
  * In the workspace pod (`$1` the volume's root, the rest paths below it to add; stdin the lines HAVE_SH printed): the working
@@ -361,14 +411,15 @@ while read -r k a b; do
        fi
      done ;;
   esac
-done <"$want" >"$got"
+done <"$want" | sort -u >"$got"
 if [ -s "$got" ]; then tar -c -f - -T "$got"; fi`;
 
 /**
- * In the moved pod (`$1` its CARGO_HOME; stdin lockWants' lines): the lines whose crate file (`c`) or git commit (`g`) that
- * CARGO_HOME lacks. A git that cannot answer counts as lacking.
+ * In the moved pod (`$1` its CARGO_HOME, `$2` MOVED_PARTIAL; stdin lockWants' lines): the lines whose crate file (`c`) or git
+ * commit (`g`) that CARGO_HOME lacks. A git that cannot answer counts as lacking, and so does everything after a cut-off unpack.
  */
 export const HAVE_SH = `h=$1
+if [ -e "$2" ]; then cat; exit 0; fi
 while read -r k a b; do
   case $k in
   c) for f in "$h"/registry/cache/*/"$a"; do if [ -s "$f" ]; then continue 2; fi; done; echo "c $a $b" ;;
@@ -405,7 +456,7 @@ export function lockWants(lock: string): string[] {
 
 /**
  * In the moved pod (`$1` the volume's root): empties what an interrupted copy left (the target stays), unpacks the stream with
- * every file's mtime new, and makes the tree a git repository of one commit, so build scripts and tests that call git work
+ * every file's mtime new (MOVED_PARTIAL marks the unpack until it ends well, so a retry sends every crate again), and makes the tree a git repository of one commit, so build scripts and tests that call git work
  * (best effort: a failure there leaves the tree as it is).
  */
 export const RECEIVE_SH = `set -e
@@ -413,7 +464,9 @@ cd "$1"
 mkdir -p src ext .ws/tmp
 find src/ -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +
 find ext -mindepth 2 -maxdepth 2 -exec rm -rf {} +
+: >${MOVED_PARTIAL}
 tar -x -i -m -f - --no-same-owner --no-same-permissions --keep-directory-symlink
+rm -f ${MOVED_PARTIAL}
 cd src/
 { git init -q && echo /target >>.git/info/exclude && git add -A && git -c user.name=workspace -c user.email=workspace@localhost -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm snapshot; } >/dev/null 2>&1 || true`;
 
@@ -905,7 +958,7 @@ async function followMoved(io: MoveIo, at: Place, n: number, m: Move, moved: KPo
     if (m.stopped) return "done";
     m.why = `moving the build to ${node}: copying the working tree there`;
     const stdinFile = buildCallOf(moved)?.stdinFile ?? null;
-    const err = await sendTree(io, at.ns, name, stdinFile, await cargoWanted(io, at.ns, name));
+    const err = await sendTree(io, at.ns, name, stdinFile, await cargoWanted(io, at.ns, moved));
     if (err) {
       // The pod waits for the tree; three failed copies end it, and the call fails as its pod gone before it ran.
       if (++st.treeFailures >= 3) {
@@ -938,18 +991,32 @@ async function deleteCallPods(io: MoveIo, ns: string, n: number): Promise<void> 
   for (const p of await io.api.listPods(ns, buildSelector(io.workspaceId, n)).catch(() => [] as KPod[])) await io.api.deletePod(ns, p.metadata.name, { graceSec: 1 }).catch(() => {});
 }
 
+/** The Cargo.lock sha256 a moved pod's warm version was built from, as its warm-copy container checks it, or null when it differs from the tree's. */
+function sameLockOf(p: KPod): string | null {
+  const env = (p.spec?.initContainers as { name?: string; env?: { name: string; value?: string }[] }[] | undefined)?.find((c) => c.name === WARM_COPY_CONTAINER)?.env ?? [];
+  const v = (n: string) => env.find((e) => e.name === n)?.value;
+  return v("AUTOCRAFT_WARM_SAME_LOCK") === "1" ? v("AUTOCRAFT_WARM_CARGO_LOCK") ?? null : null;
+}
+
 /**
- * HAVE_SH's lines for moved pod `pod`: the crates and git commits the working tree's Cargo.lock needs that the pod's CARGO_HOME
- * (its node's warm version) lacks, so the tree's copy brings them. Throws when a read fails.
+ * HAVE_SH's lines for moved pod `moved`: the crates and git commits the working tree's Cargo.lock needs that the pod's
+ * CARGO_HOME (its node's warm version) lacks, so the tree's copy brings them. None when the version was built from the tree's
+ * Cargo.lock as it is now. Throws when a read fails.
  */
-async function cargoWanted(io: MoveIo, ns: string, pod: string): Promise<Buffer> {
+async function cargoWanted(io: MoveIo, ns: string, moved: KPod): Promise<Buffer> {
+  const same = sameLockOf(moved);
+  if (same && (await treeState(io))?.lock === same) return Buffer.alloc(0);
+  const pod = moved.metadata.name;
   const r = await execInWorkspace(io.db, io.api, io.workspaceId, ["sh", "-c", 'cat "$1" 2>/dev/null; exit 0', "lock", "/work/src/Cargo.lock"], { maxOut: 32 * 1024 * 1024, timeoutMs: 60_000 });
   if (r.exitCode !== 0 || r.truncated) throw new Error(`the working tree's Cargo.lock could not be read (${r.error ?? (r.truncated ? "too large" : `exit ${r.exitCode}`)})`);
   const wants = lockWants(r.stdout.toString("utf8"));
   if (!wants.length) return Buffer.alloc(0);
-  const have = await execMoved(io, ns, pod, ["sh", "-c", HAVE_SH, "have", `/work/${VOLUME_CARGO_HOME}`], { stdin: Buffer.from(`${wants.join("\n")}\n`), maxOut: 16 * 1024 * 1024, timeoutMs: 120_000 });
+  const have = await execMoved(io, ns, pod, ["sh", "-c", HAVE_SH, "have", `/work/${VOLUME_CARGO_HOME}`, `/work/${MOVED_PARTIAL}`], { stdin: Buffer.from(`${wants.join("\n")}\n`), maxOut: 16 * 1024 * 1024, timeoutMs: 120_000 });
   if (have.exitCode !== 0 || have.truncated) throw new Error(`the moved pod's crates could not be listed (${have.error ?? (have.truncated ? "too many" : `exit ${have.exitCode}`)})`);
-  return have.stdout;
+  // Only lines it was asked about go on to the workspace's snapshot.
+  const asked = new Set(wants);
+  const lacking = have.stdout.toString("utf8").split("\n").filter((l) => asked.has(l));
+  return Buffer.from(lacking.length ? `${lacking.join("\n")}\n` : "");
 }
 
 /** Streams the workspace's tree, and `cargo` (HAVE_SH's lines) from its CARGO_HOME, into moved pod `pod`; null when both ends finished well, else why not. */

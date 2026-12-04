@@ -19,6 +19,8 @@ test("commands that only read the tree move; anything that may write into it, or
     "cd crates/a && RUST_BACKTRACE=1 cargo test -- --nocapture",
     "cat Cargo.toml; ls crates; cargo check 2>/dev/null; sed -n '1,40p' src/lib.rs | sort | uniq -c",
     "command cargo test",
+    "cargo test 2>&1; echo exit=$? ${PIPESTATUS[0]}",
+    "RUSTFLAGS='-D warnings' cargo check | sort -k2,2n -t: | uniq -c",
   ];
   for (const c of moves) assert.equal(movableWhy(c), null, c);
   const waits: [string, RegExp][] = [
@@ -40,6 +42,19 @@ test("commands that only read the tree move; anything that may write into it, or
     ["(cd a && cargo test)", /quoting/],
     ["cargo build", /not a check/],
     ["grep -r foo src", /no cargo/],
+    ["cargo test | sort --out=x", /sort --out=x is not understood/],
+    ["cargo test | sort --compress-program=sh", /not understood/],
+    ["cargo check {--target-dir=src/t,-q}", /expands/],
+    ["cargo check $X", /expands/],
+    ["X=--target-dir=src/t; cargo check", /X may change/],
+    ["cargo test -- {--bless,}", /expands/],
+    ["sed -n $p src/lib.rs; cargo test", /expands/],
+    ["timeout -s $S 5 cargo test", /expands/],
+    ["cargo test | uniq -- in -out", /output file/],
+    ["PATH=/tmp/x:$PATH cargo test", /PATH may change/],
+    ["RUSTC_WRAPPER=sccache cargo check", /RUSTC_WRAPPER/],
+    ["RUSTFLAGS='--emit=asm' cargo check", /RUSTFLAGS/],
+    ["cargo check --config 'build.target-dir=\"t\"'", /--config/],
   ];
   for (const [c, why] of waits) assert.match(movableWhy(c) ?? "moves", why, c);
 });
