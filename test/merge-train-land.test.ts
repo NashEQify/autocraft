@@ -171,6 +171,41 @@ test("a green upper car fast-forwards the default branch to its tip and lands ev
   await w.db.close();
 });
 
+test("with the merge check on, the landing posts success on the tip before the push, and a check that cannot be posted pushes nothing", async () => {
+  for (const fails of [false, true]) {
+    const w = await world();
+    const { m0, c2, cars, waiting, heads } = await twoCars(w);
+    await w.db.prepare("INSERT INTO settings (key, value) VALUES ('merge_check:app', 'on')").run();
+    const posted: { head?: string; status?: string; conclusion?: string; mainThen: string }[] = [];
+    const exec: Exec = async (cmd, args, opts) => {
+      if (cmd === "gh" && args.some((a) => a.includes("/check-runs"))) {
+        const body = JSON.parse(opts?.input ?? "{}") as { head_sha?: string; status?: string; conclusion?: string };
+        posted.push({ head: body.head_sha, status: body.status, conclusion: body.conclusion, mainThen: await w.remoteMain() });
+        return fails ? { code: 1, stdout: "", stderr: "HTTP 502: Bad Gateway" } : { code: 0, stdout: JSON.stringify({ id: 70 + posted.length }), stderr: "" };
+      }
+      return w.exec(cmd, args, opts);
+    };
+    const { ci } = fakeCi();
+    const events: MergeEvent[] = [];
+    const ctx = ctxOf(w, waiting, heads, ci, events);
+    const train = await loadTrain(w.db, REPO);
+    await land({ ...ctx, deps: { ...ctx.deps, exec, writer: { mint: async () => "installation-token" } } }, train, planLanding(train, new Set([cars[1]!.id]), m0));
+    assert.equal(posted[0]?.head, c2, "the check goes up on exactly the tip that lands");
+    assert.equal(posted[0]?.mainThen, m0, "before the default branch moved");
+    if (!fails) {
+      assert.equal(posted[0]?.conclusion, "success");
+      assert.equal(await w.remoteMain(), c2);
+    } else {
+      assert.equal(await w.remoteMain(), m0, "no push without the check");
+      assert.deepEqual(await merged(w.db), []);
+      const refused = events.filter((e) => e.kind === "refused");
+      assert.deepEqual(refused.map((e) => e.item.number).sort(), [1, 2]);
+      assert.ok(refused.every((e) => e.canClear), "a GitHub error is tried again by the next pass, not asked of a person");
+    }
+    await w.db.close();
+  }
+});
+
 test("the fast-forward refuses when the default branch moved since the plan, and nothing is recorded as merged", async () => {
   const w = await world();
   const { m0, cars, waiting, heads } = await twoCars(w);
