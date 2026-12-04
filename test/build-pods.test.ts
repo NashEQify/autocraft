@@ -13,7 +13,7 @@ import { authenticate, createEnv, kubeReport } from "../src/build/envs.ts";
 import type { CapacityApi, ExecResult, KNode, KPod, KPvc, KResourceQuota, KubeApi } from "../src/build/kube-api.ts";
 import { launcherPass, LauncherState, MAX_RESTARTS } from "../src/build/launcher.ts";
 import { computeChecks } from "../src/health-checks.ts";
-import { DEFAULT_SETTINGS, groupsOf, PENDING_LIMIT_MS, PREFER_WORKERS, preferWorkers, kubeCapabilities, parseSettings, quantity, stepPod, type Prepared } from "../src/build/pods.ts";
+import { BUILD_CLASSES, DEFAULT_SETTINGS, groupsOf, PENDING_LIMIT_MS, PREFER_WORKERS, preferWorkers, kubeCapabilities, parseSettings, quantity, stepPod, type Prepared } from "../src/build/pods.ts";
 import { claim, createTask, getTask } from "../src/build/tasks.ts";
 import { queueWarm, WARM_PRODUCER_REV } from "../src/build/warm-queue.ts";
 import { createWorkspace } from "../src/build/workspaces.ts";
@@ -131,6 +131,7 @@ test("a task runs through its pods and its results come from pod status", async 
   assert.deepEqual(spec.nodeSelector, { "kubernetes.io/arch": "amd64" });
   assert.equal(spec.tolerations, undefined);
   assert.equal(spec.securityContext.runAsNonRoot, true);
+  assert.equal(spec.priorityClassName, BUILD_CLASSES.merge, "a task on the merge path's priority starts in the merge class");
   assert.ok(spec.activeDeadlineSeconds > 0);
   assert.ok(spec.volumes.every((v: Record<string, unknown>) => v.persistentVolumeClaim || v.emptyDir), "only the task's volume and emptyDirs");
   const c = spec.containers[0];
@@ -158,6 +159,7 @@ test("a task runs through its pods and its results come from pod status", async 
   assert.equal(await authenticate(db, key), null, "the task pod's key dies before repository code runs");
   const source = kube.only(id);
   assert.equal(source.metadata.labels!["craft.build/network"], "fetch");
+  assert.equal(source.spec.priorityClassName, BUILD_CLASSES.continue, "a stage after the task pod continues its started run");
   assert.equal(envOf(source.spec.containers[0]).AUTOCRAFT_POD_KEY, undefined);
 
   kube.end(source, { source: { exitCode: 0, message: JSON.stringify({ ok: true, env: { GATE_FLAG: "1" }, mounts: [], packages: [], checkouts: [] }) } });

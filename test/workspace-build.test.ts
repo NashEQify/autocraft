@@ -16,7 +16,7 @@ import { KubeError, type ExecOptions, type ExecResult, type KPod, type KubeApi }
 import { quantity } from "../src/build/pods.ts";
 import { WS_POD_PATH } from "../src/build/workspace.ts";
 import { heavyCpuM } from "../src/build/workspace-cpu.ts";
-import { BUILD_CONTAINER, MOVED_LABEL, workspacePodSpec } from "../src/build/workspace-pods.ts";
+import { BUILD_CONTAINER, MOVED_LABEL, SESSION_BUILD_CLASS, workspacePodSpec } from "../src/build/workspace-pods.ts";
 import { workspaceEnvHash } from "../src/build/workspace-layout.ts";
 import { moveTiming } from "../src/build/workspace-move.ts";
 import { warmKeyOfRepo } from "../src/data/build/warm-key.ts";
@@ -164,12 +164,13 @@ test("a heavy command runs in a build pod on the workspace's volume, waits for r
   assert.equal(kube.created.length, 1);
   const pod = kube.created[0]!;
   const ws1 = workspacePodSpec({ s, envId: "pods", id: ws, appImage: "autocraft:test", toolchainImage: "toolchain:test", toolchain: "rust-stable", limits: { deadlineSec: 3600 } });
-  // The workspace's isolation: no token, no service links, its network class, uid and priority, the same volume and paths.
+  // The workspace's isolation: no token, no service links, its network class and uid, the same volume and paths; a session build class of its own.
   assert.equal(pod.spec.automountServiceAccountToken, false);
   assert.equal(pod.spec.enableServiceLinks, false);
   assert.equal(pod.metadata.labels["craft.build/network"], ws1.metadata.labels["craft.build/network"]);
   assert.deepEqual(pod.spec.securityContext, ws1.spec.securityContext);
-  assert.equal(pod.spec.priorityClassName, ws1.spec.priorityClassName);
+  assert.equal(pod.spec.priorityClassName, SESSION_BUILD_CLASS);
+  assert.notEqual(pod.spec.priorityClassName, ws1.spec.priorityClassName);
   assert.deepEqual(pod.spec.volumes.find((v: any) => v.name === "work"), { name: "work", persistentVolumeClaim: { claimName: "ws-1" } });
   const c = pod.spec.containers[0];
   assert.deepEqual(c.volumeMounts.map((m: any) => m.mountPath), ws1.spec.containers[0]!.volumeMounts.map((m: any) => m.mountPath));

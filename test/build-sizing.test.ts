@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
-import { groupsOf, parseSettings, planCpu, preferWorkers, quantity, shrunkCpu, stepContainer, stepCpu, stepCpuOf, stepPod, taskRequest, type Prepared } from "../src/build/pods.ts";
+import { BUILD_CLASSES, groupsOf, parseSettings, planCpu, preferWorkers, quantity, shrunkCpu, stepContainer, stepCpu, stepCpuOf, stepPod, taskRequest, type Prepared } from "../src/build/pods.ts";
 import { createEnv } from "../src/build/envs.ts";
 import { raiseAfterOom, repoMemory, repoSizing, repoWarmTarget, setWarmTarget } from "../src/build/sizing.ts";
 import { warmKeyOf } from "../src/build/tasks.ts";
@@ -31,7 +31,7 @@ test("OOM kills raise a repo's step memory up to maxPodMemory; its step pod runs
   const prepared: Prepared = { env: {}, mounts: [], packages: [], checkouts: [] };
   const ctx = { s, envId: "pods", taskId: 1, stage: 2, name: "p", pvc: "v", deadlineSec: 600, memory: last.memory, node: "node-a" };
   const pod = stepPod(ctx, "rust-stable:test", "autocraft:test", plan, groupsOf(plan)[0]!, prepared, false, "app") as { spec: Record<string, any> };
-  assert.equal(pod.spec.priorityClassName, s.priorityClassName);
+  assert.equal(pod.spec.priorityClassName, BUILD_CLASSES.continue);
   assert.deepEqual(pod.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].values, ["node-a"]);
   const step = pod.spec.containers[0];
   assert.equal(quantity(step.resources.limits.memory), last.memory.limitBytes);

@@ -1082,7 +1082,7 @@ export type KubeSettings = {
   capacity: "cluster" | "fixed";
   /** CPU and memory per node that capacity leaves free for others. */
   nodeReserveCpu: string; nodeReserveMemory: string;
-  /** The priority class of every build pod; null: the cluster's default. */
+  /** An operator's priority class for every build pod; null: each pod's own class (src/build/pods.ts buildPriorityClass). */
   priorityClassName: string | null;
   /** Size and storage class of the task's volume. */
   storage: string; storageClass: string;

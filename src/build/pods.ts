@@ -26,7 +26,7 @@ import { TOOLCHAIN_ID_CONTAINER } from "../warm/toolchain.ts";
 export const DEFAULT_SETTINGS: KubeSettings = {
   namespace: "craft-builds", image: null, toolchainImages: {}, workerUrl: "http://autocraft-worker-api.craft.svc:8981",
   cpuRequest: "4", cpuLimit: "16", memoryRequest: "4Gi", memoryLimit: "8Gi", ephemeralRequest: "4Gi", ephemeralLimit: "16Gi",
-  maxPodMemory: "64Gi", capacity: "cluster", nodeReserveCpu: "0", nodeReserveMemory: "0", priorityClassName: "craft-build-task",
+  maxPodMemory: "64Gi", capacity: "cluster", nodeReserveCpu: "0", nodeReserveMemory: "0", priorityClassName: null,
   storage: "40Gi", storageClass: "local-path", deadlineSec: 3 * 3600, maxStepSec: 7200, testTargetSec: 120, testCpuMax: 8, runtimeClassName: null, arch: "x86_64",
   workspaceSlots: 12, workspaceCpuRequest: "2", workspaceCpuLimit: "16", workspaceMemoryRequest: "12Gi", workspaceMemoryLimit: "40Gi",
   workspaceEphemeralRequest: "4Gi", workspaceEphemeralLimit: "16Gi", workspaceStorage: "40Gi", sccacheUrl: null,
@@ -299,7 +299,26 @@ export function parsePrepared(message: string | undefined): { ok: true; prepared
  * bound there); the task pod prefers it (nodeAffinity). `cpuCap`: millicores no step container requests more than (a pod that
  * shrank its request because its node had no room for more).
  */
-export type PodCtx = { s: KubeSettings; envId: string; taskId: number; stage: number; name: string; pvc: string; deadlineSec: number; memory?: StepMemory | null; cpu?: StepCpu; node?: string | null; cpuCap?: number };
+export type PodCtx = { s: KubeSettings; envId: string; taskId: number; stage: number; name: string; pvc: string; deadlineSec: number; memory?: StepMemory | null; cpu?: StepCpu; node?: string | null; cpuCap?: number; lane?: BuildLane };
+
+/** The PriorityClasses of build pods (buildPriorityClass). Workspaces and their session build pods have their own (workspace-pods.ts). */
+export const BUILD_CLASSES = { continue: "craft-build-continue", merge: "craft-merge", build: "craft-build" } as const;
+/**
+ * `merge`: a task on the merge path (priority 0 or above: gate, merge, AutoCraft CI, red main fix) or for an urgent item;
+ * `build`: the rest (PR builds, warm producers, nightly).
+ */
+export type BuildLane = "merge" | "build";
+/** The lane of a task: `priority` is its claim priority (src/build/choose.ts), `urgent` whether its item is started work of urgent weight. */
+export const laneOf = (priority: number, urgent: boolean): BuildLane => (priority >= 0 || urgent ? "merge" : "build");
+
+/**
+ * A build pod's PriorityClass: the environment's `priorityClassName` when an operator set one; otherwise a stage after the task
+ * pod's (its volume is bound to a node, so a started run finishes before new runs start) gets the continue class, and the task
+ * pod its lane's.
+ */
+export function buildPriorityClass(s: KubeSettings, stage: number, lane: BuildLane = "build"): string {
+  return s.priorityClassName ?? (stage > STAGE_TASK ? BUILD_CLASSES.continue : BUILD_CLASSES[lane]);
+}
 
 /**
  * Each step copies the pristine tree into its own /src (the container runtime's "writes are dropped after the step") and runs
@@ -641,11 +660,12 @@ export const HEAVY_LABEL = { "craft.build/heavy": "true" } as const;
  */
 export const CONTROL_PLANE_LABEL = "node-role.kubernetes.io/control-plane";
 /**
- * Control-plane nodes run etcd, which heavy pods stall: pods the scheduler places prefer workers, and a control-plane
- * node takes one only when no worker has room. Merge this into a pod's affinity with `preferWorkers`.
+ * Control-plane nodes run etcd: pods the scheduler places lean towards workers, a light preference that the scheduler's
+ * resource scoring and a pod's other preferences outweigh, so the control-plane nodes' cores are used too (k3s keeps its own
+ * reserve there). Merge this into a pod's affinity with `preferWorkers`.
  */
 export const PREFER_WORKERS = {
-  weight: 100,
+  weight: 10,
   preference: { matchExpressions: [{ key: CONTROL_PLANE_LABEL, operator: "DoesNotExist" }] },
 };
 
@@ -688,7 +708,7 @@ function pod(c: PodCtx, network: "api" | TaskStep["network"], volumes: object[],
       terminationGracePeriodSeconds: 5,
       nodeSelector: { "kubernetes.io/arch": ARCH_LABEL[c.s.arch] },
       affinity: preferWorkers(c.node ? nodeAffinity(c.stage, c.node) : c.stage === STAGE_TASK ? AWAY_FROM_HEAVY : {}),
-      ...(c.s.priorityClassName ? { priorityClassName: c.s.priorityClassName } : {}),
+      priorityClassName: buildPriorityClass(c.s, c.stage, c.lane),
       ...(c.s.runtimeClassName ? { runtimeClassName: c.s.runtimeClassName } : {}),
       securityContext: { runAsNonRoot: true, runAsUser: POD_UID, runAsGroup: POD_UID, fsGroup: POD_UID, seccompProfile: { type: "RuntimeDefault" } },
       volumes: [{ name: "work", persistentVolumeClaim: { claimName: c.pvc } }, ...volumes],
