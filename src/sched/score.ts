@@ -3,32 +3,39 @@
 // with aging). Pure: src/sched/score-read.ts reads the context, src/sched/pass.ts scores the waiting requests and stores the
 // result, and the Task Runner routing (src/runner/core-route.ts claimOrder) sorts by it in memory.
 //
-//   score = band × BAND_SPAN + W × A / C
+//   score = band × BAND_SPAN + tier × TIER_SPAN + W × A / C
 //
 //   band  2: a red-main PR's task or a red merge car's fix; 1: the merge path (onMergePath); 0: the rest. A band always beats the
 //         ones below it: the in-band part is kept under BAND_SPAN.
+//   tier  the item's weight tier (weightTierOf): 2 urgent, 1 high, 0 the rest. In a band an urgent item's task always goes before a
+//         high one's, and that before the rest, however long the lighter one waited (the model-call queue's rule, agents/call.ts
+//         sortQueue): W × A / C is kept under TIER_SPAN.
 //   W     item weight × p_merge(merge stage) × U, where p_merge is how likely work at that stage ends in a merge (the fixed P_MERGE
 //         table, replaced per stage by the last days' history once it has MIN_ODDS_SAMPLES samples) and U the item's urgency from
 //         its priority rating (P2 or unrated: 1).
-//   A     1 + waited ÷ τ, τ from the `sched_tau_minutes` setting, waited from the task's creation: a weight-2 task passes a fresh
-//         weight-10 one of the same stage and cost after (10/2 − 1)·τ.
+//   A     1 + waited ÷ τ, τ from the `sched_tau_minutes` setting, waited from the task's creation: in a tier, a weight-2 task
+//         passes a fresh weight-6 one of the same stage and cost after (6/2 − 1)·τ.
 //   C     the remaining cost to merge as a dominant share: for each resource, the p50 time of the task's remaining stages
 //         (resource_estimates, src/data/sched estimateOf) over the units it has now, in minutes; the largest share, at least C_FLOOR.
 //         A kept workspace volume drops the seeding stage; the item's size rating scales its session and model calls.
 //
-// With `sched_strict_people_first` on, a person's task adds STRICT_SPLIT inside its band and the rest of the in-band part stays
-// under it: people's work before automatic work in each band, as the claim classes did. A score orders only the next free unit:
+// With `sched_strict_people_first` on, a person's task adds STRICT_SPLIT inside its band, above the tiers: people's work before
+// automatic work in each band, as the claim classes did. A score orders only the next free unit:
 // nothing running is pre-empted.
 import { estimateOf, type EstimateTable } from "../data/sched/index.ts";
-import { AUTO_RULE, onMergePath, type ItemRow } from "../item/contract.ts";
+import { AUTO_RULE, onMergePath, WEIGHT_WORDS, type ItemRow } from "../item/contract.ts";
 import { DEFAULT_BAND } from "../rank/level.ts";
 import { SIZES, type Size } from "../rank/score.ts";
 import { KIND_STAGES, type KindStage, type StageResource, type Task, type TaskKind } from "../task/contract.ts";
 
 /** What one band spans: the in-band part stays below it. */
 export const BAND_SPAN = 1e6;
-/** With strict people-first on, a person's task adds this inside its band, and the rest of the in-band part stays below it. */
+/** With strict people-first on, a person's task adds this inside its band, above every tier. */
 export const STRICT_SPLIT = BAND_SPAN / 2;
+/** What one weight tier spans inside a band (tiers 0 to 2 stay below STRICT_SPLIT, which is a multiple of it). */
+export const TIER_SPAN = BAND_SPAN / 10;
+/** The weight tier of an item weight: 2 urgent, 1 high, 0 the rest (remote/level.ts weightTier, by weight). */
+export const weightTierOf = (weight: number): number => (weight >= WEIGHT_WORDS.urgent ? 2 : weight >= WEIGHT_WORDS.high ? 1 : 0);
 /** τ when the setting is not read: one hour. */
 export const TAU_MS = 3600_000;
 /** The smallest cost (minutes of the scarcest resource's share), so a task whose stages are all unmeasured or tiny cannot win alone. */
@@ -151,8 +158,8 @@ export function score(i: ScoreInput, ctx: ScoreCtx, nowMs: number): number {
   const waited = Number.isFinite(i.since) ? Math.max(0, nowMs - i.since) : 0;
   const a = 1 + waited / Math.max(1, ctx.tauMs);
   const part = (w * a) / costOf(i, ctx);
-  const inBand = ctx.strict ? Math.min(part, STRICT_SPLIT - 1) + (i.person ? STRICT_SPLIT : 0) : Math.min(part, BAND_SPAN - 1);
-  return i.band * BAND_SPAN + inBand;
+  const split = ctx.strict && i.person ? STRICT_SPLIT : 0;
+  return i.band * BAND_SPAN + split + weightTierOf(i.weight) * TIER_SPAN + Math.min(part, TIER_SPAN - 1);
 }
 
 /** The item row fields a task's score reads. */
@@ -173,12 +180,15 @@ export function taskInput(task: Pick<Task, "item" | "kind" | "scope" | "pushes" 
 /** The band of a score. */
 export const bandOfScore = (s: number): number => Math.floor(s / BAND_SPAN);
 
-/** A score as stored: its band and 3 significant digits of its in-band part, so aging rewrites a row only now and then. */
+/**
+ * A score as stored: its band, people-first split and tier, and 3 significant digits of the rest, so aging rewrites a row only now
+ * and then.
+ */
 export function quantize(s: number): number {
-  const band = bandOfScore(s), part = s - band * BAND_SPAN;
-  if (part <= 0) return band * BAND_SPAN;
+  const base = Math.floor(s / TIER_SPAN) * TIER_SPAN, part = s - base;
+  if (part <= 0) return base;
   const step = 10 ** (Math.floor(Math.log10(part)) - 2);
-  return band * BAND_SPAN + Math.round(part / step) * step;
+  return base + Math.min(TIER_SPAN - 1, Math.round(part / step) * step);
 }
 
 /** Build priorities per band: a gate build's priority is BUILD_BAND_SPAN × band plus 0 to BUILD_BAND_SPAN − 1 from its in-band part. */

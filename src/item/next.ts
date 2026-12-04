@@ -1372,7 +1372,7 @@ function githubWait(f: Facts, detail: Extract<Wait, { kind: "github" }>["detail"
  * approval is kept, and conflict merges and reviews go on. The wait ends when the review is approved or dismissed, or its
  * reviewer gives a command or an answer on the item; a mirror event on the item re-checks it.
  *
- * Reviews nobody acts on are taken over (src/task/takeover.ts): the wait names when (`takeoverAt`, the repo's review_takeover_days
+ * Reviews nobody acts on are taken over (src/task/takeover.ts): the wait names when (`takeoverAt`, the repo's review_takeover_hours
  * after the latest of the reviews and the author's last activity), and comes due then (waitsDue). Once due, a branch far behind the
  * default branch takes its merge first (`update` with the takeover's trigger, which merges only past TAKEOVER_BEHIND_COMMITS), then
  * the takeover runs, once for these reviews and this clock: it makes the requested changes and proves them, and the reducer

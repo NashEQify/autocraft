@@ -46,7 +46,7 @@ import { readIdle, type AdmissionIdle } from "../sched/idle-read.ts";
 import type { IdleReading } from "../sched/idle.ts";
 import { pendingPodAges } from "../build/launcher.ts";
 import { schedPass } from "../sched/pass.ts";
-import { BAND_SPAN, bandOfScore } from "../sched/score.ts";
+import { BAND_SPAN, bandOfScore, TIER_SPAN, weightTierOf } from "../sched/score.ts";
 
 /** A scale mark carries the last idle-while-waiting reading only while it is at most this old. */
 const IDLE_KEEP_MS = 2 * SCALE_EVERY_MS;
@@ -802,7 +802,8 @@ export class Runner {
       ? await jobsWithLeasedCalls(this.db, tick.queued.filter((q) => q.step === "task" && q.resumes > 0).map((q) => q.id)) : new Set<number>();
     // Task jobs start by the scheduler's score (src/sched/score.ts, as the routing's claim order): its band first (a red main's
     // work, then the merge path), then in each a run already under way, then the score of the last scheduler pass. A task the pass
-    // has not scored yet counts by the merge path and its item's weight. Their ids only tell when the schedule queued them.
+    // has not scored yet counts by the merge path, its item's weight tier and its weight. Their ids only tell when the schedule
+    // queued them.
     const taskJobs = tick.queued.flatMap((q) => {
       if (q.step !== "task" || !q.repo) return [];
       try {
@@ -813,7 +814,7 @@ export class Runner {
     const items = await taskJobItems(this.db, taskJobs, AUTO_RULE);
     const scores = new Map(taskJobs.map((j) => {
       const s = j.task === null ? undefined : this.schedScores.get(j.task), it = items.get(j.id);
-      return [j.id, s ?? (it ? (it.mergePath ? BAND_SPAN : 0) + it.weight : 0)] as const;
+      return [j.id, s ?? (it ? (it.mergePath ? BAND_SPAN : 0) + weightTierOf(it.weight) * TIER_SPAN + it.weight : 0)] as const;
     }));
     // Within a priority class the other jobs come before the task jobs, so the order is a total one (sort needs that) and the
     // core's short jobs never queue behind task jobs, which leave the other share free anyway.

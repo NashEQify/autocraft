@@ -1225,7 +1225,9 @@ CREATE TABLE IF NOT EXISTS build_pod_runs (
   replaces INTEGER NOT NULL DEFAULT 0, -- first pods no node had room for, deleted and placed again
   log_positions TEXT NOT NULL DEFAULT '{}', -- JSON {"<pod>/<container>": LogPos}: how far a running container's output reached the task log
   image TEXT,                         -- the AutoCraft image of every pod of the run, fixed when its first pod is created; null on runs of before it
-  restarts INTEGER NOT NULL DEFAULT 0 -- times the run started again from its first stage on a new volume because its volume's node had no room for a later stage
+  restarts INTEGER NOT NULL DEFAULT 0, -- times the run started again from its first stage on a new volume because its volume's node had no room for a later stage
+  waited_ms INTEGER NOT NULL DEFAULT 0, -- time its pods waited, unscheduled, for room on a node: the task's deadline does not count it
+  waiting_since TEXT                  -- since when its current pod waits for room; null while none does
 );
 
 -- What an operator set, or an OOM kill taught, for a repository's build step pods (src/build/sizing.ts); without a row

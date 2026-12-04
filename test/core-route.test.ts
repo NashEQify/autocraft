@@ -95,16 +95,19 @@ test("with strict people-first on, approved work takes a shared runner before he
   assert.deepEqual(routed(v, automatic, theirs), { 1: "mira" });
 });
 
-test("by default the score orders people's and automatic work together: the heavier first, and a lighter task that waited past its aging bound before it", () => {
+test("by default the score orders people's and automatic work together: the heavier first, a lighter task that waited past its aging bound before it, and never past an urgent one", () => {
   const v = () => view([runner("mira", { slots: 2 })]);
   const theirs = { task: task(1, "review"), row: row(1, { weight: 2 }) };
-  const automatic = { task: task(2, "review"), row: row(2, { ...auto, weight: 10 }) };
+  const automatic = { task: task(2, "review"), row: row(2, { ...auto, weight: 6 }) };
   assert.deepEqual(routed(v(), theirs, automatic), { 2: "mira" });
-  // A weight-2 task passes a fresh weight-10 one after (10/2 - 1) τ (one hour by default) of waiting.
-  const waited = { task: task(1, "review", { createdAt: new Date(NOW - 4 * 3600_000 - 60_000).toISOString() }), row: row(1, { ...auto, weight: 2 }) };
+  // In a weight tier a weight-2 task passes a fresh weight-6 one after (6/2 - 1) τ (one hour by default) of waiting.
+  const waited = { task: task(1, "review", { createdAt: new Date(NOW - 2 * 3600_000 - 60_000).toISOString() }), row: row(1, { ...auto, weight: 2 }) };
   assert.deepEqual(routed(v(), automatic, waited), { 1: "mira" });
-  const notYet = { ...waited, task: task(1, "review", { createdAt: new Date(NOW - 4 * 3600_000 + 60_000).toISOString() }) };
+  const notYet = { ...waited, task: task(1, "review", { createdAt: new Date(NOW - 2 * 3600_000 + 60_000).toISOString() }) };
   assert.deepEqual(routed(v(), automatic, notYet), { 2: "mira" });
+  const urgent = { task: task(2, "review"), row: row(2, { ...auto, weight: 10 }) };
+  const longWaited = { ...waited, task: task(1, "review", { createdAt: new Date(NOW - 48 * 3600_000).toISOString() }) };
+  assert.deepEqual(routed(v(), urgent, longWaited), { 2: "mira" });
 });
 
 test("the merge path claims first: a conflict of a PR approved for merge binds before a heavier review, the rule's after a person's", () => {

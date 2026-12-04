@@ -1,9 +1,9 @@
-// The scheduler's score: a band always beats the ones below it; in a band, a lighter task that has waited passes a fresh heavier
-// one once its aging makes up the weight, and at equal weight the cheaper task goes first; strict people-first keeps a person's
-// work ahead of automatic work in its band.
+// The scheduler's score: a band always beats the ones below it; in a band, urgent before high before the rest whatever the wait;
+// in a tier, a lighter task that has waited passes a fresh heavier one once its aging makes up the weight, and at equal weight
+// the cheaper task goes first; strict people-first keeps a person's work ahead of automatic work in its band.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DEFAULT_SCORE_CTX, score, type ScoreCtx, type ScoreInput } from "../src/sched/score.ts";
+import { DEFAULT_SCORE_CTX, quantize, score, type ScoreCtx, type ScoreInput } from "../src/sched/score.ts";
 import { ANY_REPO, AUTO_MIN_BUILDS, estimateKey, type EstimateRow } from "../src/data/sched/index.ts";
 
 const NOW = Date.parse("2026-12-04T12:00:00Z");
@@ -19,14 +19,23 @@ test("a higher band beats any weight and any wait in the band below", () => {
   assert.ok(at({ band: 2, weight: 1 }) > at({ band: 1, weight: 10, since: NOW - 24 * HOUR }));
 });
 
-test("a weight-2 task passes a fresh weight-10 task of the same stage and cost after (10/2 - 1) τ", () => {
-  const fresh = at({ weight: 10 });
-  const bound = (10 / 2 - 1) * ctx.tauMs;
+test("in a band an urgent task goes before a high one, and that before the rest, however long the lighter one waited", () => {
+  const day = NOW - 24 * HOUR;
+  assert.ok(at({ weight: 10 }) > at({ weight: 8, since: day, stage: "approved-push", level: 4 }));
+  assert.ok(at({ weight: 8 }) > at({ weight: 7, since: day, stage: "approved-push", level: 4 }));
+  assert.ok(at({ band: 1, weight: 1 }) > at({ band: 0, weight: 10 }), "the band still comes first");
+  // Quantizing for storage keeps the tier.
+  assert.ok(quantize(at({ weight: 8 })) > quantize(at({ weight: 7, since: day, stage: "approved-push", level: 4 })));
+});
+
+test("in a tier a weight-2 task passes a fresh weight-6 task of the same stage and cost after (6/2 - 1) τ", () => {
+  const fresh = at({ weight: 6 });
+  const bound = (6 / 2 - 1) * ctx.tauMs;
   assert.ok(at({ weight: 2, since: NOW - bound + 60_000 }) < fresh, "just before the bound it is still behind");
   assert.ok(at({ weight: 2, since: NOW - bound - 60_000 }) > fresh, "just past the bound it is ahead");
   // τ is the setting's: with twice the τ it takes twice as long.
   const slow = { ...ctx, tauMs: 2 * HOUR };
-  assert.ok(at({ weight: 2, since: NOW - bound - 60_000 }, slow) < at({ weight: 10 }, slow));
+  assert.ok(at({ weight: 2, since: NOW - bound - 60_000 }, slow) < at({ weight: 6 }, slow));
 });
 
 test("at equal weight the cheaper task wins: fewer remaining stages, a kept workspace, or a smaller size", () => {

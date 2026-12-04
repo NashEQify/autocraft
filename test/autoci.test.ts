@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { ciPass } from "../src/autoci/index.ts";
-import { finalOutput, LOG_TEXT_MAX } from "../src/autoci/report.ts";
+import { finalOutput, liveOutput, LOG_TEXT_MAX } from "../src/autoci/report.ts";
 import { LOCK_SOURCE_EXIT, SOURCE_REFUSED } from "../src/worker/node.ts";
 import type { TaskResult, TaskStep } from "../web/src/api/types.ts";
 import { parseChecks } from "../src/github/pr-checks.ts";
@@ -139,4 +139,12 @@ test("a failed run's check text holds the failed step's end first, then the othe
   assert.ok(text.includes("earlier lines left out"));
   assert.ok(text.indexOf("### test") < text.indexOf("### build"));
   assert.equal((text.match(/^```/gm) ?? []).length % 2, 0);
+});
+
+test("the live check names the step the log is on, before the build pod records its stage's results", () => {
+  const plan = ["fetch deps", "build", "test"].map((name) => ({ name, cmd: ["true"], network: "none" as const, timeoutSec: 60 }));
+  const t = { state: "running", plan, results: [{ step: "fetch deps", exitCode: 0, durationMs: 1000, timedOut: false }] } as unknown as Parameters<typeof liveOutput>[0];
+  const out = liveOutput(t, "ok 12 - suite", "test");
+  assert.equal(out.title, "Running test");
+  assert.match(out.summary, /done: build/);
 });

@@ -78,13 +78,19 @@ export function logText(steps: StepLog[], failed: string | null): string {
 
 const secs = (ms: number): string => (ms >= 60_000 ? `${Math.floor(ms / 60_000)} min ${Math.round((ms % 60_000) / 1000)} s` : `${Math.round(ms / 1000)} s`);
 
-/** The check's output while the run goes on: which step runs, with the log's tail. */
-export function liveOutput(t: Pick<TaskRecord, "state" | "results" | "plan"> | null, tail: string): { title: string; summary: string; text?: string } {
+/**
+ * The check's output while the run goes on: which step runs, with the log's tail. `logStep` is the step of the log's newest
+ * chunk: a build pod runs a stage's steps one after another and records their results only when the stage ends, so the log
+ * shows the running step before the results do.
+ */
+export function liveOutput(t: Pick<TaskRecord, "state" | "results" | "plan"> | null, tail: string, logStep: string | null = null): { title: string; summary: string; text?: string } {
   if (!t || t.state === "queued" || t.state === "claimed") return { title: "Waiting for a build pod", summary: "The run is queued for a build pod." };
   const done = t.results.map((r) => r.step);
-  const now = t.plan.find((s) => !done.includes(s.name))?.name ?? null;
+  const open = t.plan.findIndex((s) => !done.includes(s.name));
+  const at = open < 0 ? -1 : Math.max(open, t.plan.findIndex((s) => s.name === logStep));
+  const now = at < 0 ? null : t.plan[at]!.name;
   const title = now ? `Running ${now}` : "Running";
-  const steps = t.plan.map((s) => `${done.includes(s.name) ? "done" : s.name === now ? "running" : "waiting"}: ${s.name}`).join("\n");
+  const steps = t.plan.map((s, i) => `${done.includes(s.name) || (at >= 0 && i < at) ? "done" : i === at ? "running" : "waiting"}: ${s.name}`).join("\n");
   return { title, summary: `Steps:\n\n${steps.split("\n").map((l) => `- ${l}`).join("\n")}`, ...(tail.trim() ? { text: fenced(tail) } : {}) };
 }
 

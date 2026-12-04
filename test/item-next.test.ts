@@ -742,7 +742,7 @@ describe("next() on a pull request", () => {
     const { gateRow, writerReviews } = await import("../src/merge/writer-reviews.ts");
     const db = await connectDb(":memory:");
     const HEAD = "a".repeat(40);
-    const REVIEWED = "2026-11-20T09:00:00.000Z", BEFORE = "2026-11-22T09:00:00.000Z", AFTER = "2026-11-23T10:00:00.000Z";
+    const REVIEWED = "2026-11-20T09:00:00.000Z", BEFORE = "2026-11-20T21:00:00.000Z", AFTER = "2026-11-21T10:00:00.000Z";
     await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('off', 0);
       INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main'), ('off', 'acme', 'public', 'main');
       INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body, author) VALUES
@@ -789,7 +789,7 @@ describe("next() on a pull request", () => {
     const app6 = { repo: "app", number: 6 };
     await start(app6, MIRA);
     await review(app6, "PRR_6");
-    await db.script(`INSERT INTO comments (repo, number, id, kind, author, created_at, body, review_state) VALUES ('app', 6, 'C_1', 'review', 'lee', '2026-11-22T12:00:00.000Z', 'Will do.', 'COMMENTED');`);
+    await db.script(`INSERT INTO comments (repo, number, id, kind, author, created_at, body, review_state) VALUES ('app', 6, 'C_1', 'review', 'lee', '2026-11-20T18:00:00.000Z', 'Will do.', 'COMMENTED');`);
     const moved = held((await decideAt(app6, AFTER)).n);
     assert.ok(moved?.takeoverAt && moved.takeoverAt > AFTER && before.takeoverAt && moved.takeoverAt > before.takeoverAt, JSON.stringify(moved));
 
@@ -800,8 +800,8 @@ describe("next() on a pull request", () => {
     const offCr = (await decideAt(off7, AFTER)).cr;
     assert.ok(offCr && offCr.by.includes("dana") && offCr.takeoverAt === null);
 
-    // A repo with review_takeover_days 0 takes nothing over.
-    await db.script(`INSERT INTO settings (key, value) VALUES ('review_takeover_days:app', '0');`);
+    // A repo with review_takeover_hours 0 takes nothing over.
+    await db.script(`INSERT INTO settings (key, value) VALUES ('review_takeover_hours:app', '0');`);
     const zero = await decideAt(app6, "2026-12-30T10:00:00.000Z");
     assert.ok(zero.cr?.takeoverAt === null && held(zero.n) && !held(zero.n)!.takeoverAt);
 
@@ -813,6 +813,43 @@ describe("next() on a pull request", () => {
     const cr5 = (await decideAt(app5, AFTER)).cr;
     assert.equal(causeHolds(q, pr({ item: app5, row: approved({ item: app5 }), merge: { ...pr().merge, changesRequested: cr5 } })), true);
     assert.equal(causeHolds(q, pr({ item: app5, row: approved({ item: app5 }), merge: { ...pr().merge, changesRequested: null } })), false, "dismissed or approved: the question ends");
+    await db.close();
+  });
+
+  test("a held PR whose stored review reading has no review id gets a live read after its step, and then its takeover time", async () => {
+    const { connectDb } = await import("./helpers/raw-db.ts");
+    const { loadFacts } = await import("../src/item/facts.ts");
+    const { ensureItemRow, loadItemRow, writeItemRow } = await import("../src/data/item/index.ts");
+    const { saveGates } = await import("../src/data/mirror/index.ts");
+    const { gateRow, writerReviews } = await import("../src/merge/writer-reviews.ts");
+    const db = await connectDb(":memory:");
+    const REVIEWED = "2026-11-20T09:00:00.000Z", NOW = "2026-11-20T12:00:00.000Z";
+    await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1);
+      INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main');
+      INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body, author) VALUES ('app', 5, 'pr', 'OPEN', '${"a".repeat(40)}', 'five', 'acme/app', '', 'lee');`);
+    const app5 = { repo: "app", number: 5 };
+    await ensureItemRow(db, app5, "pr", REVIEWED);
+    const r = (await loadItemRow(db, app5))!;
+    await writeItemRow(db, { ...r, state: "working", goal: "merge", approved: MIRA, started: MIRA }, r.version);
+    // A reading stored before review ids were kept.
+    const node = { author: { login: "dana" }, state: "CHANGES_REQUESTED", createdAt: REVIEWED, submittedAt: REVIEWED };
+    await saveGates(db, [gateRow("app", 5, writerReviews([node]), REVIEWED)]);
+    const reads: (() => Promise<unknown>)[] = [];
+    const deps = {
+      readLater: (_k: string, read: () => Promise<unknown>) => void reads.push(read),
+      reviewIds: (_d: unknown, repo: string, number: number) => saveGates(db, [gateRow(repo, number, writerReviews([{ ...node, id: "PRR_5" }]), NOW)]),
+    };
+    const crAt = async () => {
+      const f = await loadFacts(db, app5, NOW, deps);
+      assert.ok(f?.kind === "pr");
+      return f.merge.changesRequested;
+    };
+    const stale = await crAt();
+    assert.ok(stale?.by.includes("dana") && stale.takeoverAt === null && reads.length === 1, "the hold has no time yet, and a live read is handed on");
+    await reads.shift()!();
+    const read = await crAt();
+    assert.ok(read?.takeoverAt && read.takeoverAt > NOW, "the reading with the id gives the takeover its time");
+    assert.equal(reads.length, 0, "a complete reading asks for no read");
     await db.close();
   });
 

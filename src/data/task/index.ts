@@ -558,6 +558,23 @@ export async function endedRunsOfRunningTasks(db: Db, o?: { taskId?: number }): 
   return (await q.all(sel.orderBy("r.id"))).map((r: unknown) => runOf(r as RunDbRow));
 }
 
+/**
+ * The agent run of each remote call among `callIds` (task_runs.call_id) that has one (remote_calls.run_id): the run whose
+ * transcript is at `/agents/<run>/transcript`. Ids that are not remote call numbers are skipped.
+ */
+export async function agentRunsOfCalls(db: Db, callIds: readonly (string | null)[]): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  const ids = [...new Set(callIds.filter((c): c is string => c !== null && /^\d{1,15}$/.test(c)).map(Number))];
+  if (!ids.length) return out;
+  const q = queryDb(db);
+  for (const part of kx.chunks(ids)) {
+    for (const r of await q.all(q.k.selectFrom("main.remote_calls").select(["id", "run_id"]).where(kx.inList(db, "id", part, "bigint")).where("run_id", "is not", null))) {
+      out.set(String(r.id), Number(r.run_id));
+    }
+  }
+  return out;
+}
+
 /** A task's newest run: its id and whether it is open; null when the task has none. */
 export async function newestRunOf(db: Db, taskId: number): Promise<{ id: number; open: boolean } | null> {
   const q = queryDb(db);

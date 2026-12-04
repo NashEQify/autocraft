@@ -503,8 +503,8 @@ async function mergeRepo(db: Db, req: Req): Promise<string> {
 }
 
 /**
- * POST /api/repos/merge-settings `{ name, quietMinutes?, holdMinutes? (minutes or "auto"), runs?, beta?, takeoverDays? }`: an operator, or a
- * maintainer with write access to the repo, sets its merge train settings and its review takeover's days; audited as `merge-settings`.
+ * POST /api/repos/merge-settings `{ name, quietMinutes?, holdMinutes? (minutes or "auto"), runs?, beta?, takeoverHours? }`: an operator, or a
+ * maintainer with write access to the repo, sets its merge train settings and its review takeover's hours; audited as `merge-settings`.
  * Returns them before and after.
  */
 export async function setMergeSettings(db: Db, req: Req): Promise<{ repo: string; was: MergeRepoSettings; now: MergeRepoSettings }> {
@@ -515,7 +515,7 @@ export async function setMergeSettings(db: Db, req: Req): Promise<{ repo: string
   if (b.holdMinutes !== undefined) p.holdMinutes = b.holdMinutes as number | "auto";
   if (b.runs !== undefined) p.runs = b.runs as number;
   if (b.beta !== undefined) p.beta = b.beta as number;
-  if (b.takeoverDays !== undefined) p.takeoverDays = b.takeoverDays as number;
+  if (b.takeoverHours !== undefined) p.takeoverHours = b.takeoverHours as number;
   const problem = mergeSettingsProblem(p);
   if (problem) throw new HttpError(400, problem);
   return { repo: name, ...(await saveMergeSettings(db, name, p, req.user.login)) };
