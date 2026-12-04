@@ -1,0 +1,193 @@
+// The scheduler's score (the resource-aware scheduler, step 3): one function every dispatcher orders its waiting requests by, so
+// the next free unit of any resource goes to the work that brings merges soonest per unit of what it still needs (the c-μ rule,
+// with aging). Pure: src/sched/score-read.ts reads the context, src/sched/pass.ts scores the waiting requests and stores the
+// result, and the Task Runner routing (src/runner/core-route.ts claimOrder) sorts by it in memory.
+//
+//   score = band × BAND_SPAN + W × A / C
+//
+//   band  2: a red-main PR's task or a red merge car's fix; 1: the merge path (onMergePath); 0: the rest. A band always beats the
+//         ones below it: the in-band part is kept under BAND_SPAN.
+//   W     item weight × p_merge(merge stage) × U, where p_merge is how likely work at that stage ends in a merge (the fixed P_MERGE
+//         table, replaced per stage by the last days' history once it has MIN_ODDS_SAMPLES samples) and U the item's urgency from
+//         its priority rating (P2 or unrated: 1).
+//   A     1 + waited ÷ τ, τ from the `sched_tau_minutes` setting, waited from the task's creation: a weight-2 task passes a fresh
+//         weight-10 one of the same stage and cost after (10/2 − 1)·τ.
+//   C     the remaining cost to merge as a dominant share: for each resource, the p50 time of the task's remaining stages
+//         (resource_estimates, src/data/sched estimateOf) over the units it has now, in minutes; the largest share, at least C_FLOOR.
+//         A kept workspace volume drops the seeding stage; the item's size rating scales its session and model calls.
+//
+// With `sched_strict_people_first` on, a person's task adds STRICT_SPLIT inside its band and the rest of the in-band part stays
+// under it: people's work before automatic work in each band, as the claim classes did. A score orders only the next free unit:
+// nothing running is pre-empted.
+import { estimateOf, type EstimateTable } from "../data/sched/index.ts";
+import { AUTO_RULE, onMergePath, type ItemRow } from "../item/contract.ts";
+import { DEFAULT_BAND } from "../rank/level.ts";
+import { SIZES, type Size } from "../rank/score.ts";
+import { KIND_STAGES, type KindStage, type StageResource, type Task, type TaskKind } from "../task/contract.ts";
+
+/** What one band spans: the in-band part stays below it. */
+export const BAND_SPAN = 1e6;
+/** With strict people-first on, a person's task adds this inside its band, and the rest of the in-band part stays below it. */
+export const STRICT_SPLIT = BAND_SPAN / 2;
+/** τ when the setting is not read: one hour. */
+export const TAU_MS = 3600_000;
+/** The smallest cost (minutes of the scarcest resource's share), so a task whose stages are all unmeasured or tiny cannot win alone. */
+export const C_FLOOR = 0.1;
+/** A stage's merge history replaces its P_MERGE entry only with this many samples. */
+export const MIN_ODDS_SAMPLES = 20;
+
+/** The resources the cost counts: the ones whose units the scheduler reads live. GitHub's write budget and external CI have none. */
+export const COST_RESOURCES = ["workspace", "inference", "build"] as const satisfies readonly StageResource[];
+export type CostResource = (typeof COST_RESOURCES)[number];
+/** Units when none were read: the workspace pool's and build pods' default slots, one runner's Max calls at once. */
+export const DEFAULT_UNITS: Readonly<Record<CostResource, number>> = { workspace: 130, inference: 4, build: 80 };
+
+export type SchedBand = 0 | 1 | 2;
+
+/** Where the task's item stands on its way to a merge, for p_merge. */
+export const MERGE_STAGES = ["approved-push", "approved-review", "started-pr", "unstarted-pr", "issue"] as const;
+export type MergeStage = (typeof MERGE_STAGES)[number];
+/**
+ * p_merge before history: a pushing task on a PR approved for merge, a review of one, work on a started PR, on an unstarted PR, on
+ * an issue (which has a PR to open first).
+ */
+export const P_MERGE: Readonly<Record<MergeStage, number>> = { "approved-push": 0.9, "approved-review": 0.8, "started-pr": 0.5, "unstarted-pr": 0.3, issue: 0.2 };
+
+/** How much a size rating scales a task's session and model calls. */
+export const SIZE_FACTOR: Readonly<Record<Size, number>> = { S: 0.5, M: 1, L: 2, XL: 4 };
+
+/** What the score reads beside the task: τ, the strict setting, the estimates, the learned merge odds and the live units. */
+export type ScoreCtx = {
+  tauMs: number;
+  strict: boolean;
+  estimates: EstimateTable;
+  /** Learned p_merge per stage (only stages with MIN_ODDS_SAMPLES samples); the rest take P_MERGE. */
+  odds: ReadonlyMap<MergeStage, number>;
+  units: Readonly<Record<CostResource, number>>;
+};
+
+export const DEFAULT_SCORE_CTX: ScoreCtx = { tauMs: TAU_MS, strict: false, estimates: new Map(), odds: new Map(), units: DEFAULT_UNITS };
+
+/** One task as the score reads it. */
+export type ScoreInput = {
+  repo: string;
+  kind: TaskKind;
+  band: SchedBand;
+  stage: MergeStage;
+  /** Item weight, 1 to 10. */
+  weight: number;
+  /** The item's urgency band from its rating (src/rank/level.ts bandOf: 4 for P0 down to 0 for P4); null: unrated. */
+  level: number | null;
+  /** The item's size rating; null: none. */
+  size: Size | null;
+  /** A person asked for, started or approved it. */
+  person: boolean;
+  /** Its session holds a workspace volume: no seeding. */
+  kept: boolean;
+  /** When it became runnable, ms since the epoch. */
+  since: number;
+  /** The stage it waits at (its remaining stages start there); absent: its first. */
+  from?: string;
+};
+
+const person = (login: string | null | undefined): boolean => !!login && login !== AUTO_RULE;
+
+/** The band of a task: 2 for a red-main PR's task or a red merge car's fix, 1 on the merge path, else 0. */
+export function schedBand(task: Pick<Task, "kind" | "scope" | "pushes" | "trigger">, row: Pick<ItemRow, "kind" | "goal" | "redMain"> & { approved: object | null }): SchedBand {
+  if (row.redMain !== null || task.trigger?.carFix) return 2;
+  return onMergePath(task, row) ? 1 : 0;
+}
+
+/** The merge stage of a task (p_merge): on a PR approved for merge a pushing task or a review, else a started or unstarted PR, or an issue. */
+export function mergeStageOf(task: Pick<Task, "pushes">, row: Pick<ItemRow, "kind" | "goal"> & { approved: object | null; started: object | null }): MergeStage {
+  if (row.kind !== "pr") return "issue";
+  if (row.goal === "merge" && row.approved !== null) return task.pushes ? "approved-push" : "approved-review";
+  return row.started !== null || row.approved !== null ? "started-pr" : "unstarted-pr";
+}
+
+/** Whether a person asked for, started or approved the task's work (the claim classes' people's work). */
+export const personsWork = (requestedBy: string | null | undefined, row: { approved: { login: string } | null; started: { login: string } | null }): boolean =>
+  person(requestedBy) || person(row.approved?.login) || person(row.started?.login);
+
+/** The urgency band and size an item_rank score holds (src/rank/score.ts keeps the level in the ten-thousands, the size in the hundreds). */
+export function ratingsOf(rank: number | null): { level: number | null; size: Size | null } {
+  if (rank === null || !Number.isFinite(rank)) return { level: null, size: null };
+  const sizeRank = Math.floor(rank / 100) % 10;
+  return { level: Math.floor(rank / 10000), size: SIZES[SIZES.length - 1 - sizeRank] ?? null };
+}
+
+/** The task kind's stages from `from` on (all of them when it names none of its stages). */
+export function remainingStages(kind: TaskKind, from?: string): readonly KindStage[] {
+  const all = KIND_STAGES[kind] ?? [];
+  const at = from === undefined ? -1 : all.findIndex((s) => s.stage === from);
+  return at < 0 ? all : all.slice(at);
+}
+
+/** p_merge of a stage: its learned value, else P_MERGE. */
+export const pMerge = (stage: MergeStage, ctx: Pick<ScoreCtx, "odds">): number => ctx.odds.get(stage) ?? P_MERGE[stage];
+
+/** U: 1 for P2 or unrated, a quarter more per level above and less per level below (P0 1.5, P4 0.5). */
+export const urgencyOf = (level: number | null): number => (level === null ? 1 : Math.max(0.25, 1 + 0.25 * (level - DEFAULT_BAND)));
+
+/** C: the largest share of any counted resource the remaining stages need, in minutes per unit, at least C_FLOOR. */
+export function costOf(i: Pick<ScoreInput, "repo" | "kind" | "size" | "kept" | "from">, ctx: Pick<ScoreCtx, "estimates" | "units">): number {
+  const need: Record<CostResource, number> = { workspace: 0, inference: 0, build: 0 };
+  const scale = i.size ? SIZE_FACTOR[i.size] : 1;
+  for (const s of remainingStages(i.kind, i.from)) {
+    if (!(COST_RESOURCES as readonly string[]).includes(s.resource)) continue;
+    if (i.kept && s.resource === "workspace" && s.stage === "seed") continue;
+    const ms = estimateOf(ctx.estimates, { resource: s.resource, repo: i.repo, kind: i.kind, stage: s.stage }).p50;
+    const scaled = s.resource === "inference" || (s.resource === "workspace" && s.stage === "session") ? ms * scale : ms;
+    need[s.resource as CostResource] += scaled;
+  }
+  let share = 0;
+  for (const r of COST_RESOURCES) share = Math.max(share, need[r] / 60_000 / Math.max(1, ctx.units[r]));
+  return Math.max(C_FLOOR, share);
+}
+
+/** The score of a task at `nowMs` (higher first). */
+export function score(i: ScoreInput, ctx: ScoreCtx, nowMs: number): number {
+  const w = Math.max(1, i.weight) * pMerge(i.stage, ctx) * urgencyOf(i.level);
+  const waited = Number.isFinite(i.since) ? Math.max(0, nowMs - i.since) : 0;
+  const a = 1 + waited / Math.max(1, ctx.tauMs);
+  const part = (w * a) / costOf(i, ctx);
+  const inBand = ctx.strict ? Math.min(part, STRICT_SPLIT - 1) + (i.person ? STRICT_SPLIT : 0) : Math.min(part, BAND_SPAN - 1);
+  return i.band * BAND_SPAN + inBand;
+}
+
+/** The item row fields a task's score reads. */
+export type ScoreRow = Pick<ItemRow, "kind" | "goal" | "weight" | "redMain" | "approved" | "started">;
+
+/**
+ * The ScoreInput of a task of `row`, waiting since its creation: `sched` the item's rank score and whether its session keeps a
+ * workspace (unknown: unrated, not kept), `from` the stage it waits at.
+ */
+export function taskInput(task: Pick<Task, "item" | "kind" | "scope" | "pushes" | "trigger" | "requestedBy" | "createdAt">, row: ScoreRow, sched?: { rank: number | null; kept: boolean } | null, from?: string): ScoreInput {
+  const { level, size } = ratingsOf(sched?.rank ?? null);
+  return {
+    repo: task.item.repo, kind: task.kind, band: schedBand(task, row), stage: mergeStageOf(task, row), weight: row.weight, level, size,
+    person: personsWork(task.requestedBy?.login, row), kept: sched?.kept ?? false, since: Date.parse(task.createdAt), ...(from !== undefined && { from }),
+  };
+}
+
+/** The band of a score. */
+export const bandOfScore = (s: number): number => Math.floor(s / BAND_SPAN);
+
+/** A score as stored: its band and 3 significant digits of its in-band part, so aging rewrites a row only now and then. */
+export function quantize(s: number): number {
+  const band = bandOfScore(s), part = s - band * BAND_SPAN;
+  if (part <= 0) return band * BAND_SPAN;
+  const step = 10 ** (Math.floor(Math.log10(part)) - 2);
+  return band * BAND_SPAN + Math.round(part / step) * step;
+}
+
+/** Build priorities per band: a gate build's priority is BUILD_BAND_SPAN × band plus 0 to BUILD_BAND_SPAN − 1 from its in-band part. */
+export const BUILD_BAND_SPAN = 30;
+/** The merge train's own builds (a car's tip, a repin) at the top of band 1: no band-1 gate build goes before them. */
+export const TRAIN_PRIORITY = 2 * BUILD_BAND_SPAN - 1;
+
+/** build_tasks.priority of a gate build of a task with score `s`: its band's span, placed in it on a log scale. At least 0, so above pr-build, warm and nightly. */
+export function priorityOf(s: number): number {
+  const band = Math.max(0, Math.min(2, bandOfScore(s))), part = Math.max(0, s - band * BAND_SPAN);
+  return band * BUILD_BAND_SPAN + Math.min(BUILD_BAND_SPAN - 1, Math.floor(2 * Math.log2(1 + part)));
+}

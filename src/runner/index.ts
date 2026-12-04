@@ -36,6 +36,7 @@ const USAGE = `usage: autocraft-server runner serve
        autocraft-server runner tool-host [job|pool]
        autocraft-server runner park [on|off]
        autocraft-server runner admission [jobs|inflight] [--limit N]
+       autocraft-server runner sched [--tau-min N] [--strict on|off]
        autocraft-server runner steps
        autocraft-server runner enqueue <step> [--<param> <value> ...]
        autocraft-server runner jobs [--state queued|running|waiting|done|failed|cancelled] [--limit N]
@@ -266,6 +267,24 @@ async function admissionCmd(args: string[]): Promise<void> {
   if (cfg.taskAdmission === "inflight" && !cfg.runnerPark) console.log("runner_park is off: a waiting task run keeps its process, so the job ceiling, not the in-flight limit, bounds task runs");
 }
 
+/**
+ * `runner sched [--tau-min N] [--strict on|off]`: the scheduler score's settings sched_tau_minutes and sched_strict_people_first
+ * (src/sched/score.ts). Both take effect at the next scheduler pass and routing pass.
+ */
+async function schedCmd(args: string[]): Promise<void> {
+  const opt = (name: string): string | undefined => { const i = args.indexOf(name); return i < 0 ? undefined : args[i + 1] ?? ""; };
+  const tau = opt("--tau-min"), strict = opt("--strict");
+  const known = args.every((a, i) => ["--tau-min", "--strict"].includes(a) || ["--tau-min", "--strict"].includes(args[i - 1] ?? ""));
+  if (!known || (tau !== undefined && !(/^\d+$/.test(tau) && Number(tau) >= 1 && Number(tau) <= 1440)) || (strict !== undefined && strict !== "on" && strict !== "off")) die(USAGE);
+  const { SETTINGS, readConfig, saveSettings } = await import("../data/control/index.ts");
+  const db = await openDb();
+  const tauKey = SETTINGS.schedTauMinutes.name, strictKey = SETTINGS.schedStrictPeopleFirst.name;
+  const rows = [...(tau !== undefined ? [{ key: tauKey, value: tau }] : []), ...(strict !== undefined ? [{ key: strictKey, value: strict === "on" ? "1" : null }] : [])];
+  if (rows.length) await saveSettings(db, rows, "cli", { action: "runner-sched", target: tauKey, details: { tauMinutes: tau === undefined ? null : Number(tau), strict: strict ?? null } });
+  const cfg = await readConfig(db, [tauKey, strictKey]);
+  console.log(`sched_tau_minutes is ${cfg.schedTauMinutes}, sched_strict_people_first ${cfg.schedStrictPeopleFirst ? "on (people's work first in each band)" : "off (weight and waiting time order people's and automatic work together)"}`);
+}
+
 async function steps(): Promise<void> {
   for (const s of (await loadSteps()).values()) {
     const why = s.available?.();
@@ -326,12 +345,12 @@ async function unpark(args: string[]): Promise<void> {
   console.log(ids.length ? `woke ${ids.length} parked job${ids.length === 1 ? "" : "s"}: ${ids.join(", ")}` : "no parked jobs");
 }
 
-const SUB: Record<string, (args: string[]) => Promise<void> | void> = { serve, exec, worker, pool, "tool-host": toolHost, park, admission: admissionCmd, steps, enqueue: enqueueCmd, jobs, cancel, unpark };
+const SUB: Record<string, (args: string[]) => Promise<void> | void> = { serve, exec, worker, pool, "tool-host": toolHost, park, admission: admissionCmd, sched: schedCmd, steps, enqueue: enqueueCmd, jobs, cancel, unpark };
 
 export const commands = {
   pipeline: { summary: "pipeline switch and limits: on | off | drain | status | limit <step> --per-day N | resume <stage>[:<repo>]", run: (args: string[]) => pipeline(args) },
   runner: {
-    summary: "pipeline runner: serve | pool | tool-host | park | admission | steps | enqueue | jobs | cancel | unpark",
+    summary: "pipeline runner: serve | pool | tool-host | park | admission | sched | steps | enqueue | jobs | cancel | unpark",
     run: async (args: string[]) => {
       const f = args[0] ? SUB[args[0]] : undefined;
       if (!f) die(USAGE);
