@@ -472,6 +472,9 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["build_pod_runs", "image", "TEXT"],
   // Restarts of a build pod run from its first stage on a new volume when its volume's node stayed full (src/build/launcher.ts).
   ["build_pod_runs", "restarts", "INTEGER NOT NULL DEFAULT 0"],
+  // Time a build pod run's pods waited, unscheduled, for room on a node, and since when its current pod waits: its deadline counts neither (src/build/launcher.ts).
+  ["build_pod_runs", "waited_ms", "INTEGER NOT NULL DEFAULT 0"],
+  ["build_pod_runs", "waiting_since", "TEXT"],
 ];
 
 // Indexes on added columns: they can only be created once the column exists.
