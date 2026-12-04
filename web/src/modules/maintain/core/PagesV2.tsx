@@ -13,7 +13,7 @@ import { ItemRef } from "../../../ui/molecules/ItemRef";
 import { RowList } from "../../../ui/molecules/RowList";
 import { Section } from "../../../ui/molecules/Section";
 import { Page } from "../../../ui/organisms/Page";
-import { MergeTrain } from "./MergeTrain";
+import { MergeTrains } from "./MergeTrain";
 import { labelText, StateLine } from "./StateLine";
 
 const ref = (k: ItemKey) => `${k.repo}#${k.number}`;
@@ -98,11 +98,7 @@ export function QueueV2View(_: ViewProps) {
   return (
     <Page narrow title={t("Work queue")}>
       {live.length > 0 && <Section title={t("Tasks")}><TaskRows tasks={live} /></Section>}
-      {queued.map((r) => (
-        <Section key={r.repo} title={`${t("Merge queue")}: ${r.repo}`} count={r.entries.length}>
-          <MergeTrain r={r} />
-        </Section>
-      ))}
+      {queued.length > 0 && <Section title={t("Merge trains")} count={queued.reduce((n, r) => n + r.entries.length, 0)}><MergeTrains repos={d.repos} /></Section>}
       {queued.length === 0 && <Empty text={t("Nothing is queued to merge.")} />}
       {queued.length > 0 && idle.length > 0 && <p className="text-sm text-ink/60">{t("Nothing queued in {repos}", { repos: idle.join(", ") })}</p>}
     </Page>

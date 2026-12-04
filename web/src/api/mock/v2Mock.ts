@@ -213,7 +213,7 @@ function queueMock(): QueueResponse {
   const entry = (i: number): QueueEntryShape => {
     const [number, title, author] = QUEUE_PRS[i]!;
     return { title, author, url: null, githubState: "open", draft: false, createdAt: iso(-600), updatedAt: iso(-20), item: { repo: "craft-libs", number }, place: i + 1,
-      approver: "mira", weight: 5, head: "4c1d2e0", batch: null, redMain: false, line: "In the merge queue", label: "Working", delayed: false, refused: null };
+      approver: (["ochre-fox", "mira", null, "kiri-n"] as const)[i % 4] ?? null, weight: 5, head: "4c1d2e0", batch: null, redMain: false, line: "In the merge queue", label: "Working", delayed: false, refused: null };
   };
   const chk = (name: string, state: QueueCheckShape["state"], startMin: number | null, endMin: number | null, role: QueueCheckShape["role"] = "required", url: string | null = `https://github.com/example/craft-libs/actions/runs/${name.length}`): QueueCheckShape =>
     ({ name, role, state, startedAt: startMin === null ? null : iso(startMin), completedAt: endMin === null ? null : iso(endMin), url });
@@ -233,7 +233,7 @@ function queueMock(): QueueResponse {
       wait: { kind: "fixing", job: "docs (scorecard)", task: 51234 }, waitText: "docs (scorecard) failed with no PR named in the log; a model triages it in task #51234", feed: [ev(-50, "opened"), ev(-46, "ci-started"), ev(-30, "failed", { text: "docs (scorecard)" })], lands: null },
     { ...base(44, 4, "building", [927], -3, null), checks: [], wait: { kind: "building", note: null }, waitText: "building the car", feed: [ev(-3, "opened")], lands: null },
   ];
-  const photo = (number: number, title: string, place: number): QueueEntryShape => ({ ...entry(0), title, item: { repo: "photocraft", number }, place });
+  const photo = (number: number, title: string, place: number): QueueEntryShape => ({ ...entry(place), title, item: { repo: "photocraft", number }, place });
   const photoCars: QueueCarShape[] = [
     { ...base(61, 1, "running", [20076, 19963], -6, -4), of: 2, checks: [chk("Workspace / build", "running", -4, null), chk("Workspace / test", "pending", null, null)],
       wait: { kind: "checks", pending: ["Workspace / build", "Workspace / test"] }, waitText: "waiting for Workspace / build, Workspace / test", feed: [ev(-6, "opened"), ev(-4, "ci-started")],
