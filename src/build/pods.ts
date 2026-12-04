@@ -303,6 +303,8 @@ export type PodCtx = { s: KubeSettings; envId: string; taskId: number; stage: nu
 
 /** The PriorityClasses of build pods (buildPriorityClass). Workspaces and their session build pods have their own (workspace-pods.ts). */
 export const BUILD_CLASSES = { continue: "craft-build-continue", merge: "craft-merge", build: "craft-build" } as const;
+/** The value of `craft-build`, the lowest build class (the cluster defines the classes). */
+export const BUILD_CLASS_FLOOR = 1000;
 /**
  * `merge`: a task on the merge path (priority 0 or above: gate, merge, AutoCraft CI, red main fix) or for an urgent item;
  * `build`: the rest (PR builds, warm producers, nightly).

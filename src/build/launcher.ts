@@ -41,7 +41,7 @@ import { MirrorAllowlistWriter } from "./mirror-sources.ts";
 import {
   APP_LABEL, ARCH_LABEL, DISK_CONTAINER, MIRROR_WAIT_CONTAINER, POSTGRES_CONTAINER, POSTGRES_WAIT_CONTAINER, envSelector, FIRST_GROUP, groupsOf, CREATE_TRIES, kubeCapabilities, LIST_GRACE_MS, PACKAGES_CONTAINER, parsePrepared, PENDING_LIMIT_MS, PENDING_WARN_MS, PULL_LIMIT_MS,
   ciCheckout, PULL_REASONS, pvcSpec, stepMemory, warmEnvHash, quantity, sourcePod, STAGE_SOURCE, STAGE_TASK, stepCap, stepContainer, stepCpuMs, stepPod, STUCK_MS, taskLimits, taskPod, taskRequest, toolchainImage, uploadPod, uploadStage,
-  stepPeak, WARM_GC_CONTAINER, WARM_PUBLISH_CONTAINER, WARM_RESTORE_CONTAINER, type Group, type KubeSettings, laneOf, type PodCtx, planCpu, shrunkCpu, stepCpuOf, type StepCpu, type Prepared, type StepMemory, type WarmPod, warmCopyMemory, warmMemory,
+  stepPeak, WARM_GC_CONTAINER, WARM_PUBLISH_CONTAINER, WARM_RESTORE_CONTAINER, type Group, type KubeSettings, BUILD_CLASS_FLOOR, laneOf, type PodCtx, planCpu, shrunkCpu, stepCpuOf, type StepCpu, type Prepared, type StepMemory, type WarmPod, warmCopyMemory, warmMemory,
 } from "./pods.ts";
 import { autocraftVersion, recordTrimmedPublish, recordWarmBytes, releaseGc, takeGc, WARM_PRODUCER_REV, warmBytes } from "./warm-queue.ts";
 import { workspacePass, WorkspaceState } from "./workspace-launch.ts";
@@ -492,7 +492,7 @@ async function readView(c: EnvCtx): Promise<CapView> {
     // The build namespace's other pods (workspaces at their current, possibly raised, requests) come off their nodes' room;
     // build pods are counted by their runs' reservations. Pods in other namespaces are not readable: the scheduler places
     // a task pod (pods.ts taskPod: a preferred node), so a node full of those still takes no task.
-    const cap = computeCapacity({ nodes, pods, quota, reservations, settings: { archLabel, nodeReserve: reserve, buildPriority: 0 } });
+    const cap = computeCapacity({ nodes, pods, quota, reservations, settings: { archLabel, nodeReserve: reserve, buildPriority: BUILD_CLASS_FLOOR } });
     // The bound counts every node of the arch, Ready or not, cordoned or not: one that comes back may take the task.
     const arch = nodes.filter((n) => n.arch === archLabel);
     const room = arch.map((n) => ({ cpu: n.allocatable.cpu - reserve.cpu, mem: n.allocatable.mem - reserve.mem }));
@@ -619,12 +619,18 @@ async function start(c: EnvCtx, run: Run, taskId: number, key: string, view: Cap
 
 /**
  * Whether the task's item is started work of urgent weight, which puts a task below the merge path's priority on the merge
- * lane (pods.ts laneOf). Read when its task pod is made, so a weight set while the task waited counts.
+ * lane (pods.ts laneOf). Read when its task pod is made, so a weight set while the task waited counts. A failed read counts as
+ * not urgent: the pod starts in its priority's class rather than not at all.
  */
 async function urgentItem(c: EnvCtx, t: TaskRow): Promise<boolean> {
   if (t.number === null) return false;
-  const level = (await claimLevels(c.d.db, [{ repo: t.repo, number: t.number }])).get(`${t.repo}#${t.number}`);
-  return level !== undefined && weightTier(level) === URGENT_TIER;
+  try {
+    const level = (await claimLevels(c.d.db, [{ repo: t.repo, number: t.number }])).get(`${t.repo}#${t.number}`);
+    return level !== undefined && weightTier(level) === URGENT_TIER;
+  } catch (e) {
+    c.d.log(`pod launcher: task ${t.id}: could not read its item's weight (${(e as Error).message}); its pod takes its priority's class`);
+    return false;
+  }
 }
 
 /** Records the stage's pod on the run, then creates it on the run's node; throws when the create fails. */
