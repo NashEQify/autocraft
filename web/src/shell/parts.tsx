@@ -186,7 +186,7 @@ export function LiveDot() {
   return <Icon role="img" aria-label={label} className={cn("mx-1 shrink-0 text-[17px]", color)}><title>{label}</title></Icon>;
 }
 
-const CI_ORDER: MainCiState[] = ["green", "red", "running", "optional"];
+const CI_ORDER: MainCiState[] = ["green", "red", "running", "superseded", "optional"];
 
 /** Main CI of every repo at a glance: one dot and count per state, linking to the Main CI page. */
 export function MainCiDots() {

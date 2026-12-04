@@ -101,6 +101,25 @@ const later = "b".repeat(40);
 const mainRow = (sha: string, state: string, seen: string) => ({ repo: "app", head_sha: sha, branch: "main", state, failing: "[]", checks: "[]", committed_at: seen, headline: null, first_seen_at: seen, state_changed_at: seen, updated_at: seen });
 const panics = (test: string) => `---- ${test} stdout ----\nthread '${test}' panicked at src/x.rs:3:1:\nboom\n\nfailures:\n    ${test}\n`;
 
+test("a superseded default-branch head carries the failures of the newest head before it that CI tested", async () => {
+  const { mainFailingAt } = await import("../src/mainci/no-new.ts");
+  const db = await connectDb(":memory:");
+  await putRepos(db, { name: "app" });
+  const t0 = "2026-11-29T00:00:00.000Z", t1 = "2026-11-29T01:00:00.000Z", t2 = "2026-11-29T02:00:00.000Z";
+  const first = "c".repeat(40);
+  // Superseded before any tested head is kept: nothing to carry.
+  await db.run(db.k.insertInto("main_ci").values(mainRow(first, "superseded", t0)));
+  assert.deepEqual(await mainFailingAt(db, "app", first, Date.parse(t0) + 1000), []);
+  await db.run(db.k.insertInto("main_ci").values({ ...mainRow(main, "red", t1), failing: JSON.stringify([{ name: "linux / test", url: null }]) }));
+  const check: CheckFailures = { steps: [{ step: "test", keys: ["test a::t1"], targets: [], crash: false }], tests: ["a::t1"], summary: null, bad: null, runId: 1 };
+  await saveMainFailures(db, { repo: "app", headSha: main, state: "read", keys: { "linux / test": check }, reason: null, readAt: t1 });
+  await db.run(db.k.insertInto("main_ci").values(mainRow(later, "superseded", t2)));
+  const now = Date.parse(t2) + 1000;
+  assert.deepEqual(await mainFailingAt(db, "app", later, now), [{ id: "a::t1" }]);
+  assert.equal(await noNewFailures(db, "app", { head: "p", base: later }, [{ id: "a::t1" }], null, now), true);
+  assert.equal(await noNewFailures(db, "app", { head: "p", base: later }, [{ id: "a::t2" }], null, now), false);
+});
+
 test("a PR's failures are main's only where its run's merge commit held a red default branch", async () => {
   const db = await connectDb(":memory:");
   await putRepos(db, { name: "app" });

@@ -164,7 +164,7 @@ export async function pollMainCiIfDue(db: Db, client: Querier, now = Date.now())
 
 /**
  * `state`: what the branch counts as (derive()); `headState`: the newest head's own state, which differs while that head's checks
- * run after a red head. `failing` are the checks that failed at the head `state` comes from.
+ * run, or its run was superseded, after a red head. `failing` are the checks that failed at the head `state` comes from.
  */
 export type MainCiRepoRow = {
   repo: string; state: MainCiState; headState: MainCiState; branch: string; headSha: string; headline: string | null; committedAt: string | null;
@@ -190,12 +190,12 @@ export async function mainCiRepos(db: Db, hidden: HiddenRepos = [], nowMs: numbe
   }
   const texts = await autocraftTexts(db, out.map((r) => ({ repo: r.repo, headSha: from.get(r.repo)!.head_sha, state: from.get(r.repo)!.state })));
   for (const r of out) r.autocraft = texts.get(`${r.repo}\0${from.get(r.repo)!.head_sha}`) ?? null;
-  const weight: Record<MainCiState, number> = { red: 0, optional: 1, running: 2, none: 3, green: 4 };
+  const weight: Record<MainCiState, number> = { red: 0, optional: 1, running: 2, superseded: 3, none: 4, green: 5 };
   return out.sort((a, b) => weight[a.state] - weight[b.state] || a.repo.localeCompare(b.repo));
 }
 
 export function summarize(rows: { state: MainCiState }[]): Record<MainCiState, number> {
-  const s: Record<MainCiState, number> = { green: 0, red: 0, optional: 0, running: 0, none: 0 };
+  const s: Record<MainCiState, number> = { green: 0, red: 0, optional: 0, running: 0, superseded: 0, none: 0 };
   for (const r of rows) s[r.state]++;
   return s;
 }

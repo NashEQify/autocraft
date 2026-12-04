@@ -13,7 +13,7 @@ import { FailingChecks } from "./parts";
 import { ownerOfRepo } from "../../lib/links";
 import { safeHref } from "../../ui/safeHref";
 
-const STATES: MainCiState[] = ["red", "optional", "running", "none", "green"];
+const STATES: MainCiState[] = ["red", "optional", "running", "superseded", "none", "green"];
 const rank = (s: MainCiState) => STATES.indexOf(s);
 const sha7 = (s: string) => s.slice(0, 7);
 /** A page of the repo on GitHub, or null when its owner is not known. */
@@ -54,12 +54,12 @@ function Culprit({ r }: { r: MainCiRepo }) {
   return <Commit sha={c.sha} headline={c.headline} repo={r.repo} />;
 }
 
-/** The branch's state, and when it is red from an earlier head, that the newest head is still checking. */
+/** The branch's state, and when it is red from an earlier head, that the newest head is still checking or its run was superseded. */
 function StateCell({ r }: { r: MainCiRepo }) {
   return (
     <span className="inline-flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
       <MainCiBadge state={r.state} />
-      {r.headState !== r.state && <span className="text-xs text-ink/60">newest head checking</span>}
+      {r.headState !== r.state && <span className="text-xs text-ink/60">{r.headState === "superseded" ? "newest head superseded" : "newest head checking"}</span>}
     </span>
   );
 }

@@ -89,12 +89,15 @@ export interface Progress {
   mainCi: MainCiSummary;
 }
 
-/** CI on a repo's default branch: red = a gate check failed; optional = only optional checks failed; none = no checks. */
-export type MainCiState = "green" | "red" | "optional" | "running" | "none";
+/**
+ * CI on a repo's default branch: red = a gate check failed; optional = only optional checks failed; superseded = the run ended
+ * untested because a newer commit became the tip; none = no checks.
+ */
+export type MainCiState = "green" | "red" | "optional" | "running" | "superseded" | "none";
 export type MainCiSummary = Record<MainCiState, number>;
 export interface MainCiRepo {
   repo: RepoName;
-  /** What the branch counts as: red also while the newest head's checks run after a red head. */
+  /** What the branch counts as: red also while the newest head's checks run, or its run was superseded, after a red head. */
   state: MainCiState;
   /** The newest head's own state. */
   headState: MainCiState;

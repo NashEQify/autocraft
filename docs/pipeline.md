@@ -33,11 +33,12 @@ Each run searches from 10 minutes before the newest `updatedAt` stored, and once
 
 - `red`: a gate check failed. The gate checks are the ones named `gate`, as in CI fix; in a repo whose checks have no such name, any failed check that is not on the repo's optional-check list counts.
 - `optional`: only checks outside the gate, or only checks on the repo's optional-check list, failed.
+- `superseded`: the main CI turn check passed and every gate check was skipped: a newer tip of the branch superseded the run, which tested nothing. A run without a main CI turn check keeps its result below.
 - `running`: something is pending and no gate check failed.
 - `green`: every check passed or was skipped.
 - `none`: no checks.
 
-A repo whose newest head's checks have not ended after a red head stays red (see **No new failures** below); `main-ci` prints its state as `red/running` (`red/none`). For a red repo, the culprit is the first red head after the last green or optional one (its PR number is read from "Merge pull request #N" or a trailing "(#N)"), and `red_since` is when that head's state became red. `GET /api/main-ci` returns the summary and one entry per repo (red first); `GET /api/main-ci/summary` returns the counts alone, which `GET /api/progress` also carries as `mainCi`. A change of state bumps the `mainci` live topic.
+A repo whose newest head's checks have not ended after a red head stays red (see **No new failures** below); `main-ci` prints its state as `red/running` (`red/none`). A superseded head is never a result: the branch counts as its newest tested head (`red/superseded` after a red one), it is never the last green head, and the no-new-failures baseline at it is that tested head's failing set. For a red repo, the culprit is the first red head after the last green or optional one (its PR number is read from "Merge pull request #N" or a trailing "(#N)"), and `red_since` is when that head's state became red. `GET /api/main-ci` returns the summary and one entry per repo (red first); `GET /api/main-ci/summary` returns the counts alone, which `GET /api/progress` also carries as `mainCi`. A change of state bumps the `mainci` live topic.
 
 ## Embed
 
