@@ -35,9 +35,9 @@ Open items count by their label (Not started, Working, Waiting, Waiting for auth
 
 ## Pages
 
-The rail lists Home, Overview, Items, Work queue, Landings, Agents and Stats for everyone; Runner for operators and maintainers; a Reference group (Prompts, Environments, Downloads, Audit log); an Admin group (Users and access, Repos, Health, Instance settings, Inference, Storage, GitHub App, Discord, Limits), where Repos shows to everyone and the other pages to operators; and Help. A page the reader may not open is left out, and so is a group with no page left.
+The rail lists Home, Merge train, Overview, Items, Work queue, Agents and Stats for everyone; Runner for operators and maintainers; a Reference group (Prompts, Environments, Downloads, Audit log); an Admin group (Users and access, Repos, Health, Instance settings, Inference, Storage, GitHub App, Discord, Limits), where Repos shows to everyone and the other pages to operators; and Help. A page the reader may not open is left out, and so is a group with no page left.
 
-The project picker at the top of the rail (in the phone's navigation drawer) lists every repo the reader may see, and "All projects". The pick is kept in the browser and narrows the scoped pages only: Home, Overview, Items, Work queue, Landings and Stats. A scoped page keeps its project in its URL (`?repo=`), so a copied link shows the same list; opening a link with `?repo=X` shows X and leaves the pick as it is. The server applies the project only on routes marked `scoped` (`x-autocraft-scope`), and only to hide more. Pages reached by their own link, settings and every write show every repo the reader may see.
+The project picker at the top of the rail (in the phone's navigation drawer) lists every repo the reader may see, and "All projects". The pick is kept in the browser and narrows the scoped pages only: Home, Overview, Items, Work queue, Merge train and Stats. A scoped page keeps its project in its URL (`?repo=`), so a copied link shows the same list; opening a link with `?repo=X` shows X and leaves the pick as it is. The server applies the project only on routes marked `scoped` (`x-autocraft-scope`), and only to hide more. Pages reached by their own link, settings and every write show every repo the reader may see.
 
 ### Home (`/`)
 
@@ -68,7 +68,7 @@ links to the list behind it; a part only operators and maintainers may see says 
 - **Throughput** (last 24 hours): PRs merged by AutoCraft (a person started or approved it) and by hand, per hour as columns and per
   repo (links to Items' merged PRs of the repo); approval to merge p50 and p90; reviews, fix-ups and implementations that ended done
   (links to Agents).
-- **Merge trains**, per repo with a queue (links to its Landings): PRs queued, cars in CI and about how many minutes the last has
+- **Merge trains**, per repo with a queue (links to its Merge train page): PRs queued, cars in CI and about how many minutes the last has
   left, cars rebuilt in 24 hours by reason (default branch moved outside the queue, a PR left, a PR was ejected, no check reported,
   the car below ended), and the car CI jobs and runs still queued more than 10 minutes, each named.
 - **AutoCraft queues**: tasks queued and running (links to Agents), pipeline jobs running against the job ceiling, pending GitHub
@@ -110,12 +110,13 @@ One item pane. It reads the item (`GET /api/v2/items/<repo>/<n>`: `view()`'s lab
 
 ### Work queue (`/queue`)
 
-`GET /api/v2/agents`: **Tasks**, the running and queued tasks. Under them one line counts the PRs queued to merge, says when the next car lands and links to Landings. Read only.
+`GET /api/v2/agents`: **Tasks**, the running and queued tasks. Under them one line counts the PRs queued to merge, says when the next car lands and links to the Merge train page. Read only.
 
-### Landings (`/landings`)
+### Merge train (`/merge-train`)
 
 `GET /api/v2/queue`: when the queued PRs land. Read only.
 
+- **Add PR** (for whoever runs a repo): a pull request as a link, `repo#12` or `#12` with a repo picked. It sends `merge` for it through `POST /api/v2/request`, as a typed command: it approves the merge and queues it, and a PR nobody started goes straight to the merge queue. The reply line says what ran, or why nothing did.
 - Filters, kept in the URL: All or Mine (PRs the reader queued or wrote), one repo (`?repo=`), and words in the title, the number or a login.
 - Per repo with entries, a line with its cars, the PRs waiting, when the last car lands and the red cars, then one list grouped by car, from the one that lands next. A car's head has its state icon, what it waits on ("Waits on build (~14:39), then test"), a short bar from its CI start to its late estimate, and its landing estimate ("~14:41 · in 3 min", the late estimate in its tip); a red car, and every car built on it, does not land as it is. The head opens the car's times, integration PR, checks and timeline. Under it each PR is one row: number, title, who queued it (the merge rule when no one did), and a red main or refused mark.
 - **Next car**: the queued PRs in no car, with when the next car leaves and lands, or why it has no time yet.

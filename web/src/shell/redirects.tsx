@@ -57,7 +57,7 @@ const REDIRECTS: [path: string, element: ReactElement][] = [
     [`${p}/:repo/:number/:kind`, <ItemRedirect />],
   ]),
   ...["queue/*", "next", "next/*", "work"].map((p): [string, ReactElement] => [p, <RedirectTo to="/queue" search="" />]),
-  ...["merge-queue", "batches", "batches/*"].map((p): [string, ReactElement] => [p, <RedirectTo to="/landings" search="" />]),
+  ...["merge-queue", "batches", "batches/*"].map((p): [string, ReactElement] => [p, <RedirectTo to="/merge-train" search="" />]),
   ["model-queue", <RedirectTo to="/agents" search="" />],
   ["github-activity", <RedirectTo to="/audit" search="" />],
   ...["now", "activity", "stuck"].map((p): [string, ReactElement] => [p, <RedirectTo to="/" search="" />]),

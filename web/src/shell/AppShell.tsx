@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { NavLink, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { Dialog } from "radix-ui";
-import { AirplaneLandingIcon, BookOpenIcon, CaretRightIcon, ChartLineUpIcon, CpuIcon, GaugeIcon, GearSixIcon, HouseIcon, ListBulletsIcon, ListIcon, MagnifyingGlassIcon, QuestionIcon, QueueIcon, RobotIcon, SidebarSimpleIcon, XIcon, type Icon } from "@phosphor-icons/react";
+import { BookOpenIcon, CaretRightIcon, ChartLineUpIcon, CpuIcon, GaugeIcon, GearSixIcon, HouseIcon, ListBulletsIcon, ListIcon, MagnifyingGlassIcon, QuestionIcon, QueueIcon, RobotIcon, SidebarSimpleIcon, TrainIcon, XIcon, type Icon } from "@phosphor-icons/react";
 import { t, tk } from "../../../src/i18n/index.ts";
 import { modules } from "../registry";
 import { can } from "../registry/permissions";
@@ -37,10 +37,10 @@ interface Page {
 
 const MAIN: Page[] = [
   { to: "/", label: tk("Home"), icon: HouseIcon },
+  { to: "/merge-train", label: tk("Merge train"), icon: TrainIcon },
   { to: "/overview", label: tk("Overview"), icon: GaugeIcon },
   { to: "/items", label: tk("Items"), icon: ListBulletsIcon },
   { to: "/queue", label: tk("Work queue"), icon: QueueIcon },
-  { to: "/landings", label: tk("Landings"), icon: AirplaneLandingIcon },
   { to: "/agents", label: tk("Agents"), icon: RobotIcon },
   { to: "/stats", label: tk("Stats"), icon: ChartLineUpIcon, also: ["/main-ci"] },
 ];
@@ -196,7 +196,7 @@ function PhoneTabs({ rail }: { rail: Rail }) {
               <Ico aria-hidden className="text-[20px]" />
               {!!count && <span className="num absolute -right-3.5 -top-1 rounded-full bg-accent px-1 text-[10px] font-semibold leading-[14px] text-white">{count}</span>}
             </span>
-            {p.to === "/queue" ? t("Queue") : t(p.label)}
+            {p.to === "/queue" ? t("Queue") : p.to === "/merge-train" ? t("Trains") : t(p.label)}
           </NavLink>
         );
       })}
@@ -268,7 +268,7 @@ export function AppShell() {
     "g o": () => navigate("/overview"),
     "g i": () => navigate("/items"),
     "g q": () => navigate("/queue"),
-    "g l": () => navigate("/landings"),
+    "g m": () => navigate("/merge-train"),
     "g s": () => navigate("/stats"),
   });
 

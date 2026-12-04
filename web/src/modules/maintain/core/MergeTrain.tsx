@@ -1,6 +1,6 @@
 // The merge trains on the Work queue as one list per repo, grouped by car: the car that lands next first, then the PRs waiting for the
 // next car. A group's head says when its car lands; each PR row says who queued it. Filters narrow it to the viewer's own PRs, one repo
-// or words in the title. A car's head opens its checks and timeline. The last landed cars and the PRs ejected in the last day fold away.
+// or words in the title; "Add PR" approves a PR's merge and queues it. A car's head opens its checks and timeline. The last landed cars and the PRs ejected in the last day fold away.
 import { useId, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { CaretRightIcon, CheckCircleIcon, CircleDashedIcon, CircleNotchIcon, XCircleIcon } from "@phosphor-icons/react";
@@ -18,6 +18,7 @@ import { cn } from "../../../ui/cn";
 import { DisclosurePanel } from "../../../ui/molecules/DisclosurePanel";
 import { SearchField } from "../../../ui/molecules/SearchField";
 import { Segmented } from "../../../ui/molecules/Segmented";
+import { AddPr } from "./AddPr";
 import { CarDetail, Feed, waitLine } from "./CarDetail";
 
 type Repo = QueueResponse["repos"][number];
@@ -222,7 +223,7 @@ function RepoTrain({ r, keep, filtering, now, showName }: { r: Repo; keep: (e: Q
 }
 
 /** The trains of every repo with something queued, with the filters above them. Filters live in the URL so a link keeps them. */
-export function MergeTrains({ repos }: { repos: Repo[] }) {
+export function MergeTrains({ repos, onAdded }: { repos: Repo[]; onAdded: () => void }) {
   const now = useNow(60_000);
   const { login } = useUser();
   const [params, setParams] = useSearchParams();
@@ -250,6 +251,7 @@ export function MergeTrains({ repos }: { repos: Repo[] }) {
           </Select>
         )}
         <div className="min-w-[12rem] flex-1"><SearchField label={t("Find a PR")} placeholder={t("Title, number or login")} value={q} onChange={(v) => set("q", v)} /></div>
+        <AddPr repos={repos.map((r) => r.repo)} preferred={repo} onAdded={onAdded} />
       </div>
       {list.map((r) => <RepoTrain key={r.repo} r={r} keep={keep} filtering={filtering} now={now} showName={!repo} />)}
       {list.length === 0 && (
