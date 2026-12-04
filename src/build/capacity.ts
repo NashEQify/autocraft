@@ -62,8 +62,8 @@ export type Capacity = {
   countFit(request: Res): number;
   /**
    * Holds room for a request that does not fit now (the head of the build queue): deducts it from the node closest to fitting
-   * it (a worker before a control-plane node), down to no room, and from the quota, which may go below none, so later calls
-   * fit only beside it. Returns that node, or null with none.
+   * it (a worker before a control-plane node) and from the quota; both may go below none, so later calls fit only beside it,
+   * also after a release. Returns that node, or null with none.
    */
   hold(request: Res): string | null;
 };
@@ -227,19 +227,17 @@ export function computeCapacity(input: CapacityInput): Capacity {
       // The first of the closest, in the order a pod is placed in; a worker before any control-plane node.
       let best: NodeFree | null = null;
       for (const n of ordered()) if (!best || (cp(n) === cp(best) && share(n, r) > share(best, r))) best = n;
-      if (best) {
-        best.free.cpu = Math.max(0, best.free.cpu - r.cpu);
-        best.free.mem = Math.max(0, best.free.mem - r.mem);
-      }
+      if (best) { best.free.cpu -= r.cpu; best.free.mem -= r.mem; }
       takeQuota(r, 1);
       return best?.name ?? null;
     },
     countFit(r) {
       if (r.cpu <= 0 && r.mem <= 0) return 0;
       let n = 0;
-      for (const node of nodes) n += Math.min(r.cpu > 0 ? Math.floor(node.free.cpu / r.cpu) : Infinity, r.mem > 0 ? Math.floor(node.free.mem / r.mem) : Infinity);
+      // Held room can leave a node or the quota below none: that counts as no pods, never fewer.
+      for (const node of nodes) n += Math.max(0, Math.min(r.cpu > 0 ? Math.floor(node.free.cpu / r.cpu) : Infinity, r.mem > 0 ? Math.floor(node.free.mem / r.mem) : Infinity));
       if (quota) for (const [k] of QUOTA_KEYS) if (quota[k] !== undefined && (r[k] ?? 0) > 0) n = Math.min(n, Math.floor(quota[k]! / r[k]!));
-      return n;
+      return Math.max(0, n);
     },
   };
 }

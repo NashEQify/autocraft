@@ -386,7 +386,8 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
     else if (v) {
       const head = waiting as { id: number; res: Res; held: boolean } | null, w = head?.res ?? null;
       if (w) {
-        const held = head!.held ? `; its room is held for it, as it has waited over ${cfg.buildHeadReserveMinutes} min` : "";
+        const waited = cfg.buildHeadReserveMinutes ? `, as it has waited at least ${cfg.buildHeadReserveMinutes} min` : "";
+        const held = head!.held ? `; its room is held for it${waited}` : "";
         const line = `New tasks wait for build pod capacity: the next needs ${cpuText(w.cpu)} CPU and ${gib(w.mem)} of memory${held}`;
         ctx.pending.push(line);
         // Counted after the hold: room held for the head is not free.
