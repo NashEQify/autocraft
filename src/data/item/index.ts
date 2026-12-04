@@ -10,7 +10,7 @@ import {
 } from "../../item/contract.ts";
 import type { Effect, EffectRow } from "../../effects/contract.ts";
 import type { Command } from "../../commands/contract.ts";
-import type { TaskSpec } from "../../task/contract.ts";
+import type { FindingClass, TaskSpec } from "../../task/contract.ts";
 
 export { ciMedianMsOf, medianMs } from "./ci-duration.ts";
 export { ciReadRows, type CiReadRow } from "./ci-read.ts";
@@ -585,6 +585,24 @@ export async function insertEventLine(db: Db, line: Omit<EventLine, "id">, event
 export async function eventApplied(db: Db, item: ItemKey, eventKey: string): Promise<boolean> {
   const q = queryDb(db);
   return !!(await q.get(q.k.selectFrom("item_events").select("id").where("repo", "=", item.repo).where("number", "=", item.number).where("event_key", "=", eventKey)));
+}
+
+/**
+ * The post-merge finding an issue is the automatic fix of (src/effects/followups.ts onPostMergeFinding): the merged item, from
+ * the issue's `regression-fix:<merged>:<issue>` event, and the finding's class, from the merged item's filing effect. Null when
+ * the issue is no such fix; `class` is absent for a filing that did not record one. 2 statements.
+ */
+export async function postMergeFindingOf(db: Db, issue: ItemKey): Promise<{ merged: ItemKey; class?: FindingClass } | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("item_events").select("event_key").where("repo", "=", issue.repo).where("number", "=", issue.number)
+    .where("event_key", "like", "regression-fix:%").orderBy("id").limit(1));
+  const m = r?.event_key ? /^regression-fix:(.+)#([1-9][0-9]*):([1-9][0-9]*)$/.exec(r.event_key) : null;
+  if (!m || Number(m[3]) !== issue.number) return null;
+  const merged: ItemKey = { repo: m[1]!, number: Number(m[2]) };
+  const filing = (await effectsOf(db, merged)).find((e) => e.effect.kind === "open-issue" && e.effect.regression
+    && (e.result as { number?: unknown } | null)?.number === issue.number && (e.effect.repo ?? merged.repo) === issue.repo);
+  const cls = filing?.effect.kind === "open-issue" ? filing.effect.class : undefined;
+  return { merged, ...(cls && { class: cls }) };
 }
 
 /**

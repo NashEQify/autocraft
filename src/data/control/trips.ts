@@ -142,7 +142,7 @@ export async function resumeTrips(db: Db, keys: string[], by: string): Promise<{
   return out;
 }
 
-/** A repo's merge breaker (`merge:<repo>`), which a post-merge review's security, data-loss or unclassed finding trips (src/item/merge-breaker.ts); null for any other key. */
+/** A repo's merge breaker (`merge:<repo>`), which pauses its merges for AutoCraft's own runaway work or an operator's pause (src/item/merge-breaker.ts); null for any other key. */
 export const mergeBreakerRepo = (key: string): string | null => (key.startsWith("merge:") && key.length > "merge:".length ? key.slice("merge:".length) : null);
 
 /** Clears one breaker; throws `TripError` for a key that names no breaker, or for one that is not paused. */

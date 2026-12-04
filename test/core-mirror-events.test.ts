@@ -274,7 +274,7 @@ test("a sweep a restart interrupted goes on after the last item it saved, and it
   const rerun: number[] = [];
   let stopAt = 40;
   const deps: Partial<SweepDeps> = {
-    liftMergeBreakers: async () => [], rowsOffMirror: async () => [], strandedTasks: async () => [], liveRuns: async () => [], restingRowsWithWork: async () => [],
+    liftPostMergeTrips: async () => [], rowsOffMirror: async () => [], strandedTasks: async () => [], liveRuns: async () => [], restingRowsWithWork: async () => [],
     openItemsWithoutRow: async () => [], ensureItemRows: async () => [] as never, mergeCallLive: async () => false,
     itemsInStates: async (_db, _states, o) => items.filter((k) => !o?.after || k.number > o.after.number).slice(0, o?.limit ?? 200),
     loadItemRow: async (_db, item) => row(item),
