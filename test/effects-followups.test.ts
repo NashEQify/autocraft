@@ -104,7 +104,10 @@ test("a post-merge review's classed blocking findings, security and data loss to
   const securityIssue = { repo: ITEM.repo, number: numbers.get(security.title)! };
   assert.ok(await loadItemRow(db, securityIssue), "the security issue is taken up for the automatic fix");
   assert.deepEqual(await postMergeFindingOf(db, securityIssue), { merged: ITEM, class: "security" }, "its fix finds the merged PR and the class");
-  assert.equal(await postMergeFindingOf(db, { repo: ITEM.repo, number: numbers.get(issues[4]!.title)! }), null, "an unclassed finding's issue is no automatic fix");
+  assert.equal(await postMergeFindingOf(db, { repo: ITEM.repo, number: numbers.get(issues[3]!.title)! }), null, "an unclassed finding's issue is no automatic fix");
+  // A later review of the item repeating a classed finding's text without its class files nothing again.
+  const later = await postMergeEffects(db, ITEM, 6, { summary: "s", findings: [{ title: "Token printed in the log", detail: "Again.", blocking: false }] });
+  assert.equal(later.length, 0, "the class prefix does not make the same finding new");
   await tdb.close();
 });
 

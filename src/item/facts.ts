@@ -921,7 +921,7 @@ export function pausesOf(o: { row: ItemRow; repo: string; repoOn: boolean; pipel
     if (auto && !o.pipelineOn) out[step] = { ref: refs.switch("*"), by: "switch", step };
     else if (auto && !o.repoOn) out[step] = { ref: refs.switch(o.repo), by: "switch", step };
     else if (auto && o.outside && o.trips.has(OUTSIDE_SURGE_KEY)) out[step] = { ref: "surge", by: "surge", step };
-    // The repo's merge breaker (AutoCraft's own runaway work, or an operator's pause; src/item/merge-breaker.ts) pauses every merge of the repo but the red-main PR's.
+    // The repo's merge breaker (nothing trips it now; src/item/merge-breaker.ts) pauses every merge of the repo but the red-main PR's.
     else if (step === "merge" && !o.endsBreaker && o.trips.has(mergeBreakerKey(o.repo))) out[step] = { ref: refs.breaker("merge", o.repo), by: "breaker", step };
     else if (step === "merge" && o.mergeLimit) out[step] = { ref: refs.limit("merge"), by: "limit", step, until: o.mergeLimit.until };
   }

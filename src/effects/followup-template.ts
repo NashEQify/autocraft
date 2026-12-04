@@ -6,7 +6,8 @@ import { dropMarkup, scrubMarkdown, settle } from "../task/review/public-text.ts
 export const ISSUE_TITLE_MAX = 120;
 export const ISSUE_BODY_MAX = 6000;
 
-export const ISSUE_TEMPLATE = "_AI-generated issue ({model}). Not a maintainer decision._\n\nFollow-up to #{number}{found}.\n\n{body}\n\nLocation: `{file}:{line}` (only when the finding names a file)\n\n{found}: \", which merged: its post-merge review found a security problem\" (or \"data loss\") for a security or data-loss finding of a post-merge review; else nothing";
+// {found} is empty, or, for a security or data-loss finding of a post-merge review, ", which merged: its post-merge review found a security problem" (or "data loss").
+export const ISSUE_TEMPLATE = "_AI-generated issue ({model}). Not a maintainer decision._\n\nFollow-up to #{number}{found}.\n\n{body}\n\nLocation: `{file}:{line}` (only when the finding names a file)";
 
 /** The post-merge finding classes a follow-up names in its title and first line, so maintainers see them in the item queue. */
 export type NamedClass = "security" | "data-loss";
@@ -14,6 +15,14 @@ export const isNamedClass = (c: string | undefined): c is NamedClass => c === "s
 const CLASS_PREFIX: Record<NamedClass, string> = { security: "Security: ", "data-loss": "Data loss: " };
 /** What the post-merge review found, as the follow-up's text says it. */
 export const CLASS_FOUND: Record<NamedClass, string> = { security: "a security problem", "data-loss": "data loss" };
+
+/** `title` without a class prefix, so a classed finding and the same text unclassed read as one finding. */
+export const classless = (title: string): string => {
+  for (const prefix of Object.values(CLASS_PREFIX)) if (title.toLowerCase().startsWith(prefix.toLowerCase())) return title.slice(prefix.length);
+  return title;
+};
+/** `title` as filed under each class prefix, and as it is. */
+export const classVariants = (title: string): string[] => [title, ...Object.keys(CLASS_PREFIX).map((c) => classTitle(c as NamedClass, title))];
 
 /** `title` with the class's prefix (unless it starts with it already), cut to `max`. */
 export function classTitle(cls: NamedClass, title: string, max = ISSUE_TITLE_MAX): string {

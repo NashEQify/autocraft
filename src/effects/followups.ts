@@ -12,7 +12,7 @@ import { listQuietPrs, loadQuiet } from "../data/security/index.ts";
 import { gateRepo } from "../github/guard.ts";
 import { loadRepos, openIssueTitles } from "../data/mirror/index.ts";
 import { knownOwner } from "../owners.ts";
-import { classTitle, issueBody, issueTitle, isNamedClass, refusal } from "./followup-template.ts";
+import { classless, classTitle, classVariants, issueBody, issueTitle, isNamedClass, refusal } from "./followup-template.ts";
 import { FINDING_CLASSES, type FindingClass, type FollowUp, type TaskResult } from "../task/contract.ts";
 import type { Effect } from "./contract.ts";
 
@@ -62,13 +62,13 @@ async function notFiled(db: Db, item: ItemKey, effects: IssueEffect[]): Promise<
   const filed = new Map<string, (string | null)[]>();
   for (const r of await effectsOf(db, item)) {
     if (r.effect.kind !== "open-issue" || r.state === "failed") continue;
-    const k = findingKey(r.effect.title);
+    const k = findingKey(classless(r.effect.title));
     (filed.get(k) ?? filed.set(k, []).get(k)!).push(r.effect.key);
   }
   const open = new Set<string>();
   const byRepo = Map.groupBy(effects, (e) => e.repo ?? item.repo);
-  for (const [repo, es] of byRepo) for (const t of await openIssueTitles(db, repo, es.map((e) => e.title))) open.add(`${repo}\u0000${t}`);
-  return effects.filter((e) => !open.has(`${e.repo ?? item.repo}\u0000${e.title}`) && !(filed.get(findingKey(e.title)) ?? []).some((key) => key !== e.key));
+  for (const [repo, es] of byRepo) for (const t of await openIssueTitles(db, repo, es.flatMap((e) => classVariants(e.title)))) open.add(`${repo}\u0000${t}`);
+  return effects.filter((e) => !classVariants(e.title).some((t) => open.has(`${e.repo ?? item.repo}\u0000${t}`)) && !(filed.get(findingKey(classless(e.title))) ?? []).some((key) => key !== e.key));
 }
 
 /**
@@ -163,7 +163,12 @@ export async function postMergeEffects(db: Db, item: ItemKey, taskId: number, re
     const named = isNamedClass(cls) ? cls : undefined;
     const shown = named && t ? classTitle(named, t) : t;
     const body = issueBody({ number: item.number, body: bodyText, file, line, ...(named && { found: named }) });
-    if (!t || refusal([title, bodyText, shown, body], login)) return;
+    const refused = !t ? "its title is empty once cleaned" : refusal([title, bodyText, shown, body], login);
+    if (refused) {
+      // A blocking finding that cannot be filed is still said somewhere: the task result alone would hold it.
+      if (block) console.log(`core: a blocking post-merge finding of ${itemId(item)} (task ${taskId}) is not filed: ${refused}`);
+      return;
+    }
     const e: IssueEffect = { item, as: null, key, kind: "open-issue", title: shown, body, ...(cls ? { regression: true, class: cls } : {}) };
     const k = findingKey(t);
     if (block) {

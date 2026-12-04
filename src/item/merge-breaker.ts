@@ -1,8 +1,6 @@
 // A repo's merge breaker (design 5.1 paused): `merge:<repo>` pauses every merge of the repo (facts.ts pausesOf) but the
-// red-main PR's. It is for AutoCraft's own runaway work, such as its own merges turning the default branch red again and again,
-// or for an operator's pause; never for a bug a review finds in code that landed: a post-merge review's blocking findings get
-// follow-up issues, fixed through ordinary pull requests (src/effects/followups.ts). Operators and the repo's maintainers
-// resume it.
+// red-main PR's. Nothing trips it now. A bug a review finds in code that landed, or a red default branch, never does: a post-merge review's blocking findings get follow-up issues,
+// fixed through ordinary pull requests (src/effects/followups.ts). It is kept for a future trigger. Operators and the repo's maintainers resume an open one.
 import { loadTrips, resumeTrips } from "../data/control/index.ts";
 import type { Db } from "../db/index.ts";
 

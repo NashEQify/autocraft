@@ -588,21 +588,23 @@ export async function eventApplied(db: Db, item: ItemKey, eventKey: string): Pro
 }
 
 /**
- * The post-merge finding an issue is the automatic fix of (src/effects/followups.ts onPostMergeFinding): the merged item, from
- * the issue's `regression-fix:<merged>:<issue>` event, and the finding's class, from the merged item's filing effect. Null when
- * the issue is no such fix; `class` is absent for a filing that did not record one. 2 statements.
+ * The post-merge finding an issue follows up (src/effects/followups.ts postMergeEffects): the merged item and the finding's class,
+ * from the filing effect whose result is the issue, so it needs no event and holds whoever implements the issue. Null when no
+ * classed filing made the issue; `class` is absent for a filing that did not record one. 1 statement.
  */
 export async function postMergeFindingOf(db: Db, issue: ItemKey): Promise<{ merged: ItemKey; class?: FindingClass } | null> {
   const q = queryDb(db);
-  const r = await q.get(q.k.selectFrom("item_events").select("event_key").where("repo", "=", issue.repo).where("number", "=", issue.number)
-    .where("event_key", "like", "regression-fix:%").orderBy("id").limit(1));
-  const m = r?.event_key ? /^regression-fix:(.+)#([1-9][0-9]*):([1-9][0-9]*)$/.exec(r.event_key) : null;
-  if (!m || Number(m[3]) !== issue.number) return null;
-  const merged: ItemKey = { repo: m[1]!, number: Number(m[2]) };
-  const filing = (await effectsOf(db, merged)).find((e) => e.effect.kind === "open-issue" && e.effect.regression
-    && (e.result as { number?: unknown } | null)?.number === issue.number && (e.effect.repo ?? merged.repo) === issue.repo);
-  const cls = filing?.effect.kind === "open-issue" ? filing.effect.class : undefined;
-  return { merged, ...(cls && { class: cls }) };
+  const rows = await q.all(q.k.selectFrom("effects").select(EFFECT_COLS).where("kind", "=", "open-issue").where("state", "=", "done")
+    .where("result", "like", `%"number":${issue.number}%`).orderBy("id"));
+  for (const r of rows) {
+    const row = effectRowOf(r as EffectDbRow);
+    const e = row.effect;
+    if (e.kind !== "open-issue" || !e.regression) continue;
+    const made = row.result as { number?: unknown; repo?: unknown } | null;
+    if (made?.number !== issue.number || (typeof made.repo === "string" ? made.repo : e.repo ?? e.item.repo) !== issue.repo) continue;
+    return { merged: e.item, ...(e.class && { class: e.class }) };
+  }
+  return null;
 }
 
 /**
