@@ -388,7 +388,8 @@ async function postChecks(db: Db, runs: CiRunRow[], c: PostCtx): Promise<number>
       status = "in_progress";
       // -1: posted while no step ran yet.
       bytes = t?.state === "running" ? t.logBytes : -1;
-      out = liveOutput(t, t ? tails.get(t.id)?.text ?? "" : "");
+      const tail = t ? tails.get(t.id) : undefined;
+      out = liveOutput(t, tail?.text ?? "", tail?.step ?? null);
       if (r.posted === "in_progress") {
         const stepChanged = out.title !== r.postedTitle;
         if (!stepChanged && (bytes === r.postedBytes || c.nowMs() - Date.parse(r.postedAt ?? "") < LIVE_EVERY_MS)) continue;

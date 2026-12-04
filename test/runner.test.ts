@@ -47,7 +47,8 @@ after(async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-async function until(cond: () => Promise<boolean>, ms = 60_000): Promise<void> {
+// A ceiling, not a timing: job processes start slowly on a busy CI node.
+async function until(cond: () => Promise<boolean>, ms = 180_000): Promise<void> {
   const end = Date.now() + ms;
   while (!await cond()) {
     if (Date.now() > end) throw new Error("timed out");

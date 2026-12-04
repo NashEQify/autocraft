@@ -85,9 +85,11 @@ export async function chooseTasks(inputs: ClaimInputs, o: ChooseOptions): Promis
     // Untrusted-code builds run only while their feature's switch is on for the repo.
     const feature = SWITCHED.find(([step]) => step === t.step)?.[1];
     if (feature && !o.config.repo(t.repo).buildFeature(feature)) continue;
-    // Operator smoke tests, the security fix's builds and a repo's CI (src/autoci, on by the repo's own setting) run anywhere;
-    // pipeline builds only where taskInScope says so.
-    if (t.step !== "smoke-test" && t.step !== "fix-check" && t.step !== AUTOCRAFT_CI_STEP && !taskInScope(inputs.tracked.get(t.repo), refsOf(t, inputs), inputs.startedRefs)) continue;
+    // Operator smoke tests, the security fix's builds and a repo's CI (src/autoci, on by the repo's own setting) run anywhere,
+    // and a warm build in any tracked repo: warmPass queued it for a covered repo (warm-queue.ts warmCoverage), whatever its switch.
+    // Pipeline builds run only where taskInScope says so.
+    if (t.step === WARM_STEP ? !inputs.tracked.has(t.repo)
+      : t.step !== "smoke-test" && t.step !== "fix-check" && t.step !== AUTOCRAFT_CI_STEP && !taskInScope(inputs.tracked.get(t.repo), refsOf(t, inputs), inputs.startedRefs)) continue;
     // A warm build waits for its repo's interval and takes the newest default-branch head, with the plan this environment runs.
     let head = t.headSha, base = t.baseSha;
     if (t.step === WARM_STEP) {

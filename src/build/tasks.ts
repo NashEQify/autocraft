@@ -106,6 +106,10 @@ export function parsePlan(v: unknown): TaskStep[] {
       if (typeof o.postgres !== "boolean") throw new BuildError(400, `${where}.postgres must be a boolean`);
       if (o.postgres) step.postgres = true;
     }
+    if (o.cpuFromRequest !== undefined) {
+      if (typeof o.cpuFromRequest !== "boolean") throw new BuildError(400, `${where}.cpuFromRequest must be a boolean`);
+      if (o.cpuFromRequest) step.cpuFromRequest = true;
+    }
     return step;
   });
 }

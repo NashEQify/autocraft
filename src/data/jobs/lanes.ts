@@ -137,6 +137,22 @@ export async function saveSweepMark(db: Db, mark: SweepMark): Promise<void> {
 }
 
 /**
+ * The code version (src/runner/core-health.ts codeVersion) that last queued a sweep: new code queues one at once, since a
+ * reducer change can change the wait of an item no event will touch (src/runner/core-schedule.ts).
+ */
+export const CORE_SWEEP_VERSION = "core_sweep_version";
+
+export async function loadSweepVersion(db: Db): Promise<string | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("lane_state").select(["value"]).where("kind", "=", "mark").where("step", "=", CORE_SWEEP_VERSION).where("repo", "=", ""));
+  return r?.value ?? null;
+}
+
+export async function saveSweepVersion(db: Db, version: string): Promise<void> {
+  await saveLaneState(db, [{ kind: "mark", step: CORE_SWEEP_VERSION, value: version }]);
+}
+
+/**
  * How far a sweep job got (src/item/sweep.ts SweepCursor, as JSON): one lane_state cursor row that names its job, so a sweep a
  * runner restart interrupted goes on where it stopped and a new sweep job starts from the first item.
  */

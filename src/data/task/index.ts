@@ -99,13 +99,18 @@ export async function queuedTasks(db: Db, o?: { repo?: string; kinds?: TaskKind[
 /**
  * The queued tasks with the part of their item's row the routing reads (RouteRow), oldest first, for a routing pass: the tasks carry
  * no instruction or result (both null), so a task is loaded whole (loadTask) before it runs. Tasks of an item with no row are left out.
+ * `sched`: what the scheduler's score reads beside them: the item's rank score (item_rank; null: none) and whether the task's session
+ * is live and holds a workspace.
  */
-export async function queuedRouteCands(db: Db): Promise<{ task: Task; row: RouteRow }[]> {
+export async function queuedRouteCands(db: Db): Promise<{ task: Task; row: RouteRow; sched: { rank: number | null; kept: boolean } }[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("tasks as t").innerJoin("item_state as s", (j) => j.onRef("s.repo", "=", "t.repo").onRef("s.number", "=", "t.number"))
+    .leftJoin("item_rank as r", (j) => j.onRef("r.repo", "=", "t.repo").onRef("r.number", "=", "t.number"))
+    .leftJoin("item_sessions as ss", (j) => j.onRef("ss.id", "=", "t.session_id").on("ss.state", "=", "live").on("ss.workspace_id", "is not", null))
     .select(["t.id", "t.repo", "t.number", "t.kind", "t.scope", "t.pushes", "t.trigger", "t.requested_by", "t.requested_via", "t.head_at_start", "t.state", "t.outcome",
       "t.pushed_head", "t.tries", "t.infra_failures", "t.not_before", "t.session_id", "t.created_at", "t.ended_at",
-      "s.kind as item_kind", "s.state as item_state", "s.goal", "s.weight", "s.wait_kind", "s.red_main", "s.started_by", "s.started_at", "s.started_via", "s.approved_by", "s.approved_at", "s.approved_via"])
+      "s.kind as item_kind", "s.state as item_state", "s.goal", "s.weight", "s.wait_kind", "s.red_main", "s.started_by", "s.started_at", "s.started_via", "s.approved_by", "s.approved_at", "s.approved_via",
+      "r.score as rank", "ss.id as kept"])
     .where("t.state", "=", "queued").orderBy("t.created_at").orderBy("t.id"));
   const by = (login: string | null, at: string | null, via: string | null): By | null => (login === null || at === null ? null : { login, at, via: (via ?? "github") as Via });
   return rows.map((r) => ({
@@ -116,6 +121,7 @@ export async function queuedRouteCands(db: Db): Promise<{ task: Task; row: Route
       approved: by(r.approved_by as string | null, r.approved_at as string | null, r.approved_via as string | null),
       redMain: parse<RouteRow["redMain"]>(r.red_main as string | null, null), wait: r.wait_kind === null ? null : { kind: r.wait_kind as NonNullable<RouteRow["wait"]>["kind"] },
     },
+    sched: { rank: r.rank === null || r.rank === undefined ? null : Number(r.rank), kept: r.kept !== null && r.kept !== undefined },
   }));
 }
 
@@ -551,6 +557,23 @@ export async function endedRunsOfRunningTasks(db: Db, o?: { taskId?: number }): 
     .where((eb: any) => eb.not(eb.exists(eb.selectFrom("task_runs as n").select(eb.lit(1).as("one")).whereRef("n.task_id", "=", "r.task_id").whereRef("n.id", ">", "r.id"))));
   if (o?.taskId !== undefined) sel = sel.where("r.task_id", "=", o.taskId);
   return (await q.all(sel.orderBy("r.id"))).map((r: unknown) => runOf(r as RunDbRow));
+}
+
+/**
+ * The agent run of each remote call among `callIds` (task_runs.call_id) that has one (remote_calls.run_id): the run whose
+ * transcript is at `/agents/<run>/transcript`. Ids that are not remote call numbers are skipped.
+ */
+export async function agentRunsOfCalls(db: Db, callIds: readonly (string | null)[]): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  const ids = [...new Set(callIds.filter((c): c is string => c !== null && /^\d{1,15}$/.test(c)).map(Number))];
+  if (!ids.length) return out;
+  const q = queryDb(db);
+  for (const part of kx.chunks(ids)) {
+    for (const r of await q.all(q.k.selectFrom("main.remote_calls").select(["id", "run_id"]).where(kx.inList(db, "id", part, "bigint")).where("run_id", "is not", null))) {
+      out.set(String(r.id), Number(r.run_id));
+    }
+  }
+  return out;
 }
 
 /** A task's newest run: its id and whether it is open; null when the task has none. */
