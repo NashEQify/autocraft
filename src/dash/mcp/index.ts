@@ -295,7 +295,7 @@ export const TOOLS = [
 export const WORKFLOW_READ_TOOLS = [
   {
     name: "get_item",
-    description: "One item as every surface shows it: its state and state line, the goal, whether a full review applies, its weight, who started, approved and holds it, the open question (id, kind, text, what a yes runs, and the options), the plan's parts, the current task, its place in the merge queue, a linked item, and the last 10 history entries. A viewer sees a quiet item's state only.",
+    description: "One item as every surface shows it: its state and state line, the goal, whether a full review applies, its weight, who started, approved and holds it, the open question (id, kind, text, what a yes runs, and the options), the plan's parts, the current task, its place in the merge queue, a linked item, and the last 10 history entries. Operators and maintainers also get the current task's tries, each with the link to its transcript (the running try's live). A viewer sees a quiet item's state only.",
     inputSchema: { type: "object", additionalProperties: false, required: ["item"], properties: { item: { type: "string", description: ITEM_HELP } } },
     annotations: { readOnlyHint: true },
   },
@@ -1098,9 +1098,9 @@ async function getWorkflowItem(env: McpEnv, raw: unknown): Promise<ToolResult> {
   await needWorkflowItem(env, r);
   const user = await env.user(false);
   // An item the mirror has not caught up with yet (just opened) is read from GitHub first.
-  let got = await getItemV2(env.db, user, r);
+  let got = await getItemV2(env.db, user, r, { link: (p) => link(env, p) });
   if (!got) {
-    const m = await readMissing(env.db, r, () => getItemV2(env.db, user, r), MISSING_READ_WAIT_MS);
+    const m = await readMissing(env.db, r, () => getItemV2(env.db, user, r, { link: (p) => link(env, p) }), MISSING_READ_WAIT_MS);
     got = m.found;
     if (!got) {
       throw new HttpError(404, m.pending
