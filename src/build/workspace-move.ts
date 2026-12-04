@@ -673,7 +673,7 @@ async function sendTree(io: MoveIo, ns: string, pod: string, stdinFile: string |
   const stop = new AbortController();
   const extra = stdinFile?.startsWith("/work/") ? [stdinFile.slice("/work/".length)] : [];
   const recv = execMoved(io, ns, pod, ["sh", "-c", RECEIVE_SH, "receive", "/work"], { stdin: pipe, timeoutMs: TREE_TIMEOUT_MS }).finally(() => pipe.close());
-  recv.then((r) => { if (r.exitCode !== 0 || r.error) stop.abort(); }, () => stop.abort());
+  void recv.then((r) => { if (r.exitCode !== 0 || r.error) stop.abort(); }, () => stop.abort());
   const send = execInWorkspace(io.db, io.api, io.workspaceId, ["sh", "-c", SNAPSHOT_SH, "snapshot", "/work", ...extra], {
     onStdout: (b) => pipe.push(b), maxOut: 64 * 1024, timeoutMs: TREE_TIMEOUT_MS, signal: stop.signal,
   }).then((r) => {
