@@ -41,7 +41,7 @@ import { MirrorAllowlistWriter } from "./mirror-sources.ts";
 import {
   APP_LABEL, ARCH_LABEL, DISK_CONTAINER, MIRROR_WAIT_CONTAINER, POSTGRES_CONTAINER, POSTGRES_WAIT_CONTAINER, envSelector, FIRST_GROUP, groupsOf, CREATE_TRIES, kubeCapabilities, LIST_GRACE_MS, PACKAGES_CONTAINER, parsePrepared, PENDING_LIMIT_MS, PENDING_WARN_MS, PULL_LIMIT_MS,
   ciCheckout, PULL_REASONS, pvcSpec, stepMemory, warmEnvHash, quantity, sourcePod, STAGE_SOURCE, STAGE_TASK, stepCap, stepContainer, stepCpuMs, stepPod, STUCK_MS, taskLimits, taskPod, taskRequest, toolchainImage, uploadPod, uploadStage,
-  stepPeak, WARM_GC_CONTAINER, WARM_PUBLISH_CONTAINER, WARM_RESTORE_CONTAINER, type Group, type KubeSettings, type PodCtx, planCpu, type StepCpu, type Prepared, type StepMemory, type WarmPod, warmCopyMemory, warmMemory,
+  stepPeak, WARM_GC_CONTAINER, WARM_PUBLISH_CONTAINER, WARM_RESTORE_CONTAINER, type Group, type KubeSettings, type PodCtx, planCpu, shrunkCpu, stepCpuOf, type StepCpu, type Prepared, type StepMemory, type WarmPod, warmCopyMemory, warmMemory,
 } from "./pods.ts";
 import { autocraftVersion, recordTrimmedPublish, recordWarmBytes, releaseGc, takeGc, WARM_PRODUCER_REV, warmBytes } from "./warm-queue.ts";
 import { workspacePass, WorkspaceState } from "./workspace-launch.ts";
@@ -445,7 +445,7 @@ async function requestOf(c: EnvCtx, repo: string, step: string, requires: Requir
   // A task with a `postgres` step holds its sidecar's room too (the service is in its requirements, tasks.ts).
   const postgres = !!requires.services?.includes("postgres");
   const lim = taskLimits(c.s, memory, extra, postgres);
-  return { res: { ...toRes(taskRequest(c.s, memory, extra, postgres, planCpu(c.s, sizing.cpu, plan))), limCpu: lim.cpuM, limMem: lim.memBytes, ephReq: lim.ephRequest, ephLim: lim.ephLimit }, memory };
+  return { res: { ...toRes(taskRequest(c.s, memory, extra, postgres, planCpu(c.s, stepCpuOf(c.s, sizing, plan), plan))), limCpu: lim.cpuM, limMem: lim.memBytes, ephReq: lim.ephRequest, ephLim: lim.ephLimit }, memory };
 }
 
 /** This pass's capacity view for the env (see CapView); the reads happen on the first call that needs them. */
@@ -809,7 +809,11 @@ async function advance(c: EnvCtx, run: Run): Promise<void> {
         // disruption; only a first pod that never ran has an unbound volume.
         const kind = pendingKind(pod, age, run.stage !== STAGE_TASK || run.disruptions > 0);
         const stuck = sched?.reason === "Unschedulable" && age > STUCK_STAGE_MS;
-        if (stuck && shrinkable(run, t, pod, why)) return shrink(c, run, t, pod, why);
+        if (stuck && run.stage >= FIRST_GROUP && shrinkable(why)) {
+          const plan = json<TaskStep[]>(t.plan, []);
+          const request = shrunkCpu(c.s, stepCpuOf(c.s, await sizingOf(c, t.repo), plan), plan, run.stage - FIRST_GROUP, podCpuM(pod));
+          if (request !== null) return shrink(c, run, t, pod, why, request);
+        }
         if (run.stage !== STAGE_TASK && stuck && run.restarts < MAX_RESTARTS) return restart(c, run, t, pod, why);
         if (kind === "capacity-wait") {
           const restarted = run.restarts >= MAX_RESTARTS ? ` after ${MAX_RESTARTS} restarts on other nodes` : "";
@@ -865,22 +869,18 @@ async function disrupted(c: EnvCtx, run: Run, t: TaskRow, pod: KPod | null, why:
 
 /** The largest CPU request (millicores) of a pod's containers. */
 const podCpuM = (pod: KPod): number => Math.max(0, ...[...pod.spec?.initContainers ?? [], ...pod.spec?.containers ?? []].map((x) => Math.ceil(quantity(x.resources?.requests?.cpu ?? "0") * 1000)));
-const MIN_CPU_M = 1000;
 
-/** A pinned step pod that is short of CPU only (not memory or storage) and requests more than the floor. */
-function shrinkable(run: Run, t: TaskRow, pod: KPod, why: string): boolean {
-  const n = groupsOf(json<TaskStep[]>(t.plan, [])).length;
-  return run.stage >= FIRST_GROUP && run.stage < FIRST_GROUP + n && /Insufficient cpu/.test(why) && !/Insufficient (memory|ephemeral-storage)/.test(why) && podCpuM(pod) > MIN_CPU_M;
-}
+/** A pod short of CPU only, not memory or storage (the caller checks that it is a step pod). */
+const shrinkable = (why: string): boolean => /Insufficient cpu/.test(why) && !/Insufficient (memory|ephemeral-storage)/.test(why);
 
 /**
- * A pinned step pod its node had no room for in CPU within STUCK_STAGE_MS runs on that node with half the CPU request (at least
- * one core; the limit stays): CPU is compressible, and the finished earlier stages stay. The run's reservation drops to the new
- * request, and createPod caps the step containers' requests by it. Not a failed attempt.
+ * A pinned step pod its node had no room for in CPU within STUCK_STAGE_MS runs on that node with a smaller CPU request (pods.ts
+ * shrunkCpu: half, never below what its and later stages' test steps need; the limit stays): CPU is compressible, and the finished earlier stages
+ * stay. The run's reservation drops to the new request, and createPod caps the step containers' requests by it. Not a failed attempt.
  */
-async function shrink(c: EnvCtx, run: Run, t: TaskRow, pod: KPod, why: string): Promise<void> {
+async function shrink(c: EnvCtx, run: Run, t: TaskRow, pod: KPod, why: string, request: number): Promise<void> {
   const { db } = c.d;
-  const old = podCpuM(pod), request = Math.max(MIN_CPU_M, Math.floor(old / 2));
+  const old = podCpuM(pod);
   const where = run.node ?? pod.spec?.nodeName ?? "its node";
   const cores = (m: number) => String(m / 1000);
   c.d.log(`pod launcher: task ${run.task_id}: ${where} had no room for stage ${run.stage} (${why}); running it with a CPU request of ${cores(request)}`);
@@ -1123,7 +1123,7 @@ async function createStage(c: EnvCtx, run: Run, t: TaskRow, stage: number): Prom
       };
     }
     memory = await repoMemory(db, t.repo, c.s);
-    cpu = (await sizingOf(c, t.repo)).cpu;
+    cpu = stepCpuOf(c.s, await sizingOf(c, t.repo), plan);
     let use: WarmUse | undefined;
     // A network group before an offline group (the dependency fetch) copies CARGO_HOME from the node's version, whether or not
     // the offline group starts warm from it, so the fetch downloads only what it lacks; a warm producer's fetch starts empty,

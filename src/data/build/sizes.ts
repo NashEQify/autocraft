@@ -3,8 +3,8 @@
 //
 // Memory, first match wins: an operator's size (as it is); the history size (the median build's peak as request, the highest peak
 // with headroom as limit, from the last AUTO_DAYS days of measured builds in Kubernetes environments); an OOM floor (kept under the
-// history size); else the environment's. CPU, per plan step: the typical cores its runs in the same builds used (cpuHistory), which
-// pods.ts stepCpu keeps between the environment's request and limit. Warm target: an operator's choice, or automatic from the size of the repository's last
+// history size); else the environment's. CPU, per plan step: the typical cores and CPU-seconds its runs in the same builds used
+// (cpuHistory), which pods.ts stepCpuOf and stepCpu turn into a request between the environment's request and limit. Warm target: an operator's choice, or automatic from the size of the repository's last
 // published warm version.
 import type { TaskResult } from "../../../web/src/api/types.ts";
 import type { Db } from "../../db/index.ts";
@@ -53,7 +53,7 @@ const larger = (a: StepMemory, b: StepMemory): StepMemory => ({ requestBytes: Ma
 export const autoWarmTarget = (bytes: number | null, reflink: boolean): WarmTarget =>
   (!bytes ? "none" : reflink || warmTmpfsBytes(bytes) > AUTO_TMPFS_MAX_BYTES ? "pvc" : "tmpfs");
 
-type History = { mem: RepoSizing["history"]; cpu: RepoSizing["cpu"] };
+type History = { mem: RepoSizing["history"] } & Pick<RepoSizing, "cpu" | "cpuSeconds">;
 const historyCache = new WeakMap<Db, Map<string, { at: number; v: History }>>();
 const forget = (db: Db, repos: string[]): void => { for (const r of repos) historyCache.get(db)?.delete(r); };
 
@@ -96,12 +96,18 @@ function memoryHistory(rows: { results: string; plan: string }[]): RepoSizing["h
 }
 
 /**
- * The typical cores each plan step used, in millicores: per step name with at least AUTO_MIN_BUILDS measured runs, the median of
- * the newest AUTO_BUILDS runs' average cores (CPU time over run time). A run counts when the step ran to its end (any exit code,
- * the tests may fail), not when it timed out or was OOM-killed, and only after AUTO_CPU_MIN_MS, below which the start dominates.
+ * The typical cores each plan step used, in millicores, and the CPU-seconds it took: per step name with at least AUTO_MIN_BUILDS
+ * measured runs, the median of the newest AUTO_BUILDS runs' average cores (CPU time over run time), and with as many passing runs,
+ * the median of the newest AUTO_BUILDS passing runs' CPU time. A run counts when the step ran to its end (for the cores any exit
+ * code, the tests may fail; a failing test run may stop early, so its CPU time does not count), not when it timed out or was
+ * OOM-killed, and only after AUTO_CPU_MIN_MS, below which the start dominates.
  */
-export function cpuHistory(rows: { results: string }[]): RepoSizing["cpu"] {
-  const byStep = new Map<string, number[]>();
+export function cpuHistory(rows: { results: string }[]): Pick<RepoSizing, "cpu" | "cpuSeconds"> {
+  const cores = new Map<string, number[]>(), secs = new Map<string, number[]>();
+  const add = (m: Map<string, number[]>, step: string, v: number) => {
+    const seen = m.get(step) ?? m.set(step, []).get(step)!;
+    if (seen.length < AUTO_BUILDS) seen.push(v);
+  };
   for (const r of rows) {
     let results: TaskResult[];
     try {
@@ -112,13 +118,14 @@ export function cpuHistory(rows: { results: string }[]): RepoSizing["cpu"] {
     if (!Array.isArray(results)) continue;
     for (const x of results) {
       if (!x || typeof x.step !== "string" || typeof x.cpuMs !== "number" || !(x.cpuMs > 0) || !(x.durationMs >= AUTO_CPU_MIN_MS) || x.timedOut || x.oomKilled || x.exitCode === null) continue;
-      const seen = byStep.get(x.step) ?? byStep.set(x.step, []).get(x.step)!;
-      if (seen.length < AUTO_BUILDS) seen.push(x.cpuMs / x.durationMs);
+      add(cores, x.step, x.cpuMs / x.durationMs);
+      if (x.exitCode === 0) add(secs, x.step, x.cpuMs / 1000);
     }
   }
-  const out: Record<string, number> = {};
-  for (const [step, cores] of byStep) if (cores.length >= AUTO_MIN_BUILDS) out[step] = Math.ceil(median(cores) * 10) * 100;
-  return out;
+  const cpu: Record<string, number> = {}, cpuSeconds: Record<string, number> = {};
+  for (const [step, xs] of cores) if (xs.length >= AUTO_MIN_BUILDS) cpu[step] = Math.ceil(median(xs) * 10) * 100;
+  for (const [step, xs] of secs) if (xs.length >= AUTO_MIN_BUILDS) cpuSeconds[step] = Math.round(median(xs));
+  return { cpu, cpuSeconds };
 }
 
 type SizeRow = { repo: string; memory_request_bytes: number; memory_limit_bytes: number; updated_at: string; reason: string; warm_target: string; memory_source: string };
@@ -161,11 +168,11 @@ export async function loadSizings(db: Db, repos: string[] | "all"): Promise<Map<
   ]));
   const byRepo = new Map<string, { results: string; plan: string }[]>();
   for (const r of hist) (byRepo.get(r.repo) ?? byRepo.set(r.repo, []).get(r.repo)!).push(r);
-  for (const repo of stale) cache.set(repo, { at: now, v: { mem: memoryHistory(byRepo.get(repo) ?? []), cpu: cpuHistory(byRepo.get(repo) ?? []) } });
+  for (const repo of stale) cache.set(repo, { at: now, v: { mem: memoryHistory(byRepo.get(repo) ?? []), ...cpuHistory(byRepo.get(repo) ?? []) } });
   const rowOf = new Map(sizes.map((r) => [r.repo, r]));
   const sizeOf = new Map(bytes.map((r) => [r.key.slice("warm_bytes:".length), Number(r.value)]));
   for (const repo of names) {
-    const row = rowOf.get(repo), { mem: history, cpu } = cache.get(repo)!.v;
+    const row = rowOf.get(repo), { mem: history, cpu, cpuSeconds } = cache.get(repo)!.v;
     const own = row ? { requestBytes: Number(row.memory_request_bytes), limitBytes: Number(row.memory_limit_bytes) } : null;
     const [memory, memorySource]: [StepMemory | null, MemorySource] =
       own && row!.memory_source === "operator" ? [own, "operator"]
@@ -177,7 +184,7 @@ export async function loadSizings(db: Db, repos: string[] | "all"): Promise<Map<
     const auto = autoWarmTarget(b, reflink);
     const set = row?.warm_target;
     out.set(repo, {
-      repo, memory, memorySource, history, cpu,
+      repo, memory, memorySource, history, cpu, cpuSeconds,
       warmTarget: isTarget(set) ? set : auto, warmSource: (isTarget(set) ? "operator" : "auto") satisfies WarmSource, autoWarmTarget: auto, warmBytes: b,
       reflink, updatedAt: row?.updated_at ?? null, reason: row?.reason ?? null,
     });

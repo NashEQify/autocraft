@@ -148,7 +148,8 @@ export type ClaimInputs = {
   pendingUpdate: UpdateSpec | null;
 };
 export type EnvPassState = { envs: EnvRecord[]; tasks: Map<string, EnvTasks>; reservations: { node: string; cpuM: number; memBytes: number }[] };
-export type LogTail = { text: string; bytes: number; truncated: boolean };
+/** `step`: the step of the newest chunk read (null without one). */
+export type LogTail = { text: string; bytes: number; truncated: boolean; step: string | null };
 
 export type StepMemory = { requestBytes: number; limitBytes: number };
 export type WarmTarget = "none" | "tmpfs" | "pvc";
@@ -160,6 +161,8 @@ export type RepoSizing = {
   history: (StepMemory & { builds: number }) | null;
   /** Per plan step name, the millicores its measured runs typically used (sizes.ts cpuHistory); a step without enough runs is absent. */
   cpu: Record<string, number>;
+  /** Per plan step name, the CPU-seconds its measured passing runs typically took (sizes.ts cpuHistory). */
+  cpuSeconds: Record<string, number>;
   warmTarget: WarmTarget; warmSource: WarmSource; autoWarmTarget: WarmTarget; warmBytes: number | null; updatedAt: string | null; reason: string | null;
   /** Whether the build nodes reflink a warm copy into a pod's volume (loadWarmReflink). */
   reflink: boolean;
