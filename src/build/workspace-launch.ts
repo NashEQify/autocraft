@@ -105,6 +105,13 @@ export const PREPARE_TRIES = 3;
 const PREPARE_RETRY_MS = 30_000;
 /** A pod pinned to a warm node that the scheduler cannot place there for this long starts again on another warm node, or cold on any node. */
 export const WARM_PLACE_MS = 3 * 60_000;
+/**
+ * WARM_PLACE_MS when the scheduler says the warm node lacks the CPU or memory requested: workspaces never preempt, so a
+ * full node rarely frees up soon.
+ */
+export const WARM_FULL_MS = 30_000;
+/** How long a warm node the scheduler found without the CPU or memory requested is passed over for new warm starts. */
+export const WARM_FULL_MARK_MS = 5 * 60_000;
 /** Warm nodes a start tries before it goes cold: each takes WARM_PLACE_MS of the READY_LIMIT_MS a session waits. */
 export const WARM_NODE_TRIES = 3;
 /**
@@ -144,6 +151,11 @@ export class WorkspaceState {
   lowerFailed = new Map<number, string>();
   /** Why the nodes could not be read for the warm choice, logged when it changes. */
   nodesError: string | null = null;
+  /**
+   * Warm nodes a pinned workspace pod found without the CPU or memory it requests, until when (WARM_FULL_MARK_MS). The runner
+   * reads only its own namespace's pods, so the scheduler's answer is the one view of the room other namespaces' pods take.
+   */
+  fullUntil = new Map<string, number>();
   /** The nodes' warm status, shared with the build-task launcher (it refreshes it); null: no workspace starts warm. */
   warm: WarmStatus | null = null;
   /** Resolves when nothing runs in the background (tests). */
@@ -221,6 +233,7 @@ async function envPass(c: Ctx): Promise<void> {
   const ns = s.namespace;
   const [pods, pvcs] = await Promise.all([api.listPods(ns, workspaceEnvSelector(c.env.id)), api.listPvcs(ns, workspaceEnvSelector(c.env.id))]);
   c.pass = await loadWorkspacePass(c.d.db, c.env.id, c.now());
+  markFull(c, pods);
   c.release = await sessionRelease(c);
   c.waitPark = await waitParkOf(c);
   for (const w of c.pass.rows) if (!c.state.busy.has(w.id)) await advance(c, w, pods, pvcs);
@@ -571,7 +584,26 @@ function unusableNodes(c: Ctx): Promise<ReadonlyMap<string, string>> {
   })();
 }
 
-/** The warm choice for a fresh volume, without the nodes that take no pods and those this start has `tried`. */
+/** The scheduler's message when it cannot place the pod for lack of CPU or memory on the node it may go to, else null. */
+function fullMessage(pod: KPod | undefined): string | null {
+  const sched = pod?.status?.conditions?.find((x) => x.type === "PodScheduled");
+  return sched?.status === "False" && /Insufficient (cpu|memory)/.test(sched.message ?? "") ? sched.message! : null;
+}
+
+/** Marks the warm nodes this pass's pinned pods were refused on for lack of room (fullUntil), and drops expired marks. */
+function markFull(c: Ctx, pods: readonly KPod[]): void {
+  const now = c.now();
+  for (const [n, until] of c.state.fullUntil) if (until <= now) c.state.fullUntil.delete(n);
+  for (const w of c.pass.rows) {
+    const node = w.state === "starting" && w.volume_fresh === 1 ? warmOf(w)?.use?.node : undefined;
+    if (node && fullMessage(pods.find((p) => p.metadata.name === w.pod))) c.state.fullUntil.set(node, now + WARM_FULL_MARK_MS);
+  }
+}
+
+/**
+ * The warm choice for a fresh volume, without the nodes that take no pods and those this start has `tried`. Nodes marked full
+ * are passed over while a warm choice remains without them.
+ */
 async function pickWarm(c: Ctx, w: WorkspaceRow, target: WarmTarget, image: string, prepared: WorkspacePrepared, checkout: string, tried: readonly string[] = []): Promise<ReturnType<typeof chooseWarm>> {
   const key = warmKeyOf(w.repo);
   const nodes = c.state.warm?.warmNodesFor(key) ?? [];
@@ -582,9 +614,17 @@ async function pickWarm(c: Ctx, w: WorkspaceRow, target: WarmTarget, image: stri
     const n = r.node ?? warmOf(r)?.use?.node;
     if (n && r.id !== w.id) load.set(n, (load.get(n) ?? 0) + 1);
   }
-  return chooseWarm({
+  const choice = (skip: ReadonlyMap<string, string>) => chooseWarm({
     target, key, image, toolchain: c.state.warm?.toolchainOf(image) ?? null, prepared, checkout, nodes, skip, load, memoryLimitBytes: quantity(c.s.workspaceMemoryLimit),
   });
+  const now = c.now();
+  const full = new Map(skip);
+  for (const n of nodes) if ((c.state.fullUntil.get(n.node) ?? 0) > now && !full.has(n.node)) full.set(n.node, "had no room recently");
+  if (full.size > skip.size) {
+    const d = choice(full);
+    if (d.use) return d;
+  }
+  return choice(skip);
 }
 
 /**
@@ -767,8 +807,10 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[], pvcs: KPvc[]): Pro
     }
     const sched = pod.status?.conditions?.find((x) => x.type === "PodScheduled");
     const warm = warmOf(w);
-    if (warm?.use && w.volume_fresh === 1 && sched?.status === "False" && now - Date.parse(w.pod_created_at ?? w.state_at) > WARM_PLACE_MS) {
-      return warmElsewhere(c, w, warm, warm.use, clean(sched.message ?? sched.reason ?? "not scheduled"));
+    if (warm?.use && w.volume_fresh === 1 && sched?.status === "False") {
+      if (now - Date.parse(w.pod_created_at ?? w.state_at) > (fullMessage(pod) ? WARM_FULL_MS : WARM_PLACE_MS)) {
+        return warmElsewhere(c, w, warm, warm.use, clean(sched.message ?? sched.reason ?? "not scheduled"));
+      }
     }
     // A resume onto a kept volume, which local-path pins to its node (`node`): a pod that cannot go there may mean the node is gone.
     if (w.volume_fresh === 0 && w.node !== null && sched?.status === "False" && now - Date.parse(w.pod_created_at ?? w.state_at) > RESUME_PENDING_MS) {
