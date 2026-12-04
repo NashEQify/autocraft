@@ -65,7 +65,7 @@ export async function saveMergeSettings(db: Db, repo: string, p: MergeSettingsPa
   if (p.takeoverHours !== undefined) rows.push({ key: REPO_SETTINGS.reviewTakeoverHours.name, repo, value: String(p.takeoverHours) });
   await saveSettings(db, rows, by, { action: "merge-settings", target: repo, details: p });
   const now = (await mergeSettingsOf(db, [repo])).get(repo)!;
-  if (now.takeoverHours !== was.takeoverHours) await replanHeld(db, repo);
+  if (now.takeoverHours !== was.takeoverHours) void replanHeld(db, repo).catch((e: unknown) => console.error(`merge settings: ${repo}: held items not re-planned: ${e instanceof Error ? e.message : String(e)}`));
   return { was, now };
 }
 
