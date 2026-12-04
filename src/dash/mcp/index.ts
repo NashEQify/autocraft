@@ -15,7 +15,7 @@ import { MAX_CALLS_MAX } from "../../remote/max-calls.ts";
 import { parseItemRef } from "../api/item-ref.ts";
 import * as v2Queue from "../api/v2/queue.ts";
 import * as adm from "../api/admin.ts";
-import { mergeSettingsOf, takeoverDaysText } from "../../merge/settings.ts";
+import { mergeSettingsOf, takeoverHoursText } from "../../merge/settings.ts";
 import { MERGE_CHECK_NAME } from "../../item/contract.ts";
 import { allVisibleRepos, needVisible, visibleTo } from "../api/visible.ts";
 import { mayRunRepo } from "../repo-access.ts";
@@ -420,7 +420,7 @@ export const REPO_CONTROL_TOOLS = [
   },
   {
     name: "set_merge_settings",
-    description: "Sets a repository's merge train settings. quiet_minutes (0 to 30, default 2): a car closes once no PR was approved for this long. hold_minutes (1 to 120), or hold_auto true for the default of its CI time / 6 clamped to 5 to 15 minutes: the oldest waiting PR waits at most this long. runs (1 to 8, default 4): the most car CI runs in flight. beta (0 to 10, default 1): how readily a car stacks on a running one. takeover_days (0 to 90, default 3): the days a maintainer's changes-requested review stands with no activity of the author before AutoCraft makes the requested changes, proves them and dismisses the review; 0 turns that off. Operators, and maintainers with write access to the repository. list_repos shows the settings.",
+    description: "Sets a repository's merge train settings. quiet_minutes (0 to 30, default 2): a car closes once no PR was approved for this long. hold_minutes (1 to 120), or hold_auto true for the default of its CI time / 6 clamped to 5 to 15 minutes: the oldest waiting PR waits at most this long. runs (1 to 8, default 4): the most car CI runs in flight. beta (0 to 10, default 1): how readily a car stacks on a running one. takeover_hours (0 to 2160, default 24): the hours a maintainer's changes-requested review stands with no activity of the author before AutoCraft makes the requested changes, proves them and dismisses the review; 0 turns that off. Operators, and maintainers with write access to the repository. list_repos shows the settings.",
     inputSchema: {
       type: "object", additionalProperties: false, required: ["repo"],
       properties: {
@@ -428,7 +428,7 @@ export const REPO_CONTROL_TOOLS = [
         quiet_minutes: { type: "integer", minimum: 0, maximum: 30 }, hold_minutes: { type: "integer", minimum: 1, maximum: 120 },
         hold_auto: { type: "boolean", description: "true: the hold limit follows the repository's CI time again." },
         runs: { type: "integer", minimum: 1, maximum: 8 }, beta: { type: "number", minimum: 0, maximum: 10 },
-        takeover_days: { type: "integer", minimum: 0, maximum: 90 },
+        takeover_hours: { type: "integer", minimum: 0, maximum: 2160 },
       },
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -1673,14 +1673,14 @@ async function setBuildFeature(env: McpEnv, raw: unknown): Promise<ToolResult> {
 
 /** set_merge_settings: POST /api/repos/merge-settings. */
 async function setMergeSettingsTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
-  const { a, user, repo } = await settingsRepo(env, raw, { repo: "repo", quiet_minutes: "count", hold_minutes: "count", hold_auto: "flag", runs: "count", beta: "number", takeover_days: "count" }, ["repo"]);
+  const { a, user, repo } = await settingsRepo(env, raw, { repo: "repo", quiet_minutes: "count", hold_minutes: "count", hold_auto: "flag", runs: "count", beta: "number", takeover_hours: "count" }, ["repo"]);
   if (a.hold_minutes !== undefined && a.hold_auto === true) throw new BadArgs(`give "hold_minutes" or "hold_auto", not both`);
   const json = {
-    name: repo, quietMinutes: a.quiet_minutes, runs: a.runs, beta: a.beta, takeoverDays: a.takeover_days,
+    name: repo, quietMinutes: a.quiet_minutes, runs: a.runs, beta: a.beta, takeoverHours: a.takeover_hours,
     holdMinutes: a.hold_auto === true ? "auto" : a.hold_minutes,
   };
   const r = await adm.setMergeSettings(env.db, reqOf(user, { method: "POST", json }));
-  const text = (x: typeof r.now) => `quiet ${x.quietMinutes} min, hold ${x.holdMinutes === null ? "auto" : `${x.holdMinutes} min`}, runs ${x.runs}, beta ${x.beta}, review takeover ${takeoverDaysText(x.takeoverDays)}`;
+  const text = (x: typeof r.now) => `quiet ${x.quietMinutes} min, hold ${x.holdMinutes === null ? "auto" : `${x.holdMinutes} min`}, runs ${x.runs}, beta ${x.beta}, review takeover ${takeoverHoursText(x.takeoverHours)}`;
   return { text: `The merge train of ${repo}: ${text(r.now)} (was ${text(r.was)}).` };
 }
 

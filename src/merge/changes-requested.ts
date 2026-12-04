@@ -79,7 +79,7 @@ export function standingReviews(reviews: readonly WriterReview[], instructed: In
 
 /**
  * The review takeover's clock: the latest of the standing reviews and the author's last activity (a push, a comment, a review or
- * a reply on a review thread), from which review_takeover_days count. Null with no standing review.
+ * a reply on a review thread), from which review_takeover_hours count. Null with no standing review.
  */
 export function takeoverClock(reviews: readonly StandingReview[], authorActiveAt: string | null): string | null {
   if (!reviews.length) return null;
@@ -115,6 +115,20 @@ export async function readGate(db: Db, q: Querier, repo: string, number: number,
   if (!reviews) return { failures: await markGateFailures(db, repo, number, at) };
   await saveGates(db, [gateRow(repo, number, reviews, at)]);
   return { reviews };
+}
+
+let reviewIdsClient: Querier | undefined;
+
+/**
+ * A live read of a PR's writer reviews for a stored reading that lacks a holding review's id or submission time (item facts, after
+ * the step that found it): a success is stored like any reading, so the takeover's time follows from it; a failure counts no failed
+ * read, since nothing waits on this one. The client does not wait out a rate limit inside the reducer's late reads.
+ */
+export async function readReviewIds(db: Db, repo: string, number: number): Promise<void> {
+  // Loaded here: the mirror module sits above the item core, which calls this.
+  const { Client } = await import("../mirror.ts");
+  const reviews = await readReviews(reviewIdsClient ??= new Client(1000, undefined, { waits: false }), repo, number, (line) => console.warn(line));
+  if (reviews) await saveGates(db, [gateRow(repo, number, reviews, new Date().toISOString())]);
 }
 
 /**

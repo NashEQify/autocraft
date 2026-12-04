@@ -10,6 +10,7 @@ import {
   type Ignored, type Landing, type LinkFacts, type OffDefaultPin, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Wait,
 } from "./contract.ts";
 import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, isIssueReview, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
+import { REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
 import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
@@ -44,7 +45,7 @@ import { SHARED_NAME } from "../sandbox/command.ts";
 import { readTested, type TestedRead } from "../task/kinds/ci-fix.ts";
 import { sensitiveReader, type SensitiveRead } from "../core/sensitive-read.ts";
 import { mergeCallLive } from "../merge/adapter.ts";
-import { heldBy, instructionsOf, instructs, REVIEW_READ_FAILURES, standingReviews, takeoverClock, type WriterReview } from "../merge/changes-requested.ts";
+import { heldBy, instructionsOf, instructs, readReviewIds, REVIEW_READ_FAILURES, standingReviews, takeoverClock, type WriterReview } from "../merge/changes-requested.ts";
 import { takeoverAtOf, takeoverRan } from "../task/takeover-text.ts";
 import { roundOwnDiffs, type OwnDiffReader } from "../task/review/own-diffs.ts";
 import { headReadKey, knownHeadRead, noNewFailures, readHead, type HeadRead } from "../mainci/no-new.ts";
@@ -92,6 +93,8 @@ export type FactsDeps = {
   sensitive: SensitiveRead;
   /** Whether a PR head in a repo with no CI has the build AutoCraft runs, from GitHub (outside any transaction). */
   knownBuild: KnownBuildRead;
+  /** A live read of a PR's writer reviews, stored for the planner (src/merge/changes-requested.ts readReviewIds); handed to `readLater`. */
+  reviewIds: (db: Db, repo: string, number: number) => Promise<void>;
   /** The PR head logs the reducer read before this step's transaction (`prefetchReads`), by `headReadKey`. */
   headRead?: ReadonlyMap<string, Reading>;
   /**
@@ -106,7 +109,7 @@ let realSensitive: SensitiveRead | null = null;
 let realTested: TestedHolds | null = null;
 let installed: Partial<FactsDeps> = {};
 const realLayerHealthy = (layer: HealthLayer, db: Db): Promise<boolean> => layerHealthy(layer, db);
-const realDeps = (): FactsDeps => ({ layerHealthy: realLayerHealthy, ownDiffs: roundOwnDiffs, readHead, tested: (realTested ??= gitTested()), pins: new Map(), sensitive: (realSensitive ??= sensitiveReader()), knownBuild: readKnownBuild, ...installed });
+const realDeps = (): FactsDeps => ({ layerHealthy: realLayerHealthy, ownDiffs: roundOwnDiffs, readHead, tested: (realTested ??= gitTested()), pins: new Map(), sensitive: (realSensitive ??= sensitiveReader()), knownBuild: readKnownBuild, reviewIds: readReviewIds, ...installed });
 
 /**
  * Replaces seams for every load in this process, also those the reducer makes for an emitted event (which passes no deps):
@@ -146,6 +149,21 @@ const unreadOf = (key: string, triesSince: string | null) => {
  * to `readLater`.
  */
 const knownBuildCache = new Map<string, boolean>();
+
+/**
+ * When each PR's reviews were last read live for their missing ids (`<repo>#<n>` → ms): at most one read per PR every
+ * REVIEW_READ_RETRY_MS, however many steps its item takes meanwhile. In memory: a restart reads again.
+ */
+const reviewIdReads = new Map<string, number>();
+const reviewIdsDue = (key: string): boolean => {
+  const last = reviewIdReads.get(key);
+  return last === undefined || Date.now() - last >= REVIEW_READ_RETRY_MS;
+};
+function reviewIdsRead(key: string): void {
+  if (reviewIdReads.size >= CACHE_MAX) { const oldest = reviewIdReads.keys().next().value; if (oldest !== undefined) reviewIdReads.delete(oldest); }
+  reviewIdReads.delete(key);
+  reviewIdReads.set(key, Date.now());
+}
 const KNOWN_BUILD_CACHE_MAX = 5_000;
 
 async function readKnownBuildInto(read: KnownBuildRead, repo: string, head: string, manifest: string): Promise<boolean | null> {
@@ -1204,7 +1222,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   // Wave 1: the rows and what every item reads.
   const [rows, tracked, repoRows, latestMain, live, optionalOf, noCi, trips, limits, cfg, links, repoDeps] = await db.together(() => Promise.all([
     loadItemRows(db, uniq), loadTrackedRepos(db, repoNames), loadRepos(db, { names: repoNames }), loadLatestMainHeads(db, repoNames),
-    liveTasksMany(db, uniq), optionalChecksOf(db), reposWithNoCi(db, repoNames), loadTrips(db, { active: true }), loadStageLimits(db, MERGE_LIMIT_DEFAULTS), readConfig(db, ["pipeline_enabled", "pipeline_login", ...repoNames.flatMap((r) => [settingKey(REPO_SETTINGS.mergeDryRun.name, r), settingKey(REPO_SETTINGS.reviewTakeoverDays.name, r)])]),
+    liveTasksMany(db, uniq), optionalChecksOf(db), reposWithNoCi(db, repoNames), loadTrips(db, { active: true }), loadStageLimits(db, MERGE_LIMIT_DEFAULTS), readConfig(db, ["pipeline_enabled", "pipeline_login", ...repoNames.flatMap((r) => [settingKey(REPO_SETTINGS.mergeDryRun.name, r), settingKey(REPO_SETTINGS.reviewTakeoverHours.name, r)])]),
     loadLinks(db, uniq), loadRepoDeps(db, { repos: repoNames }),
   ]));
   const depRepos = new Set(repoDeps.map((d) => d.repo));
@@ -1345,7 +1363,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   };
   const crKeys = prKeys.filter((k) => reviewsOf(k).some((r) => r.state === "CHANGES_REQUESTED"));
   const instructions = crKeys.length ? await latestInstructions(db, crKeys, instructs) : new Map<string, never>();
-  // The review takeover (src/task/takeover.ts) of the standing reviews: due review_takeover_days after the latest of them and the
+  // The review takeover (src/task/takeover.ts) of the standing reviews: due review_takeover_hours after the latest of them and the
   // author's last activity, for an item in the workflow (a person started or approved it, or the automatic rule took it up in a repo
   // whose switch is on).
   const changesRequestedOf = (k: ItemKey, row: ItemRow, authorActiveAt: string | null, tasks: readonly Task[]): MergeFacts["changesRequested"] => {
@@ -1355,7 +1373,13 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const reviews = standingReviews(reviewsOf(k), instructed);
     const clock = takeoverClock(reviews, authorActiveAt);
     const inWorkflow = startedByPerson(row) || (automatic(row) && (tracked.get(k.repo)?.on ?? false));
-    const takeoverAt = inWorkflow && reviews.length === by.length ? takeoverAtOf(clock, cfg.repo(k.repo).reviewTakeoverDays) : null;
+    const hours = cfg.repo(k.repo).reviewTakeoverHours;
+    // A stored reading without a holding review's id or submission time (one stored before they were kept) gets a live read after
+    // the step, which reduces the item again: otherwise nothing reads a PR nobody touches, and its takeover never comes due.
+    if (inWorkflow && hours > 0 && reviews.length < by.length && deps.readLater && reviewIdsDue(keyOf(k))) {
+      deps.readLater(`review-ids:${keyOf(k)}`, () => { reviewIdsRead(keyOf(k)); return deps.reviewIds(db, k.repo, k.number); });
+    }
+    const takeoverAt = inWorkflow && reviews.length === by.length ? takeoverAtOf(clock, hours) : null;
     return { by, reviews, clock, takeoverAt, takeover: takeoverRan(tasks, reviews, clock) };
   };
   const reviewsUnreadOf = (k: ItemKey): MergeFacts["reviewsUnread"] => {
