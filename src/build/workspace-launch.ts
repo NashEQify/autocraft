@@ -72,6 +72,7 @@ import { workspaceSlotWaiters } from "../data/item/index.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
 import { workspaceFreed, workspaceReady } from "./core-events.ts";
 import { backgroundRunning, boundCall, callRunning, idleReady, lastActive } from "./workspace-idle.ts";
+import { syncAgentBuildSlots } from "./agent-build-slots.ts";
 
 export const SEED_LIMIT_MS = 10 * 60_000;
 export const IDLE_PARK_MS = 30 * 60_000;
@@ -213,6 +214,8 @@ async function envPass(c: Ctx): Promise<void> {
   const { api, s } = c;
   const ns = s.namespace;
   const [pods, pvcs] = await Promise.all([api.listPods(ns, workspaceEnvSelector(c.env.id)), api.listPvcs(ns, workspaceEnvSelector(c.env.id))]);
+  // The agent build share: slots whose build pod ended or never came go back, and pods waiting for a node hold the build launcher.
+  await syncAgentBuildSlots(c.d.db, c.env.id, pods, c.now()).catch((e: unknown) => c.d.log(`workspace launcher: ${c.env.id}: agent build slots: ${errText(e)}`));
   c.pass = await loadWorkspacePass(c.d.db, c.env.id, c.now());
   c.release = await sessionRelease(c);
   c.waitPark = await waitParkOf(c);

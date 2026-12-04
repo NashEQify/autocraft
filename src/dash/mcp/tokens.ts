@@ -29,6 +29,16 @@ export type McpTokenRow = { id: number; label: string | null; kind: TokenKind; c
 /**
  * `canAnswer`: the credential may send commands, while `role` may act at the time of the call. `canAgent`: the credential may use /mcp (always for a connector).
  */
+/**
+ * The login's workspaces permission (the MCP Connector's workspace tools): `granted` by an operator, `default` for operators and
+ * maintainers whose permission no operator turned off, `off` when one did, null for a viewer without a grant.
+ */
+export function workspacesPermission(r: { role: Role | null; workspaces: number | null; workspaces_off: number | null }): "granted" | "default" | "off" | null {
+  if (Number(r.workspaces) === 1) return "granted";
+  if (Number(r.workspaces_off) === 1) return "off";
+  return r.role === "operator" || r.role === "maintainer" ? "default" : null;
+}
+
 export type McpCaller = { tokenId: number; login: string; role: Role; canAnswer: boolean; canAgent: boolean; mayUseWorkspaces: boolean; kind: TokenKind; expiresAt: string };
 
 type Raw = Pick<access.McpTokenRow, "id" | "label" | "kind" | "can_answer" | "can_agent" | "can_run" | "created_at" | "last_used_at" | "expires_at">;
@@ -129,7 +139,7 @@ export async function loadToken(db: Db, token: string | undefined): Promise<McpC
   if (!row || !row.role) return null;
   // Runner credentials from before the split carry the connector prefix.
   if (prefix === "runner" && row.kind !== "runner") return null;
-  return { tokenId: Number(row.id), login: row.login, role: row.role, canAnswer: Number(row.can_answer) === 1, canAgent: row.kind === "connector" || Number(row.can_agent) === 1, mayUseWorkspaces: Number(row.workspaces) === 1, kind: row.kind as TokenKind, expiresAt: row.expires_at };
+  return { tokenId: Number(row.id), login: row.login, role: row.role, canAnswer: Number(row.can_answer) === 1, canAgent: row.kind === "connector" || Number(row.can_agent) === 1, mayUseWorkspaces: ["granted", "default"].includes(workspacesPermission(row) ?? ""), kind: row.kind as TokenKind, expiresAt: row.expires_at };
 }
 
 /** Ended credentials, and device logins an hour past their expiry, which their runner has had time to poll for the outcome. */

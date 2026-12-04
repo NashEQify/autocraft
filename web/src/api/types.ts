@@ -1430,6 +1430,18 @@ export type WorkspaceSummary = {
 };
 export type WorkspacePage = { workspaces: WorkspaceSummary[]; next: string | null };
 
+/**
+ * The agent build share (GET /api/agent-builds, operators and maintainers): build pods of agent workspaces run within `total`
+ * slots over all users and `perLogin` per user; the rest wait in a line that takes users in turn. `workspace` and `call` (the
+ * command's number in its workspace) are null for other users' builds unless the reader is an operator.
+ */
+export type AgentBuildQueue = {
+  slots: { inUse: number; total: number; free: number; perLogin: number };
+  logins: { login: string; workspaces: { state: string; count: number }[]; running: number; waiting: number }[];
+  running: { login: string; workspace: number | null; call: number | null; since: string }[];
+  line: { place: number; login: string; workspace: number | null; call: number | null; since: string }[];
+};
+
 export type WorkspaceSession = {
   id: number;
   kind: string | null;

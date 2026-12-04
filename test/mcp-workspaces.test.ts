@@ -1,7 +1,8 @@
 // Workspaces through the MCP server: offered only where a kubernetes environment takes workspaces, opened on a recorded
 // default-branch commit, seen only by their owner (an operator's override is audited), the patch applied before any other
 // call, results (images too) returned through the runner's agent server, a call that outlives its wait read later, builds
-// that run their lines one after another with a live state, and a revoked permission that closes the login's workspaces.
+// that run their lines one after another with a live state, the agent build share's wait and queue, and the workspaces
+// permission: operators' and maintainers' by default, and turned off per login, which closes the login's workspaces.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { addLogin, setWorkspaces } from "../src/access.ts";
@@ -12,6 +13,9 @@ import { MAX_PATCH_BYTES } from "../src/build/tasks.ts";
 import { getWorkspace, moveWorkspace } from "../src/build/workspaces.ts";
 import type { WorkspaceToolResult } from "../src/build/workspace-tools.ts";
 import { handleMcp, type McpEnv } from "../src/dash/mcp/index.ts";
+import { createToken, loadToken } from "../src/dash/mcp/tokens.ts";
+import { connect } from "../src/db.ts";
+import { WORKSPACES_OFF_DONE, workspacesOffSqlite } from "../src/db/workspaces-off.ts";
 import type { Role } from "../src/dash/types.ts";
 import { OPERATOR, world, type World } from "./world-db.ts";
 
@@ -345,12 +349,89 @@ test("a build runs its lines one after another, every line also after one fails,
   assert.deepEqual((await json(maint, "workspace_status", { workspace: ws })).recentCalls.map((c: { tool: string }) => c.tool), ["build"]);
 });
 
-test("taking the workspaces permission back closes the login's workspaces and refuses their queued calls", async () => {
+test("a build line waiting for an agent build slot names the wait in its progress and result, and its time limit counts from its start", async () => {
+  const w = await fresh();
+  const maint = envOf(w, "maintainer");
+  const ws = (await json(maint, "workspace_open", { repo: "app" })).id;
+  const WAIT = "waiting for an agent build slot: 2nd in line; 8 of 8 in use (alice 2, bob 2, carol 2, dave 2)";
+  let looks = 0;
+  let release!: () => void;
+  const held = new Promise<void>((r) => { release = r; });
+  const waits: number[] = [];
+  const tools: string[] = [];
+  const server = new AgentWorkspaceServer(w.db, null, () => {}, () => ({
+    whenReady: async () => {},
+    call: async (tool: string, args: any, row: number) => {
+      tools.push(tool);
+      let res: WorkspaceToolResult;
+      if (tool === "shell" && args.background) res = { text: JSON.stringify({ id: row }) };
+      else if (tool === "shell_status") {
+        waits.push(args.wait_sec);
+        // Two looks in line (the second held until the test has read the progress), then the command runs, then it ends.
+        if (++looks <= 2) {
+          if (looks === 2) await held;
+          res = { text: `${WAIT}; the command has not started`, isError: false };
+        } else if (looks === 3) res = { text: "running for 1.0 s, 0 bytes of output in all\n(no new output)" };
+        else res = { text: "exited 0 after 2.0 s, 10 bytes of output in all\n(no new output)" };
+      } else if (tool === "shell") res = { text: "exited 0 after 0.1 s\nbuilt" };
+      else throw new Error(`unexpected ${tool}`);
+      await w.db.run(w.db.k.updateTable("workspace_calls").set({ state: "done", result: JSON.stringify(res), finished_at: new Date().toISOString() }).where("id", "=", row));
+      return res;
+    },
+  }));
+  const queued = await call(maint, "workspace_build", { workspace: ws, steps: ["cargo build"], step_minutes: 1, wait_sec: 0 });
+  const build = Number(/call (\d+)/.exec(queued.text)![1]);
+  await server.serve();
+  await until("the line's second look", () => looks >= 2);
+  const live = (await call(maint, "workspace_result", { workspace: ws, call: build, wait_sec: 0 })).text;
+  assert.ok(live.includes(`line 1 of 1 waiting: ${WAIT}`), live);
+  assert.ok(live.includes(`1. waiting (${WAIT})`), live);
+  release();
+  await settle(server);
+  const done = await call(maint, "workspace_result", { workspace: ws, call: build, wait_sec: 5 });
+  assert.equal(done.isError, false, done.text);
+  assert.match(done.text, /1\. ok, \d+ s, waited \d+ s for an agent build slot: cargo build/);
+  assert.ok(!tools.includes("shell_kill"), "a wait in line never times the line out");
+  // In line the line only looks; once it started, it waits for its whole step limit.
+  assert.ok(waits[0]! < 60 && waits[1]! < 60 && waits[2]! < 60, String(waits));
+  assert.ok(waits[3]! >= 59, `the limit counts from the command's start: ${waits}`);
+});
+
+test("workspace_queue shows each user's workspaces and builds, the slots and the line; only an operator sees other users' workspaces", async () => {
+  const w = await fresh();
+  const maint = envOf(w, "maintainer");
+  const mine = (await json(maint, "workspace_open", { repo: "app" })).id;
+  const theirs = (await json(envOf(w, "maintainer", "bob"), "workspace_open", { repo: "app" })).id;
+  await w.db.run(w.db.k.insertInto("settings").values([{ key: "agent_build_slots", value: "1" }]));
+  const at = (s: number) => `2026-01-02T00:00:0${s}.000Z`;
+  await w.db.run(w.db.k.insertInto("agent_build_slots").values([
+    { workspace_id: theirs, n: 3, env_id: "pods", login: "bob", state: "granted", created_at: at(1), granted_at: at(1), seen_at: at(1) },
+    { workspace_id: mine, n: 5, env_id: "pods", login: "maint", state: "waiting", created_at: at(2), granted_at: null, seen_at: at(2) },
+    { workspace_id: theirs, n: 4, env_id: "pods", login: "bob", state: "waiting", created_at: at(1), granted_at: null, seen_at: at(1) },
+  ]));
+  const q = await json(maint, "workspace_queue", {});
+  assert.deepEqual(q.slots, { inUse: 1, total: 1, free: 0, perLogin: 1 });
+  assert.deepEqual(q.logins.map((u: any) => [u.login, u.workspaces.reduce((a: number, x: any) => a + x.count, 0), u.running, u.waiting]), [["bob", 1, 1, 1], ["maint", 1, 0, 1]]);
+  // bob holds a slot, so maint's later ask goes first; bob's workspace is not named to maint.
+  assert.deepEqual(q.line.map((e: any) => [e.place, e.login, e.workspace]), [[1, "maint", mine], [2, "bob", null]]);
+  assert.equal(q.running[0].workspace, null);
+  const text = (await call(maint, "workspace_queue", {})).text;
+  assert.match(text, /1 of 1 in use, 0 free; at most 1 per user/);
+  assert.match(text, /1\. maint, workspace \d+ command 5/);
+  assert.ok(!text.includes(`workspace ${theirs}`), text);
+  const op = await json(envOf(w, "operator"), "workspace_queue", {});
+  assert.deepEqual(op.line.map((e: any) => e.workspace), [mine, theirs]);
+  assert.equal((await call(envOf(w, "viewer", "v"), "workspace_queue", {})).isError, true);
+});
+
+test("maintainers have the workspaces permission by default; turning it off closes the login's workspaces and refuses their queued calls, and on gives it back", async () => {
   const w = await fresh();
   await addLogin(w.db, OPERATOR, "maint", "maintainer", null);
-  assert.equal((await w.db.prepare("SELECT workspaces FROM access WHERE login = 'maint'").get() as { workspaces: number }).workspaces, 0, "off by default");
-  await setWorkspaces(w.db, OPERATOR, "maint", true);
-  const maint = envOf(w, "maintainer");
+  await addLogin(w.db, OPERATOR, "viewer1", "viewer", null);
+  const may = async (login: string) => (await loadToken(w.db, (await createToken(w.db, login, "t", { canAnswer: true })).token))!.mayUseWorkspaces;
+  assert.equal(await may("maint"), true, "a maintainer without a grant has it by default");
+  assert.equal(await may("viewer1"), false, "a viewer does not");
+  const maint = envOf(w, "maintainer", "maint", true, true, await may("maint"));
   const ws = (await json(maint, "workspace_open", { repo: "app" })).id;
   const mine = (await json(envOf(w, "operator"), "workspace_open", { repo: "app" })).id;
   const queued = call(maint, "workspace_build", { workspace: ws, steps: ["cargo build"], wait_sec: 5 });
@@ -361,4 +442,30 @@ test("taking the workspaces permission back closes the login's workspaces and re
   assert.match(r.text, /closed/);
   assert.equal((await getWorkspace(w.db, ws))!.state, "ended");
   assert.notEqual((await getWorkspace(w.db, mine))!.state, "ended", "another login's workspace stays");
+  assert.equal(await may("maint"), false, "turned off, the default no longer applies");
+  const refused = await call(envOf(w, "maintainer", "maint", true, true, await may("maint")), "workspace_open", { repo: "app" });
+  assert.match(refused.text, /does not have the workspaces permission/);
+  assert.equal(await setWorkspaces(w.db, OPERATOR, "maint", false), false, "already off");
+  await setWorkspaces(w.db, OPERATOR, "maint", true);
+  assert.equal(await may("maint"), true, "turned back on");
+});
+
+test("at the upgrade, a login whose workspaces permission an operator turned off keeps it off; the others get the default", async () => {
+  const sync = connect(":memory:");
+  sync.prepare("DELETE FROM main.settings WHERE key = ?").run(WORKSPACES_OFF_DONE); // opening the database ran it on no rows
+  const login = sync.prepare("INSERT INTO main.access (login, role, workspaces) VALUES (?, 'maintainer', ?)");
+  const audit = sync.prepare("INSERT INTO main.audit (at, login, action, target, details) VALUES (?, 'op', 'access-workspaces', ?, ?)");
+  login.run("alice", 0);
+  audit.run("2026-01-01T00:00:00Z", "alice", JSON.stringify({ on: true }));
+  audit.run("2026-01-02T00:00:00Z", "alice", JSON.stringify({ on: false }));
+  login.run("bob", 1);
+  audit.run("2026-01-01T00:00:00Z", "bob", JSON.stringify({ on: false }));
+  audit.run("2026-01-02T00:00:00Z", "bob", JSON.stringify({ on: true }));
+  login.run("carol", 0);
+  login.run("Dave", 0);
+  audit.run("2026-01-01T00:00:00Z", "dave", JSON.stringify({ on: false }));
+  workspacesOffSqlite(sync);
+  workspacesOffSqlite(sync); // a second run changes nothing
+  const off = (sync.prepare("SELECT login FROM main.access WHERE workspaces_off = 1 ORDER BY login").all() as { login: string }[]).map((r) => r.login);
+  assert.deepEqual(off, ["alice", "Dave"]);
 });

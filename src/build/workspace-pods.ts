@@ -144,7 +144,7 @@ export function workspacePodSpec(c: WorkspacePodCtx) {
     spec: {
       restartPolicy: "Never", automountServiceAccountToken: false, enableServiceLinks: false,
       activeDeadlineSeconds: Math.max(300, Math.round(c.limits.deadlineSec)), terminationGracePeriodSeconds: 10,
-      priorityClassName: "craft-workspace-shared",
+      priorityClassName: WORKSPACE_PRIORITY,
       nodeSelector: { "kubernetes.io/arch": s.arch === "aarch64" ? "arm64" : "amd64" },
       ...(s.runtimeClassName ? { runtimeClassName: s.runtimeClassName } : {}),
       securityContext: podSecurity,
@@ -289,7 +289,7 @@ export function workspaceFetchPodSpec(c: FetchPodCtx) {
     spec: {
       restartPolicy: "Never", automountServiceAccountToken: false, enableServiceLinks: false,
       activeDeadlineSeconds: FETCH_DEADLINE_SEC, terminationGracePeriodSeconds: 5,
-      priorityClassName: "craft-workspace-shared",
+      priorityClassName: WORKSPACE_PRIORITY,
       nodeSelector: { "kubernetes.io/arch": s.arch === "aarch64" ? "arm64" : "amd64" },
       affinity: preferWorkers(),
       ...(s.runtimeClassName ? { runtimeClassName: s.runtimeClassName } : {}),
@@ -321,6 +321,15 @@ export function workspaceFetchPodSpec(c: FetchPodCtx) {
 export const BUILD_CONTAINER = "build";
 export const BUILD_LABEL = "craft.build/workspace-build";
 export const BUILD_CALL_LABEL = "craft.build/build-call";
+/** On the build pod of an agent workspace (src/build/agent-build-slots.ts): the login whose agent runs it. */
+export const AGENT_BUILD_LABEL = "craft.build/agent-build";
+/**
+ * The priority class of an agent workspace's build pod: above AutoCraft's own build pods (`craft-build-task`), so an agent's
+ * build gets the next free room ahead of them; the cluster must define it (docs/operations.md).
+ */
+export const AGENT_BUILD_PRIORITY = "craft-session-build";
+/** The priority class of workspace pods and of their fetch and build pods. */
+export const WORKSPACE_PRIORITY = "craft-workspace-shared";
 /** How far past its command's own limit a build pod's deadline lies: the helper's kill grace, the image pull and the display. */
 export const BUILD_DEADLINE_ROOM_SEC = 600;
 
@@ -366,11 +375,14 @@ export type BuildPodSize = { cpuM: number; cpuLimitM: number; memoryRequest: str
 export type BuildPodCtx = {
   s: KubeSettings; envId: string; id: number; appImage: string; toolchainImage: string; toolchain: string; name: string; pvc: string; ci?: WorkspaceCiLayout;
   n: number; limitSec: number; cwd: string; command: string; stdinFile: string | null; size: BuildPodSize;
+  /** The login of an agent workspace: its build pod carries AGENT_BUILD_LABEL and AGENT_BUILD_PRIORITY. */
+  agent?: string;
 };
 
 /**
  * A short-lived pod on the workspace's volume that runs one heavy shell command of its session (src/build/workspace-build.ts):
- * the workspace pod's mounts, working directory, env, uid, network class (none) and priority, no credentials and no service
+ * the workspace pod's mounts, working directory, env, uid, network class (none) and priority (an agent workspace's build pod:
+ * AGENT_BUILD_PRIORITY and its login's AGENT_BUILD_LABEL), no credentials and no service
  * account token, with a CPU and memory request of its own (the repository's build size), so the workspace keeps its idle
  * size. The volume is local-path, so the scheduler puts it on the workspace's node, beside its pod. The command's call
  * files are on the volume, where the workspace pod's helper reads its status and output as for a command of its own.
@@ -385,12 +397,15 @@ export function workspaceBuildPodSpec(c: BuildPodCtx) {
     apiVersion: "v1", kind: "Pod",
     metadata: {
       name: c.name, namespace: s.namespace,
-      labels: { "app.kubernetes.io/name": WORKSPACE_APP, "craft.build/env": c.envId, [BUILD_LABEL]: String(c.id), [BUILD_CALL_LABEL]: String(c.n), "craft.build/network": "none" },
+      labels: {
+        "app.kubernetes.io/name": WORKSPACE_APP, "craft.build/env": c.envId, [BUILD_LABEL]: String(c.id), [BUILD_CALL_LABEL]: String(c.n), "craft.build/network": "none",
+        ...(c.agent !== undefined && { [AGENT_BUILD_LABEL]: c.agent }),
+      },
     },
     spec: {
       restartPolicy: "Never", automountServiceAccountToken: false, enableServiceLinks: false,
       activeDeadlineSeconds: c.limitSec + BUILD_DEADLINE_ROOM_SEC, terminationGracePeriodSeconds: 10,
-      priorityClassName: "craft-workspace-shared",
+      priorityClassName: c.agent !== undefined ? AGENT_BUILD_PRIORITY : WORKSPACE_PRIORITY,
       nodeSelector: { "kubernetes.io/arch": s.arch === "aarch64" ? "arm64" : "amd64" },
       affinity: preferWorkers(),
       ...(s.runtimeClassName ? { runtimeClassName: s.runtimeClassName } : {}),

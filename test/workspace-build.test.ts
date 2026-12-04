@@ -51,7 +51,8 @@ class BuildKube implements Partial<KubeApi> {
   /** Reads of the build pods that fail before they answer. */
   listFailures = 0;
   async listPods(_ns: string, selector: string): Promise<KPod[]> {
-    if (!selector.includes("workspace-build")) return [{ metadata: { name: "ws-1", labels: { "craft.build/workspace": "1" } }, status: { phase: "Running" } } as KPod];
+    // Every workspace of the test runs in the one workspace pod ws-1.
+    if (!selector.includes("workspace-build")) return [{ metadata: { name: "ws-1", labels: { "craft.build/workspace": /craft\.build\/workspace=(\d+)/.exec(selector)?.[1] ?? "1" } }, status: { phase: "Running" } } as KPod];
     if (this.listFailures > 0 && this.listFailures--) throw new KubeError(503, "the API server is restarting");
     const call = /build-call=(\d+)/.exec(selector)?.[1];
     const pods = [...this.builds.values()].filter((p) => !call || p.metadata.labels?.["craft.build/build-call"] === call);
@@ -113,7 +114,7 @@ test("a heavy command runs in a build pod on the workspace's volume, waits for r
 
   assert.match(r.text, /^exited 3 after/, r.text);
   assert.ok(r.text.includes(`building in ${root}/src`) && r.text.includes("to stderr"), r.text);
-  assert.match(r.text, /waited .* for the build pod: waiting for build room on node-a/, "the wait for room is named in the result");
+  assert.match(r.text, /waited .* for the build pod: waiting for cluster room on node-a/, "the wait for room is named in the result");
   assert.equal(kube.resized, 0, "the workspace pod keeps its idle size");
 
   assert.equal(kube.created.length, 1);
@@ -147,7 +148,7 @@ test("a background heavy command reports its wait for room, then runs, and shell
   kube.pendingReads = 1000;
   const { id } = JSON.parse((await call("shell", { command: "sh ./test.sh", background: true })).text) as { id: number };
   const waiting = await call("shell_status", { id, wait_sec: 0 });
-  assert.match(waiting.text, /waiting for build room on node-a.*has not started/, waiting.text);
+  assert.match(waiting.text, /waiting for cluster room on node-a.*has not started/, waiting.text);
 
   kube.pendingReads = 0;
   let st = await call("shell_status", { id, wait_sec: 5 });
@@ -169,10 +170,10 @@ test("a foreground command still waiting for room at its bound goes on in the ba
   // A 1-second limit makes the bound 1 second of waiting.
   const queued = await call("shell", { command: "sh ./check.sh", timeout_sec: 1 });
   assert.ok(!queued.isError, queued.text);
-  assert.match(queued.text, /^queued: waiting for build room on node-a/, queued.text);
+  assert.match(queued.text, /^queued: waiting for cluster room on node-a/, queued.text);
   const id = Number(/shell call (\d+)/.exec(queued.text)?.[1]);
   assert.ok(id > 0 && queued.text.includes("shell_status"), queued.text);
-  assert.match((await call("shell_status", { id, wait_sec: 0 })).text, /waiting for build room/);
+  assert.match((await call("shell_status", { id, wait_sec: 0 })).text, /waiting for cluster room/);
 
   kube.pendingReads = 0;
   let st = await call("shell_status", { id, wait_sec: 5 });
@@ -215,4 +216,40 @@ test("commands that start a server, send work to the background or ask for the w
   }
   assert.equal(kube.created.length, before, "no build pod");
   assert.ok(kube.resized > 0, "the heavy ones were raised in place");
+});
+
+test("an agent workspace's heavy command waits for an agent build slot by its place in line, then runs in a pod of the agent build share's priority", async () => {
+  const agent = await createWorkspace(db, { repo: "open-app", baseSha: "a".repeat(40), envId: "pods", owner: "agent:alice" });
+  await moveWorkspace(db, agent, ["requested"], "ready", { pod: "ws-1", pvc: "ws-1", node: "node-a" });
+  // Its call numbers stay clear of the other workspace's call files in the shared scratch tree.
+  await db.run(db.k.updateTable("workspaces").set({ next_call: 5000 }).where("id", "=", agent));
+  await db.run(db.k.insertInto("settings").values({ key: "agent_build_slots", value: "1" }));
+  // Another agent's build holds the one slot.
+  const at = new Date().toISOString();
+  await db.run(db.k.insertInto("agent_build_slots").values({ workspace_id: 9999, n: 1, env_id: "pods", login: "bob", state: "granted", created_at: at, granted_at: at, seen_at: at }));
+  writeFileSync(join(root, "src/test.sh"), "echo agent build\n");
+  const session = new WorkspaceSession(db, api, agent);
+  const call = async (tool: string, args: unknown) => await session.call(tool, args, Number((await db.get(db.k.insertInto("workspace_calls")
+    .values({ workspace_id: agent, tool, args: JSON.stringify(args), state: "queued", created_at: new Date().toISOString() }).returning("id")))!.id));
+  kube.pendingReads = 0;
+  const before = kube.created.length;
+
+  const started = await call("shell", { command: "sh ./test.sh", background: true });
+  assert.ok(!started.isError, started.text);
+  const { id } = JSON.parse(started.text) as { id: number };
+  const waiting = await call("shell_status", { id, wait_sec: 0 });
+  assert.match(waiting.text, /^waiting for an agent build slot: 1st in line; 1 of 1 in use \(bob 1\); the command has not started/, waiting.text);
+  assert.equal(kube.created.length, before, "no pod while it has no slot");
+
+  // The other build ends: the command gets the slot, its pod, and runs to its end.
+  await db.run(db.k.deleteFrom("agent_build_slots").where("workspace_id", "=", 9999));
+  let st = await call("shell_status", { id, wait_sec: 5 });
+  for (let i = 0; i < 15 && !/^exited/.test(st.text); i++) st = await call("shell_status", { id, wait_sec: 2 });
+  assert.match(st.text, /^exited 0 after .*\nagent build/, st.text);
+
+  const pod = kube.created.at(-1)!;
+  assert.equal(pod.spec.priorityClassName, "craft-session-build");
+  assert.equal(pod.metadata.labels["craft.build/agent-build"], "alice");
+  assert.notEqual(kube.created[0]!.spec.priorityClassName, "craft-session-build", "another workspace's build pod keeps the workspace's priority");
+  assert.deepEqual(await db.all(db.k.selectFrom("agent_build_slots").select("id")), [], "the slot went back when the command ended");
 });

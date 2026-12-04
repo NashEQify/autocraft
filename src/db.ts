@@ -25,6 +25,7 @@ import { runsRecheckSqlite } from "./db/runs-recheck.ts";
 import { ownersExplicitSqlite } from "./db/owners-explicit.ts";
 import { linksOnRowsSqlite } from "./db/links-on-rows.ts";
 import { weightAutoSqlite } from "./db/weight-auto.ts";
+import { workspacesOffSqlite } from "./db/workspaces-off.ts";
 import { DEFAULT_OPTIONAL_CHECKS } from "./core/rules.ts";
 import { widenTaskKinds } from "./db/task-kinds.ts";
 import { backfillRefusalsSqlite } from "./db/refused-runs.ts";
@@ -416,6 +417,8 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["workspace_calls", "parent_id", "INTEGER"],
   // The login's workspaces permission, which an operator grants (`access workspaces`): the MCP Connector's workspace tools need it.
   ["access", "workspaces", "INTEGER NOT NULL DEFAULT 0"],
+  // 1: an operator turned the workspaces permission off for the login, which operators and maintainers otherwise have by default.
+  ["access", "workspaces_off", "INTEGER NOT NULL DEFAULT 0"],
   // The login whose own Task Runners run a try session's model call (src/build/workspace-session.ts).
   ["workspace_sessions", "for_login", "TEXT COLLATE NOCASE"],
   // Maintainer workflow (src/workflow): which model a repo runs (legacy | new, set by `workflow flip`), the parsed answer of a
@@ -734,7 +737,7 @@ export const HISTORY_COPY_SQL = `INSERT INTO main.opus_review_history (repo, num
   WHERE NOT EXISTS (SELECT 1 FROM main.opus_review_history h WHERE h.repo = o.repo AND h.number = o.number AND h.head_oid = o.head_oid AND h.at = o.at)`;
 
 // Bump when migrateValues() or backfill() change what they do.
-const MIGRATION_VERSION = 34;
+const MIGRATION_VERSION = 35;
 
 // Rows written before their column existed.
 function backfill(db: DatabaseSync): void {
@@ -781,6 +784,7 @@ function backfill(db: DatabaseSync): void {
   ownersExplicitSqlite(db);
   linksOnRowsSqlite(db);
   weightAutoSqlite(db);
+  workspacesOffSqlite(db);
   // Reviews made before snapshots existed count as having read everything up to now: no wave of re-reviews.
   const now = new Date().toISOString();
   db.prepare("UPDATE main.opus_reviews SET seen_at = ? WHERE seen_at IS NULL").run(now);

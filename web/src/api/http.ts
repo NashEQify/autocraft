@@ -242,6 +242,7 @@ export function createHttpApi(): Api {
       calls: (id, q) => get(`/api/workspaces/${id}/calls${qs({ before: q?.before, after: q?.after, running: q?.running?.join(",") })}`),
       output: (id, call) => get(`/api/workspaces/${id}/calls/${call}`),
       imageUrl: (id, call) => `/api/workspaces/${id}/calls/${call}/image`,
+      agentBuilds: () => get("/api/agent-builds"),
     },
     tasks: {
       list: (f) => get(`/api/tasks${qs(f)}`),

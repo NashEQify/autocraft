@@ -136,13 +136,17 @@ export async function setRole(db: Db, by: string, login: Login, role: Role, o?: 
   });
 }
 
-/** Grants or takes back the login's workspaces permission, audited; false when it already was so. One `db.write`. */
+/**
+ * Grants the login's workspaces permission (`workspaces` 1) or turns it off (`workspaces_off` 1, which also takes away the
+ * operators' and maintainers' default), audited; false when the row already says so. One `db.write`.
+ */
 export async function setWorkspaces(db: Db, by: string, login: Login, on: boolean): Promise<{ changed: boolean; login: string }> {
   const q = queryDb(db);
   return await db.write(async () => {
     const row = await rowOf(db, login);
-    if ((row.workspaces === 1) === on) return { changed: false, login: row.login };
-    await q.run(q.k.updateTable("main.access").set({ workspaces: on ? 1 : 0 }).where((eb) => kx.ciEq(db, "login", eb.val(row.login))));
+    const want = on ? { workspaces: 1, workspaces_off: 0 } : { workspaces: 0, workspaces_off: 1 };
+    if (Number(row.workspaces) === want.workspaces && Number(row.workspaces_off) === want.workspaces_off) return { changed: false, login: row.login };
+    await q.run(q.k.updateTable("main.access").set(want).where((eb) => kx.ciEq(db, "login", eb.val(row.login))));
     await addAudit(db, [{ login: by, action: "access-workspaces", target: row.login, details: { on } }]);
     return { changed: true, login: row.login };
   });

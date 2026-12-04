@@ -120,6 +120,13 @@ export const SETTINGS = {
    * "off" runs them in the workspace pod, raised in place to the build size (src/build/workspace-cpu.ts). Read at each command.
    */
   workspaceBuildPods: reg("workspace_build_pods", "bool", true, { live: true, owner: "build", shown: false }, (r) => r !== "off"),
+  /**
+   * Agent build pods (heavy commands of workspaces opened through the MCP Connector) that run at once over all users
+   * (src/build/agent-build-slots.ts); further ones wait in line. Not reserved: AutoCraft's own builds use the room agents leave.
+   */
+  agentBuildSlots: reg("agent_build_slots", "int", 8, { live: true, owner: "build" }, (r) => intIn(r, 1, 1000, 8)),
+  /** Agent build pods one login runs at once, at most agent_build_slots. */
+  agentBuildSlotsPerLogin: reg("agent_build_slots_per_login", "int", 2, { live: true, owner: "build" }, (r) => intIn(r, 1, 1000, 2)),
   /** With workspace_wait_park: how long the workspace has been idle and its wait has lasted before it parks, in seconds. */
   workspaceWaitParkGraceSec: reg("workspace_wait_park_grace_sec", "int", 60, { live: true, owner: "build", shown: false }, (r) => intIn(r, 0, 3600, 60)),
   /**

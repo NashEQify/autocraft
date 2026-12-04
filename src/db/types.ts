@@ -10,6 +10,7 @@ export interface Access {
   note: string | null;
   github_id: number | null;
   workspaces: Generated<number>;
+  workspaces_off: Generated<number>;
 }
 
 export interface AccountUsageSamples {
@@ -40,6 +41,18 @@ export interface ActivitySync {
   read_at: string;
   error: string | null;
   retry_at: string | null;
+}
+
+export interface AgentBuildSlots {
+  id: Generated<number>;
+  workspace_id: number;
+  n: number;
+  env_id: string;
+  login: string;
+  state: string;
+  created_at: string;
+  granted_at: string | null;
+  seen_at: string;
 }
 
 export interface AgentRunItems {
@@ -3418,6 +3431,7 @@ export interface DB {
   account_usage_samples: AccountUsageSamples;
   actions: Actions;
   activity_sync: ActivitySync;
+  agent_build_slots: AgentBuildSlots;
   agent_run_items: AgentRunItems;
   agent_run_texts: AgentRunTexts;
   agent_run_tools: AgentRunTools;
@@ -3679,6 +3693,7 @@ export interface DB {
   "main.account_usage_samples": AccountUsageSamples;
   "main.actions": Actions;
   "main.activity_sync": ActivitySync;
+  "main.agent_build_slots": AgentBuildSlots;
   "main.agent_run_items": AgentRunItems;
   "main.agent_run_texts": AgentRunTexts;
   "main.agent_run_tools": AgentRunTools;
@@ -3940,10 +3955,11 @@ export interface DB {
 
 /** Each table's and view's columns in table order (no rowid), for selecting a whole row: `kx.cols`. */
 export const COLUMNS = {
-  access: ["login", "role", "added_by", "added_at", "note", "github_id", "workspaces"],
+  access: ["login", "role", "added_by", "added_at", "note", "github_id", "workspaces", "workspaces_off"],
   account_usage_samples: ["account_id", "t", "five_hour_pct", "weekly_pct"],
   actions: ["id", "decision_id", "repo", "number", "kind", "state", "comment_url", "reason", "created_at", "attempts"],
   activity_sync: ["repo", "number", "head", "updated_at", "read_at", "error", "retry_at"],
+  agent_build_slots: ["id", "workspace_id", "n", "env_id", "login", "state", "created_at", "granted_at", "seen_at"],
   agent_run_items: ["run_id", "repo", "number"],
   agent_run_texts: ["run_id", "prompt", "output"],
   agent_run_tools: ["run_id", "seq", "tool", "args", "result_bytes", "is_error", "started_at", "ended_at", "check_id"],

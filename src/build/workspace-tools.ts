@@ -20,6 +20,7 @@ import { READY_LIMIT_MS } from "./workspace-launch.ts";
 import { isHeavyCommand, workspaceCpu, workspaceCpuIo } from "./workspace-cpu.ts";
 import { BUILD_CONTAINER } from "./workspace-pods.ts";
 import { awaitBuildStart, buildEnd, buildPodOf, buildPodsOn, buildWait, markKilled, runsInBuildPod, startBuildPod, stopBuildCall, workspaceHelperBuilds, type BuildCommand } from "./workspace-build.ts";
+import { releaseAgentBuildSlot } from "./agent-build-slots.ts";
 import type { InfraLayer } from "../task/contract.ts";
 import { CALL_GRACE_MS, cleanOutput, execHelper, isWorkspaceInfra, resumeWorkspace, takeCallNumber, type WsHeader, type WsRaw } from "./workspaces.ts";
 
@@ -92,9 +93,10 @@ type Out = WorkspaceToolResult & { acct?: Acct; infra?: true; layer?: InfraLayer
  * are writable by the session, so what they say about a command is advisory (the pod's own limits are the hard bounds).
  * `n` is 0 until the call number is taken. `run`: the model run whose budget it uses. `killMs`: when the job killed it.
  * `heavy`: it raised the workspace's CPU request (workspace-cpu.ts) and has not been seen ending. `build`: it runs in a build pod
- * of its own (workspace-build.ts); unknown for a command a restarted job found running.
+ * of its own (workspace-build.ts); unknown for a command a restarted job found running. `slot`: its build pod holds a slot of the
+ * agent build share (agent-build-slots.ts), which goes back when the job sees the command end.
  */
-type Cmd = { n: number; run: number | null; startMs: number; limitMs: number; endMs: number | null; background: boolean; killMs?: number; heavy?: boolean; build?: boolean };
+type Cmd = { n: number; run: number | null; startMs: number; limitMs: number; endMs: number | null; background: boolean; killMs?: number; heavy?: boolean; build?: boolean; slot?: boolean };
 /** One model run's budget: its call rows that count, its finished foreground shell time, its images. */
 type Budget = { counted: Set<number>; fgMs: number; images: number };
 
@@ -423,8 +425,10 @@ export class WorkspaceSession {
     for (const c of this.cmds.values()) {
       if (c.endMs !== null || c.n === 0) continue;
       const r = await this.exec(["status", String(c.n), "--since", NO_OUTPUT], { maxOut: SMALL_OUT, timeoutMs: 30_000 });
-      if (r.header?.kind === "status" && r.header.state !== "running") this.ended(c);
-      else if (r.header?.kind === "error" && r.header.code === "nocall") {
+      if (r.header?.kind === "status" && r.header.state !== "running") {
+        this.ended(c);
+        await this.slotEnded(c);
+      } else if (r.header?.kind === "error" && r.header.code === "nocall") {
         if (await this.buildWaiting(c.n)) continue;
         c.endMs = 0;
         this.heavyEnded(c);
@@ -460,7 +464,8 @@ export class WorkspaceSession {
         const until = background ? 0 : Date.now() + Math.min(cmd.limitMs, BUILD_FOREGROUND_WAIT_MS);
         const build: BuildCommand = { n: cmd.n, limitSec, cwd, command, ...(a.stdin !== undefined ? { stdin: a.stdin as string } : {}) };
         const started = await startBuildPod(this.io(), build, (why) => this.waiting(row, why, timeoutMs), until);
-        if ("bound" in started && started.quota) {
+        // A pod the quota refuses, and a slot of the agent build share not free yet: the job goes on in the background.
+        if ("bound" in started && (started.quota || started.slot)) {
           const waited = this.waits.get(row);
           this.waits.delete(row);
           await markCalls(this.db, [{ id: row, where: ["running"], set: { progress: null } }]);
@@ -475,6 +480,7 @@ export class WorkspaceSession {
           const rows = [...this.cmds].filter(([, c]) => started.behind?.includes(c.n)).map(([id]) => id);
           return { text: `not run: the workspace's other build command${rows.length ? ` (shell call ${rows.join(", ")})` : ""} is still running, and one build command runs at a time; follow it with shell_status, then run this command again`, isError: true };
         }
+        cmd.slot = started.slot === true;
         if (background) return { text: JSON.stringify({ id: row }), acct: { bg: 1, limit: limitSec } };
         return await this.followBuild(row, cmd, timeoutMs, until);
       }
@@ -557,6 +563,22 @@ export class WorkspaceSession {
    * command did (evicted, out of memory, deleted) ends the call with the reason.
    */
   private async followBuild(row: number, cmd: Cmd, timeoutMs: number, until: number): Promise<Out> {
+    try {
+      return await this.followBuildPod(row, cmd, timeoutMs, until);
+    } finally {
+      // Ended (its row is no longer a running command): its slot of the agent build share goes back.
+      if (!this.cmds.has(row)) await this.slotEnded(cmd);
+    }
+  }
+
+  /** Gives back the slot of the agent build share command `c`'s build pod holds, once. */
+  private async slotEnded(c: Cmd): Promise<void> {
+    if (!c.slot) return;
+    c.slot = false;
+    await releaseAgentBuildSlot(this.db, this.workspaceId, c.n).catch(() => {});
+  }
+
+  private async followBuildPod(row: number, cmd: Cmd, timeoutMs: number, until: number): Promise<Out> {
     const io = this.io();
     const started = await awaitBuildStart(io, cmd.n, (why) => this.waiting(row, why, timeoutMs), until);
     const waited = this.waits.get(row);
@@ -660,18 +682,23 @@ export class WorkspaceSession {
     return await this.exec(["kill", String(c.n)], { maxOut: SMALL_OUT, timeoutMs: 30_000 });
   }
 
-  /** Commands whose build pod the namespace's quota refused, by row: the job goes on making the pod in the background. */
+  /** Commands whose build pod the namespace's quota refused or that wait for an agent build slot, by row: the job goes on making the pod in the background. */
   private readonly creating = new Map<number, { n: number; why: string; stopped: boolean; failed: string | null; done: Promise<void> }>();
 
   /**
-   * Goes on making command `cmd`'s build pod, which the namespace's quota refused, until the quota lets it, the workspace leaves
-   * its pod or the command is killed; once made, the pod runs the command on its own.
+   * Goes on making command `cmd`'s build pod, which the namespace's quota refused or which waits for a slot of the agent build
+   * share, until the quota lets it or a slot is granted, the workspace leaves its pod or the command is killed; once made, the
+   * pod runs the command on its own, and the command's shell time counts from then.
    */
   private createLater(row: number, cmd: Cmd, build: BuildCommand, why: string): void {
     const entry = { n: cmd.n, why, stopped: false, failed: null as string | null, done: Promise.resolve() };
     entry.done = (async () => {
       const r = await startBuildPod(this.io(), build, async (w) => { entry.why = w; }, Infinity, () => entry.stopped)
         .catch((e: unknown) => ({ text: `failed: ${cleanOutput(Buffer.from(e instanceof Error ? e.message : String(e))).slice(0, 300)}`, isError: true as const }));
+      if ("name" in r) {
+        cmd.startMs = Date.now();
+        cmd.slot = r.slot === true;
+      }
       if ("text" in r && !entry.stopped) entry.failed = r.text;
       else this.creating.delete(row);
     })();
@@ -747,6 +774,7 @@ export class WorkspaceSession {
     const ended = h.state !== "running";
     const c = this.cmds.get(id);
     const ms = c && ended ? this.ended(c) : h.ms;
+    if (c && ended) await this.slotEnded(c);
     this.seen.set(id, h.bytes);
     const body = cleanOutput(cutMiddle(r.body, OUTPUT_CAP + 2048));
     return { text: `${statusLine(h)}, ${h.bytes} bytes of output in all\n${body || "(no new output)"}`, acct: { ref: id, ms, bytes: h.bytes, ended: ended ? 1 : 0 } };
@@ -773,6 +801,7 @@ export class WorkspaceSession {
       const r = await this.killCall(c).catch(() => null);
       if (r?.header?.kind !== "status") continue;
       const result: Out = { text: `${statusLine(r.header)}: its model run had ended`, acct: { ref: row, ms: this.ended(c), ended: 1 } };
+      await this.slotEnded(c);
       kills.push({
         workspace_id: this.workspaceId, n: null, run_id: c.run, tool: "shell_kill", args: JSON.stringify({ id: row }), state: "done", result: JSON.stringify(result),
         created_at: at, started_at: at, deadline_at: null, finished_at: new Date().toISOString(),
@@ -792,6 +821,7 @@ export class WorkspaceSession {
     const ended = h.state !== "running";
     const c = this.cmds.get(id);
     const ms = c && ended ? this.ended(c) : h.ms;
+    if (c && ended) await this.slotEnded(c);
     return { text: statusLine(h), acct: { ref: id, ms, ended: ended ? 1 : 0 } };
   }
 

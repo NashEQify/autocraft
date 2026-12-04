@@ -45,6 +45,7 @@ import {
 } from "./pods.ts";
 import { autocraftVersion, recordTrimmedPublish, recordWarmBytes, releaseGc, takeGc, WARM_PRODUCER_REV, warmBytes } from "./warm-queue.ts";
 import { workspacePass, WorkspaceState } from "./workspace-launch.ts";
+import { agentBuildPodWaiting } from "./agent-build-slots.ts";
 import { claimConfigKeys } from "./choose.ts";
 import { readConfig } from "../data/control/index.ts";
 import { appendLog, finishTask, loseTask, pickTasks, satisfies, type ClaimFit, MAX_CHUNK_BYTES, MAX_LOG_BYTES, WARM_STEP, warmKeyOf } from "./tasks.ts";
@@ -287,11 +288,14 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
     const current = await runs();
     const live = new Set(current.map((r) => r.pod));
     const unschedulable = cluster ? ctx.pods.find((p) => live.has(p.metadata.name) && feedbackCapacity(null, p).stop) : undefined;
+    // The agent build share (src/build/agent-build-slots.ts): while an agent workspace's build pod waits for a node, no new task
+    // is released, so the agent's build gets the next free room ahead of AutoCraft's own. A stand-in for a priority band rule.
+    const agentWait = agentBuildPodWaiting(now());
     let active = current.length;
     // Read before claiming, outside its write transaction, and only when a task waits.
     const writer = s.warmWriter ? { version: autocraftVersion(), rev: WARM_PRODUCER_REV, image: toolchainImage(s, [...WARM_TOOLCHAINS]) } : undefined;
     // While the provisioner creates no volumes, a new task's pod could not start either.
-    const inputs = !stall && !unschedulable && active < env.slots ? await loadClaimInputs(db, env.id, now(), writer) : null;
+    const inputs = !stall && !unschedulable && !agentWait && active < env.slots ? await loadClaimInputs(db, env.id, now(), writer) : null;
     const cfg = await readConfig(db, [...(inputs ? claimConfigKeys(inputs) : []), "warm_min_interval_minutes"]);
     ctx.inputs = inputs;
     const view: CapView | null = cluster && inputs && inputs.candidates.length ? await capacityView(ctx) : null;
@@ -315,6 +319,7 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
       return "fit";
     } : undefined;
     if (unschedulable) ctx.pending.push(`New tasks wait for build pod capacity: no node has room for pod ${unschedulable.metadata.name} yet`);
+    else if (agentWait) ctx.pending.push(`New tasks wait: agent build pod ${agentWait} waits for cluster room, and agents' builds start first`);
     // One at a time: a claim that cannot start goes back to the queue before the next is taken.
     else if (inputs) while (active < env.slots) {
       // Claimed one at a time: a claim that cannot start goes back to the queue before the next is taken.
@@ -350,7 +355,7 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
     if (v && "error" in v) {
       ctx.pending.push(`Cluster capacity could not be read, so the environment runs its fixed ${env.slots} slots: ${v.error}`.slice(0, 300));
       slots = env.slots;
-    } else if (unschedulable || quotaFull || stall) slots = active;
+    } else if (unschedulable || agentWait || quotaFull || stall) slots = active;
     else if (v) {
       const w = waiting as Res | null;
       if (w) {
