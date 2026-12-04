@@ -57,10 +57,10 @@ function Bar({ c, l, now }: { c: QueueCarShape; l: CarLanding; now: number }) {
   );
 }
 
-/** The right end of a row: "11:41" over "in 3 min · by 11:47", or why there is no time. */
+/** The right end of a row: "11:41" over "in 3 min · late ~11:47" (the late estimate, not a deadline), or why there is no time. */
 function When({ l, now, none }: { l: CarLanding | null; now: number; none: string }) {
   if (!l) return <span className="shrink-0 text-xs text-ink/60">{none}</span>;
-  const by = clock(l.late) !== clock(l.at) ? ` · ${t("by {time}", { time: clock(l.late) })}` : "";
+  const by = clock(l.late) !== clock(l.at) ? ` · ${t("late ~{time}", { time: clock(l.late) })}` : "";
   return (
     <span className="flex shrink-0 flex-col items-end leading-tight">
       <span className="num text-sm font-medium">~{clock(l.at)}</span>

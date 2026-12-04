@@ -192,15 +192,15 @@ export async function loadLandingHistory(db: Db, repo: string): Promise<LandedCa
   return cars.map((c) => ({ createdAt: c.createdAt, prAt: c.prAt, checks: checks.get(c.id) ?? [] }));
 }
 
-/** A landing as words for the CLI and MCP: `lands about 14:41 UTC, by 14:47 at the latest`. */
+/** A landing as words for the CLI and MCP: `lands about 14:41 UTC, late estimate 14:47 UTC`. */
 export function landingText(l: CarLanding | null): string {
   if (l === null) return "does not land as it is";
-  return `lands about ${l.at.slice(11, 16)} UTC, by ${l.late.slice(11, 16)} at the latest`;
+  return `lands about ${l.at.slice(11, 16)} UTC, late estimate ${l.late.slice(11, 16)} UTC`;
 }
 
-/** The next car as words for the CLI: `leaves about 14:52 UTC, lands about 15:20 UTC, by 15:31 at the latest`. */
+/** The next car as words for the CLI: `leaves about 14:52 UTC, lands about 15:20 UTC, late estimate 15:31 UTC`. */
 export function nextCarText(n: NextCarLanding): string {
   if (n.leaves === null) return "no departure time yet";
   if (n.at === null || n.late === null) return `leaves about ${n.leaves.slice(11, 16)} UTC; no landing time while a car below it is red`;
-  return `leaves about ${n.leaves.slice(11, 16)} UTC, lands about ${n.at.slice(11, 16)} UTC, by ${n.late.slice(11, 16)} at the latest`;
+  return `leaves about ${n.leaves.slice(11, 16)} UTC, lands about ${n.at.slice(11, 16)} UTC, late estimate ${n.late.slice(11, 16)} UTC`;
 }
