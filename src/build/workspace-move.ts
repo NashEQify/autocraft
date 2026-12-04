@@ -2,35 +2,38 @@
 // When that node has no room for it (Unschedulable for MOVE_UNSCHEDULABLE_MS) or takes no pods (cordoned, not ready or tainted
 // when the command starts), a command whose result is only its output and exit status (movableWhy) runs on another node:
 //
-// 1. Node: the warm cache reaches a pod only through its node's claim `craft-warm-<node>`, a hostPath volume pinned to that node
-//    (warm-mount.ts), so a moved pod's node is fixed when the pod is made, and AutoCraft chooses it. Candidates are the other
-//    nodes whose fresh warm status holds the repository's key, whose version decideWarm accepts for the workspace's toolchain,
-//    CI env and target and was built from the working tree's Cargo.lock, whose warm disk is not too full, and that take pods;
-//    the one with the most CPU not requested by the build namespace's pods comes first. A moved pod Unschedulable for
-//    MOVE_UNSCHEDULABLE_MS is deleted and the next candidate tried; the last one waits ("waiting for build room in the
-//    cluster"). A version the warm copy refuses (it started cold), and a moved pod that ends or cannot pull its images before
-//    the tree arrives, count as tried too: the command goes on waiting, never fails for it.
+// 1. Node: the warm cache reaches a pod only through its node's claim `craft-warm-<node>`, a hostPath volume pinned to that
+//    node (warm-mount.ts), so a moved pod's node is fixed when the pod is made, and AutoCraft chooses it. Candidates are the
+//    other nodes whose fresh warm status holds the repository's key, whose version decideWarm accepts for the workspace's
+//    toolchain, CI env and target, whose warm disk is not too full, and that take pods; a version built from the working tree's
+//    Cargo.lock comes first, then the one with the most CPU not requested by the build namespace's pods. A version built from
+//    another Cargo.lock serves too (moveWarmUse): step 3 brings the crates it lacks, and cargo rebuilds what the lock changed.
+//    A moved pod Unschedulable for MOVE_UNSCHEDULABLE_MS is deleted and the next candidate tried; the last one waits ("waiting
+//    for build room in the cluster"). A version the warm copy refuses (it started cold), and a moved pod that ends or cannot
+//    pull its images before the tree arrives, count as tried too: the command goes on waiting, never fails for it.
 // 2. Pod: movedBuildPodSpec (workspace-pods.ts) on a volume of its own, its target and CARGO_HOME filled from that node's warm
 //    version by the workspace pod's init containers, with the on-node pod's image, env and resources. The on-node pod stays
 //    while the moved one starts: if it gets its node first, the moved one is deleted and the command runs where it was.
 // 3. Tree: once the moved pod runs, the on-node pod is deleted (a call the workspace's files then show started is left to it)
-//    and SNAPSHOT_SH in the workspace pod lists the working tree
-//    through a temporary index (uncommitted and untracked files included, ignored ones not; the session's branch, HEAD and
-//    index are untouched) and streams it as tar, with the external checkouts and the command's stdin file. The job pipes that
-//    stream into RECEIVE_SH in the moved pod without holding more than PIPE_HIGH_BYTES of it. Every file arrives with a new
-//    mtime, so cargo rebuilds the repository's own crates over the warm target and keeps the warm dependencies; the tree then
-//    becomes a one-commit git repository for build scripts and tests that call git. A failed unpack ends the snapshot.
+//    and SNAPSHOT_SH in the workspace pod lists the working tree through a temporary index (uncommitted and untracked files
+//    included, ignored ones not; the session's branch, HEAD and index are untouched) and streams it as tar, with the external
+//    checkouts, the command's stdin file, and the crate files, index entries and git databases the tree's Cargo.lock needs that
+//    the moved pod's CARGO_HOME lacks (HAVE_SH lists them there), from the workspace's CARGO_HOME, which its dependency fetch
+//    filled. The moved pod has no network. The job pipes that stream into RECEIVE_SH in the moved pod without holding more than
+//    PIPE_HIGH_BYTES of it. Every file arrives with a new mtime, so cargo rebuilds the repository's own crates over the warm
+//    target and keeps the warm dependencies; the tree then becomes a one-commit git repository for build scripts and tests that
+//    call git. A failed unpack ends the snapshot.
 // 4. Call: the moved pod runs the command with `ws run --build-pod` on its own volume. The job copies the call's files back
 //    into the workspace's call files (READ_SH, WRITE_SH: the start in the workspace pod's clock, the log as it grows, the
 //    duration, exit and kill), so the workspace's helper and the session's tool result read it as for an on-node build pod.
 //    The pod waits for that copy before it ends. A call the workspace already ended (killed there) is killed in the pod.
 //
-// Only cargo check, clippy, test and `nextest run` move (the moved pod carries cargo's state only); anything that may write
-// outside the target waits for the workspace's node, and so does every command while the setting workspace_build_elsewhere
-// is off, in a workspace without the CI layout, in a tree with submodules, and in a repository without a usable warm version.
-// The mover of a call runs in the job that made its build pod and tries a failed look again; one that gives up, or a job that
-// restarts, is followed by a new mover at the next look at the call, which resumes from the pods it finds (the tree's arrival
-// and the copied log are on the volumes, not in memory).
+// Only cargo check, clippy, test, `nextest run` and `fmt --check` move (the moved pod carries cargo's state only); anything
+// that may write outside the target waits for the workspace's node, and so does every command while the setting
+// workspace_build_elsewhere is off, in a workspace without the CI layout, in a tree with submodules, and in a repository
+// without a usable warm version. The mover of a call runs in the job that made its build pod and tries a failed look again; one
+// that gives up, or a job that restarts, is followed by a new mover at the next look at the call, which resumes from the pods
+// it finds (the tree's arrival and the copied log are on the volumes, not in memory).
 import type { Db } from "../db/index.ts";
 import { envVar } from "../env.ts";
 import { loadEnvs } from "../data/build/index.ts";
@@ -40,8 +43,8 @@ import { envSettings } from "./envs.ts";
 import { KubeError, type CapacityApi, type ConfigMapApi, type ExecResult, type KPod, type KubeApi } from "./kube-api.ts";
 import { PULL_LIMIT_MS, PULL_REASONS, quantity } from "./pods.ts";
 import { repoSizing } from "./sizing.ts";
-import { COPY_MARK_FILE, decideWarm, type WarmUse } from "./warm-mount.ts";
-import { STATUS_NAMESPACE, WarmStatus } from "./warm-status.ts";
+import { COPY_MARK_FILE, decideWarm, WARM_COPY_CONTAINER, type WarmInputs, type WarmUse } from "./warm-mount.ts";
+import { STATUS_NAMESPACE, WarmStatus, type WarmNode } from "./warm-status.ts";
 import { warmKeyOf } from "./tasks.ts";
 import { WARM_NODE_MAX_FS_PCT, workspaceEnvHash, workspaceStorageBytes } from "./workspace-layout.ts";
 import { ciLayoutOf } from "./workspace-launch.ts";
@@ -66,47 +69,297 @@ export type MoveIo = { db: Db; api: KubeApi; workspaceId: number };
 // The cargo subcommands whose result is their output and exit status: they write only below the target dir and CARGO_HOME,
 // which is all the moved pod carries. Flags of them that write elsewhere.
 const CARGO_READS = new Set(["check", "c", "clippy", "test", "t"]);
-const CARGO_WRITES = /^--(?:target-dir|fix|bless|out-dir|artifact-dir|allow-dirty|allow-staged)(?:=|$)/;
-// Env assignments that make tests or cargo write into the tree, or move the target.
-const TREE_ENV = /^(?:CARGO_TARGET_DIR|INSTA_UPDATE|INSTA_FORCE_PASS|UPDATE_EXPECT|TRYBUILD|TRYCMD|EXPECTORATE|GOLDIE_UPDATE|BLESS|SNAPSHOTS|UPDATE_SNAPSHOTS?)=/;
-// Commands that may stand around a cargo one without writing anything (output filters and the like; no sort, uniq or tee).
-const HARMLESS = new Set(["cd", "true", "pwd", "echo", "tail", "head", "grep", "egrep", "fgrep", "rg", "wc", "cut", "tr"]);
+const CARGO_WRITES = /^--(?:target-dir|fix|bless|out-dir|artifact-dir|allow-dirty|allow-staged|config)(?:=|$)/;
+// The env assignments a moved command may make: logging, output style, test threads and compiler flags. Any other one may
+// move the target, bless snapshots into the tree or swap the compiler, so it waits.
+const SAFE_ENV = /^(?:RUST_LOG|RUST_BACKTRACE|RUST_LIB_BACKTRACE|RUST_TEST_THREADS|RUST_TEST_NOCAPTURE|RUST_MIN_STACK|RUSTFLAGS|RUSTDOCFLAGS|CARGO_TERM_[A-Z_]+|CARGO_INCREMENTAL|CARGO_BUILD_JOBS|NEXTEST_[A-Z_]+|TERM|NO_COLOR|CLICOLOR(?:_FORCE)?|COLUMNS|LANG|LC_[A-Z]+|TZ|CI)=/;
+// Compiler flags that write files of their own.
+const FLAGS_WRITE = /emit|out-dir|incremental|(?:^|\s)-o/;
+// Commands that may stand around a cargo one and only read (output filters and the like). sort, uniq and sed have their own
+// checks; tee, xargs and find never move. git is not here: the moved pod's repository is a one-commit snapshot, so log,
+// status and diff would print something else there.
+const HARMLESS = new Set(["cd", "true", "false", "pwd", "echo", "tail", "head", "grep", "egrep", "fgrep", "rg", "wc", "cut", "tr", "cat", "ls", "test", "["]);
+const ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const DURATION = /^\d+(?:\.\d+)?[smhd]?$/;
+const NESTED = "it redirects output or runs a nested command, which may write into the tree";
+const UNCLEAR = "its quoting is not clear enough to tell what it runs";
 
-/** Null when the words of one command (env assignments stripped) are a cargo check, clippy, test or `nextest run`, else why not. */
+/** `exp`: the shell expands the word after this check (`$`, a brace list or a glob outside single quotes). */
+type Word = { word: string; raw: string; exp: boolean };
+type Tok = Word | { op: string; fd?: string };
+const isOp = (t: Tok | undefined): t is { op: string; fd?: string } => !!t && "op" in t;
+
+/**
+ * The words (unquoted value and source text) and operators of `s` as the shell splits them, or why it cannot be read with
+ * confidence: unbalanced quotes, `$'…'`, and a nested command (`$(…)`, backticks, also inside double quotes) refuse.
+ */
+function shellTokens(s: string): Tok[] | string {
+  const out: Tok[] = [];
+  let word: string | null = null;
+  let raw = "";
+  let bare = "";
+  let exp = false;
+  const flush = () => {
+    if (word !== null) out.push({ word, raw, exp: exp || /\{[^{}]*(?:,|\.\.)[^{}]*\}|[*?[]/.test(bare) });
+    word = null;
+    raw = "";
+    bare = "";
+    exp = false;
+  };
+  /** `how`: bare text (expanded: `$`, braces, globs), double-quoted (`$` expanded) or literal. */
+  const add = (v: string, r: string, how: "bare" | "double" | "literal") => {
+    word = (word ?? "") + v;
+    raw += r;
+    if (how === "bare") bare += v;
+    if (how !== "literal" && v.includes("$")) exp = true;
+  };
+  let i = 0;
+  while (i < s.length) {
+    const c = s[i]!;
+    const rest = s.slice(i);
+    if (c === " " || c === "\t") {
+      flush();
+      i++;
+    } else if (c === "\n") {
+      flush();
+      out.push({ op: ";" });
+      i++;
+    } else if (c === "#" && word === null) {
+      while (i < s.length && s[i] !== "\n") i++;
+    } else if (c === "\\") {
+      if (i + 1 >= s.length) return UNCLEAR;
+      if (s[i + 1] !== "\n") add(s[i + 1]!, s.slice(i, i + 2), "literal");
+      i += 2;
+    } else if (c === "'") {
+      const j = s.indexOf("'", i + 1);
+      if (j < 0) return UNCLEAR;
+      add(s.slice(i + 1, j), s.slice(i, j + 1), "literal");
+      i = j + 1;
+    } else if (c === '"') {
+      let j = i + 1;
+      let v = "";
+      for (;;) {
+        if (j >= s.length) return UNCLEAR;
+        const d = s[j]!;
+        if (d === '"') break;
+        if (d === "`" || (d === "$" && s[j + 1] === "(")) return NESTED;
+        if (d === "\\" && j + 1 < s.length && '$`"\\\n'.includes(s[j + 1]!)) {
+          if (s[j + 1] !== "\n") v += s[j + 1];
+          j += 2;
+          continue;
+        }
+        v += d;
+        j++;
+      }
+      add(v, s.slice(i, j + 1), "double");
+      i = j + 1;
+    } else if (c === "`" || (c === "$" && s[i + 1] === "(")) {
+      return NESTED;
+    } else if (c === "$" && (s[i + 1] === "'" || s[i + 1] === '"')) {
+      return UNCLEAR;
+    } else {
+      // A redirection, with the fd number that starts a word; `>&` and `<&` take the fd or `-` right after them.
+      const r = /^(\d*)(&>>|&>|>>|>\||>&|>|<<<|<<|<>|<&|<)/.exec(rest);
+      if (r && (r[1] === "" || word === null) && (r[1] !== "" || "<>&".includes(c))) {
+        flush();
+        i += r[0].length;
+        out.push({ op: r[2]!, ...(r[1] ? { fd: r[1] } : {}) });
+        if (r[2] === ">&" || r[2] === "<&") {
+          const t = /^(?:\d+|-)(?![^\s;&|()<>])/.exec(s.slice(i));
+          if (t) {
+            out.push({ word: t[0], raw: t[0], exp: false });
+            i += t[0].length;
+          }
+        }
+        continue;
+      }
+      const o = /^(?:\|\||\|&|&&|;;|[|;&()])/.exec(rest);
+      if (o) {
+        flush();
+        out.push({ op: o[0] });
+        i += o[0].length;
+      } else {
+        add(c, c, "bare");
+        i++;
+      }
+    }
+  }
+  flush();
+  return out;
+}
+
+/** Null for a redirection that writes no file (to /dev/null, between stdout and stderr, stdin from /dev/null), else why not. */
+function redirectWhy(op: string, target: Word | undefined): string | null {
+  if (!target) return UNCLEAR;
+  const t = target.word;
+  if ([">", ">>", ">|", "&>", "&>>"].includes(op) && t === "/dev/null") return null;
+  if (op === ">&" && (t === "1" || t === "2" || t === "/dev/null")) return null;
+  if (op === "<" && t === "/dev/null") return null;
+  return NESTED;
+}
+
+/** Null when the words of one command (env assignments stripped) are a cargo check, clippy, test, `nextest run` or `fmt --check`, else why not. */
 function cargoWhy(words: string[]): string | null {
   let i = 1;
   for (; i < words.length && (words[i]!.startsWith("+") || words[i]!.startsWith("-")); i++) if (CARGO_WRITES.test(words[i]!)) return `${words[i]} writes outside the target`;
   const sub = words[i];
+  if (sub === "fmt") {
+    const args = words.slice(i + 1);
+    if (args.some((w) => w.startsWith("--emit") || w.startsWith("--backup"))) return "cargo fmt with --emit or --backup writes files";
+    return args.includes("--check") ? null : "cargo fmt without --check writes into the tree";
+  }
   const ok = sub !== undefined && (CARGO_READS.has(sub) || (sub === "nextest" && words[i + 1] === "run"));
-  if (!ok) return `cargo ${sub ?? ""} is not a check, clippy or test`.trim();
+  if (!ok) return `cargo ${sub ?? ""} is not a check, clippy, test or fmt --check`.trim();
   const flag = words.slice(i + 1).find((w) => CARGO_WRITES.test(w));
   return flag ? `${flag} writes outside the target` : null;
 }
 
+// A sed script that only prints or deletes lines, or substitutes without the w and e flags: no file is written, nothing run.
+const SED_SAFE = /^(?:(?:(?:\d+|\$)(?:,(?:\d+|\$))?)?[pd]|s(?<d>[^\s\\\w])(?:(?!\k<d>).)*\k<d>(?:(?!\k<d>).)*\k<d>[gpI\d]*)$/;
+
+/** Null when sed's words read only (no -i, -f or w/e commands), else why not. */
+function sedWhy(words: string[]): string | null {
+  const scripts: string[] = [];
+  let positional = false;
+  for (let i = 1; i < words.length; i++) {
+    const w = words[i]!;
+    if (w === "-e" || w === "--expression") scripts.push(words[++i] ?? "");
+    else if (w.startsWith("--expression=")) scripts.push(w.slice("--expression=".length));
+    else if (/^-[nErsuz]+$/.test(w) || ["--quiet", "--silent", "--regexp-extended", "--separate", "--unbuffered", "--null-data"].includes(w)) continue;
+    else if (w.startsWith("-") && w !== "-") return `sed ${w} may write files`;
+    else if (!scripts.length && !positional) {
+      scripts.push(w);
+      positional = true;
+    }
+  }
+  const bad = scripts.find((x) => !x.split(";").every((p) => SED_SAFE.test(p.trim())));
+  return bad === undefined && scripts.length ? null : "its sed script may write files or run commands";
+}
+
+/** Null when sort's options are ones that only order its output (GNU sort takes abbreviated long options, so no prefixes), else why not. */
+function sortWhy(words: string[]): string | null {
+  for (let i = 1; i < words.length; i++) {
+    const w = words[i]!;
+    if (w === "--") break;
+    if (!w.startsWith("-") || w === "-") continue;
+    if (/^--(?:numeric-sort|reverse|unique|human-numeric-sort|version-sort|ignore-case|ignore-leading-blanks|stable|(?:key|field-separator)=.*)$/.test(w)) continue;
+    if (w === "--key" || w === "--field-separator") {
+      i++;
+      continue;
+    }
+    const m = /^-[nruhVfbs]*(?:([kt])(.*))?$/.exec(w);
+    if (!m) return `sort ${w} is not understood`;
+    if (m[1] && !m[2]) i++;
+  }
+  return null;
+}
+
+/** Null when uniq writes no output file (at most one file named), else why not. */
+function uniqWhy(words: string[]): string | null {
+  let files = 0;
+  for (let i = 1; i < words.length; i++) {
+    const w = words[i]!;
+    if (w === "--") {
+      files += words.length - i - 1;
+      break;
+    }
+    if (["-f", "-s", "-w"].includes(w)) i++;
+    else if (!w.startsWith("-") || w === "-") files++;
+  }
+  return files > 1 ? "uniq with an output file writes it" : null;
+}
+
+/** How a command's words go: "cargo" for a cargo command that moves, null for one that only reads, else why it may write. */
+function commandWhy(ws: Word[]): "cargo" | null | string {
+  let k = 0;
+  // Transparent wrappers in front of the command, and env assignments before and between them.
+  for (;;) {
+    for (; k < ws.length && ASSIGN.test(ws[k]!.raw); k++) {
+      const a = ws[k]!;
+      const name = a.word.split("=")[0]!;
+      if (!SAFE_ENV.test(a.word)) return `${name} may change what the command writes or runs`;
+      if (/^RUST(?:DOC)?FLAGS$/.test(name) && (a.exp || FLAGS_WRITE.test(a.word.slice(name.length + 1)))) return `${name} may make the compiler write elsewhere`;
+    }
+    const w = ws[k]?.word;
+    const next = () => ws[k]?.word;
+    if (w === "env") {
+      k++;
+      if (next()?.startsWith("-")) return `env ${next()} is not understood`;
+    } else if (w === "time") {
+      k++;
+      if (next() === "-p") k++;
+    } else if (w === "nice") {
+      k++;
+      if (next() === "-n") {
+        if (!/^-?\d+$/.test(ws[k + 1]?.word ?? "")) return "nice -n takes a number";
+        k += 2;
+      } else if (/^(?:-\d+|-n-?\d+|--adjustment=-?\d+)$/.test(next() ?? "")) k++;
+    } else if (w === "command") {
+      k++;
+      if (next() === "-v" || next() === "-V") return null;
+      if (next() === "-p") k++;
+    } else if (w === "timeout") {
+      k++;
+      for (;;) {
+        const o = next();
+        if (o === "-s" || o === "-k" || o === "--signal" || o === "--kill-after") k += 2;
+        else if (o !== undefined && (/^--(?:signal|kill-after)=/.test(o) || ["--preserve-status", "--foreground", "-v", "--verbose"].includes(o))) k++;
+        else break;
+      }
+      if (!DURATION.test(next() ?? "")) return `timeout ${next() ?? ""} is not understood`.trim();
+      k++;
+    } else break;
+  }
+  // A wrapper's arguments, and those of the commands checked below, are checked as written: one the shell expands later
+  // (`$X`, `{--a,--b}`, a glob) could become any flag. Read-only commands may print expansions (`echo exit=$?`).
+  const wrapExp = ws.slice(0, k).find((x) => x.exp && !ASSIGN.test(x.raw));
+  if (wrapExp) return `\`${wrapExp.raw}\` expands after this check`;
+  const rest = ws.slice(k).map((x) => x.word);
+  const cmd = rest[0];
+  if (cmd === undefined || HARMLESS.has(cmd)) return cmd === "rg" && rest.some((x) => x.startsWith("--pre")) ? "rg --pre runs a command" : null;
+  const shown = rest.join(" ");
+  const short = shown.length > 60 ? `${shown.slice(0, 57)}...` : shown;
+  const own = (why: string | null): string | null => (why ? `\`${short}\`: ${why}` : null);
+  const expands = ws.slice(k).find((x) => x.exp);
+  if (expands && ["sort", "uniq", "sed", "cargo"].includes(cmd)) return own(`${expands.raw} expands after this check`);
+  if (cmd === "sort") return own(sortWhy(rest));
+  if (cmd === "uniq") return own(uniqWhy(rest));
+  if (cmd === "sed") return own(sedWhy(rest));
+  if (cmd !== "cargo") return `\`${short}\` may write into the tree`;
+  return own(cargoWhy(rest)) ?? "cargo";
+}
+
 /**
- * Null when `command` only reads the tree: cargo check, clippy, test or `nextest run`, alone or with `cd`, env assignments and
- * output filters; else why it waits for the workspace's node. The only redirections allowed are `2>&1` and to /dev/null, which
- * write no file. When unsure, it waits.
+ * Null when `command` only reads the tree: cargo check, clippy, test, `nextest run` or `fmt --check`, alone or with `cd`, env
+ * assignments, wrappers (`timeout`, `time`, `nice`, `command`, `env`) and read-only commands and filters; else why it waits for
+ * the workspace's node. The only redirections allowed write no file: `2>&1`, `>&2`, to /dev/null and stdin from /dev/null.
+ * When unsure, it waits.
  */
 export function movableWhy(command: string): string | null {
-  const text = command.replace(/(?:^|\s)(?:[12&]?>\s*\/dev\/null|2>&1|1>&2|>&2)(?=\s|$)/g, " ");
-  if (/[`<>]|\$\(/.test(text)) return "it redirects output or runs a nested command, which may write into the tree";
-  if (/(?:^|[^&])&(?!&)/.test(text)) return "it sends a command to the background";
-  let cargo = false;
-  for (const part of text.split(/&&|\|\||[;\n|]/).map((x) => x.trim()).filter(Boolean)) {
-    const words = part.split(/\s+/);
-    let k = 0;
-    for (; k < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[k]!); k++) if (TREE_ENV.test(words[k]!)) return `${words[k]!.split("=")[0]} may write outside the target`;
-    const rest = words.slice(k);
-    if (!rest.length || HARMLESS.has(rest[0]!)) continue;
-    const shown = rest.join(" ");
-    const short = shown.length > 60 ? `${shown.slice(0, 57)}...` : shown;
-    if (rest[0] !== "cargo") return `\`${short}\` may write into the tree`;
-    const why = cargoWhy(rest);
-    if (why) return `\`${short}\`: ${why}`;
-    cargo = true;
+  const toks = shellTokens(command);
+  if (typeof toks === "string") return toks;
+  const parts: Word[][] = [[]];
+  for (let i = 0; i < toks.length; i++) {
+    const t = toks[i]!;
+    if (!isOp(t)) parts.at(-1)!.push(t);
+    else if (t.op === "&") return "it sends a command to the background";
+    else if (["|", "|&", "||", "&&", ";"].includes(t.op)) parts.push([]);
+    else if (t.op === "(" || t.op === ")" || t.op === ";;") return UNCLEAR;
+    else {
+      const target = toks[i + 1];
+      const why = redirectWhy(t.op, isOp(target) ? undefined : target);
+      if (why) return why;
+      i++;
+    }
   }
-  return cargo ? null : "it runs no cargo check, clippy or test";
+  let cargo = false;
+  for (const part of parts) {
+    if (!part.length) continue;
+    const why = commandWhy(part);
+    if (why === "cargo") cargo = true;
+    else if (why) return why;
+  }
+  return cargo ? null : "it runs no cargo check, clippy, test or fmt --check";
 }
 
 // ---- scripts --------------------------------------------------------------------------------------------------------
@@ -116,18 +369,26 @@ const TREE_SH = `cd "$1" || exit 2
 if [ -f Cargo.lock ]; then echo "lock $(sha256sum Cargo.lock | cut -d" " -f1)"; else echo "lock -"; fi
 echo "submodules $(git ls-files -s 2>/dev/null | grep -c '^160000')"`;
 
+/** CARGO_HOME of layout 2 (/cache/cargo) as seen through the volume's root, in the workspace pod and in a moved one. */
+const VOLUME_CARGO_HOME = "cache/cargo";
+/** In a moved pod's volume while an unpack runs: a cut-off one may leave a crate file short or a git database without all its objects. */
+const MOVED_PARTIAL = ".ws/cargo-partial";
+
 /**
- * In the workspace pod (`$1` the volume's root, the rest paths below it to add): the working tree as tar on stdout, its paths
- * under `src/`, then the external checkouts (`ext/`) and the extra paths. The tree is what `git add -A` puts in a temporary
- * index seeded from the session's own (so only changed files are hashed): tracked and untracked files, not ignored ones, and
- * Cargo.lock always. The session's index, HEAD and branch are untouched; the tree id goes to stderr.
+ * In the workspace pod (`$1` the volume's root, the rest paths below it to add; stdin the lines HAVE_SH printed): the working
+ * tree as tar on stdout, its paths under `src/`, then the external checkouts (`ext/`), the extra paths, and from the
+ * workspace's CARGO_HOME what the moved pod lacks: each `c` line's crate file and index cache entry, each `g` line's git
+ * database holding that commit with its checkouts of it. The tree is what `git add -A` puts in a temporary index seeded from
+ * the session's own (so only changed files are hashed): tracked and untracked files, not ignored ones, and Cargo.lock always.
+ * The session's index, HEAD and branch are untouched; the tree id goes to stderr.
  */
 export const SNAPSHOT_SH = `set -e
 root=$1; shift
 cd "$root/src"
 t=$root/.ws/tmp; mkdir -p "$t"
-idx=$(mktemp "$t/snap-index.XXXXXX"); lst=$(mktemp "$t/snap-list.XXXXXX")
-trap 'rm -f "$idx" "$idx.lock" "$lst"' EXIT
+idx=$(mktemp "$t/snap-index.XXXXXX"); lst=$(mktemp "$t/snap-list.XXXXXX"); want=$(mktemp "$t/snap-want.XXXXXX"); got=$(mktemp "$t/snap-got.XXXXXX")
+trap 'rm -f "$idx" "$idx.lock" "$lst" "$want" "$got"' EXIT
+cat >"$want"
 if [ -f .git/index ]; then cp .git/index "$idx"; else rm -f "$idx"; fi
 GIT_INDEX_FILE=$idx; export GIT_INDEX_FILE
 git add -A >&2
@@ -137,11 +398,65 @@ git ls-files -z >"$lst"
 tar -c -f - --null --no-recursion -T "$lst" --transform 's,^,src/,S'
 cd "$root"
 if [ -d ext ]; then tar -c -f - ext; fi
-if [ $# -gt 0 ]; then tar -c -f - -- "$@"; fi`;
+if [ $# -gt 0 ]; then tar -c -f - -- "$@"; fi
+h=${VOLUME_CARGO_HOME}; g() { git -c safe.directory='*' -C "$@" 2>/dev/null; }
+while read -r k a b; do
+  case $k in
+  c) for f in "$h"/registry/cache/*/"$a" "$h"/registry/index/*/.cache/"$b"; do if [ -f "$f" ]; then echo "$f"; fi; done ;;
+  g) for d in "$h"/git/db/*; do
+       if g "$d" cat-file -e "$a^{commit}"; then
+         echo "$d"
+         for c in "$h/git/checkouts/\${d##*/}"/*; do if [ "$(g "$c" rev-parse HEAD)" = "$a" ]; then echo "$c"; fi; done
+         break
+       fi
+     done ;;
+  esac
+done <"$want" | sort -u >"$got"
+if [ -s "$got" ]; then tar -c -f - -T "$got"; fi`;
+
+/**
+ * In the moved pod (`$1` its CARGO_HOME, `$2` MOVED_PARTIAL; stdin lockWants' lines): the lines whose crate file (`c`) or git
+ * commit (`g`) that CARGO_HOME lacks. A git that cannot answer counts as lacking, and so does everything after a cut-off unpack.
+ */
+export const HAVE_SH = `h=$1
+if [ -e "$2" ]; then cat; exit 0; fi
+while read -r k a b; do
+  case $k in
+  c) for f in "$h"/registry/cache/*/"$a"; do if [ -s "$f" ]; then continue 2; fi; done; echo "c $a $b" ;;
+  g) for d in "$h"/git/db/*/; do if git -c safe.directory='*' -C "$d" cat-file -e "$a^{commit}" 2>/dev/null; then continue 2; fi; done; echo "g $a" ;;
+  esac
+done
+exit 0`;
+
+/** Cargo's index cache path of crate `name` (its sparse and git index layout). */
+const indexPath = (name: string): string => {
+  const n = name.toLowerCase();
+  return n.length <= 2 ? `${n.length}/${n}` : n.length === 3 ? `3/${n[0]}/${n}` : `${n.slice(0, 2)}/${n.slice(2, 4)}/${n}`;
+};
+
+/**
+ * What a moved pod's offline cargo needs in CARGO_HOME for Cargo.lock text `lock`, as HAVE_SH reads it: `c <crate file>
+ * <index cache path>` per registry package and `g <commit>` per git one. Path packages are the tree's own.
+ */
+export function lockWants(lock: string): string[] {
+  const out = new Set<string>();
+  for (const block of lock.split(/^\[\[package\]\]\s*$/m).slice(1)) {
+    const get = (k: string) => new RegExp(`^${k} = "([^"]*)"`, "m").exec(block)?.[1];
+    const name = get("name"), version = get("version"), source = get("source");
+    if (!name || !version || !source) continue;
+    if (/^(?:registry|sparse)\+/.test(source)) {
+      if (/^[A-Za-z0-9_-]+$/.test(name) && /^[0-9A-Za-z.+-]+$/.test(version)) out.add(`c ${name}-${version}.crate ${indexPath(name)}`);
+    } else if (source.startsWith("git+")) {
+      const rev = /#([0-9a-f]{40})$/.exec(source)?.[1];
+      if (rev) out.add(`g ${rev}`);
+    }
+  }
+  return [...out];
+}
 
 /**
  * In the moved pod (`$1` the volume's root): empties what an interrupted copy left (the target stays), unpacks the stream with
- * every file's mtime new, and makes the tree a git repository of one commit, so build scripts and tests that call git work
+ * every file's mtime new (MOVED_PARTIAL marks the unpack until it ends well, so a retry sends every crate again), and makes the tree a git repository of one commit, so build scripts and tests that call git work
  * (best effort: a failure there leaves the tree as it is).
  */
 export const RECEIVE_SH = `set -e
@@ -149,7 +464,9 @@ cd "$1"
 mkdir -p src ext .ws/tmp
 find src/ -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +
 find ext -mindepth 2 -maxdepth 2 -exec rm -rf {} +
+: >${MOVED_PARTIAL}
 tar -x -i -m -f - --no-same-owner --no-same-permissions --keep-directory-symlink
+rm -f ${MOVED_PARTIAL}
 cd src/
 { git init -q && echo /target >>.git/info/exclude && git add -A && git -c user.name=workspace -c user.email=workspace@localhost -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm snapshot; } >/dev/null 2>&1 || true`;
 
@@ -456,19 +773,27 @@ async function planMove(io: MoveIo, at: Place, onNode: KPod, tried: readonly str
       why ??= `${n.node} is ${no}`;
       continue;
     }
-    if (n.cargoLock !== lock) {
-      why ??= `the warm copy on ${n.node} was built from another Cargo.lock`;
-      continue;
-    }
-    const d = decideWarm({
-      target: sizing.warmTarget, key, node: n.node, status: n, image: container.image, toolchain: warm.toolchainOf(container.image), envHash: workspaceEnvHash(ci.prepared),
-      checkout: ci.checkout, cargoLock: lock, memoryLimitBytes: quantity(container.resources?.limits?.memory ?? "0"), memoryRoomBytes: null, nodeMaxBytes: null,
+    const d = moveWarmUse(n, lock, {
+      target: sizing.warmTarget, key, image: container.image, toolchain: warm.toolchainOf(container.image), envHash: workspaceEnvHash(ci.prepared),
+      checkout: ci.checkout, memoryLimitBytes: quantity(container.resources?.limits?.memory ?? "0"), memoryRoomBytes: null, nodeMaxBytes: null,
     });
     if (d.use) out.push(d.use);
     else why ??= d.why;
   }
-  out.sort((a, b) => (free.get(b.node) ?? -Infinity) - (free.get(a.node) ?? -Infinity) || a.node.localeCompare(b.node));
+  // A version built from the tree's own Cargo.lock needs no crates copied and rebuilds no dependency: it comes first.
+  out.sort((a, b) => Number(b.sameLock) - Number(a.sameLock) || (free.get(b.node) ?? -Infinity) - (free.get(a.node) ?? -Infinity) || a.node.localeCompare(b.node));
   return out.length ? { candidates: out, why: null } : none(why ?? (tried.length ? `it was tried on ${tried.join(", ")}` : `no other node holds a warm copy of ${key}`));
+}
+
+/**
+ * Whether warm version `n` serves a moved pod of a tree whose Cargo.lock hashes to `lock`, or why not. A version built from
+ * another Cargo.lock serves too: the job copies the crates the tree's lock needs and the version's CARGO_HOME lacks along with
+ * the tree (cargoWanted), and cargo rebuilds over the warm target what the lock changed. Only a version built from the same
+ * lock (`sameLock`) has warm-copy check it again.
+ */
+export function moveWarmUse(n: WarmNode, lock: string, i: Omit<WarmInputs, "node" | "status" | "cargoLock">): ReturnType<typeof decideWarm> {
+  const d = decideWarm({ ...i, node: n.node, status: { ...n, cargoLock: lock }, cargoLock: lock });
+  return d.use ? { use: { ...d.use, sameLock: n.cargoLock === lock }, why: null } : d;
 }
 
 const warmStatuses = new WeakMap<object, WarmStatus>();
@@ -633,7 +958,7 @@ async function followMoved(io: MoveIo, at: Place, n: number, m: Move, moved: KPo
     if (m.stopped) return "done";
     m.why = `moving the build to ${node}: copying the working tree there`;
     const stdinFile = buildCallOf(moved)?.stdinFile ?? null;
-    const err = await sendTree(io, at.ns, name, stdinFile);
+    const err = await sendTree(io, at.ns, name, stdinFile, await cargoWanted(io, at.ns, moved));
     if (err) {
       // The pod waits for the tree; three failed copies end it, and the call fails as its pod gone before it ran.
       if (++st.treeFailures >= 3) {
@@ -666,8 +991,36 @@ async function deleteCallPods(io: MoveIo, ns: string, n: number): Promise<void> 
   for (const p of await io.api.listPods(ns, buildSelector(io.workspaceId, n)).catch(() => [] as KPod[])) await io.api.deletePod(ns, p.metadata.name, { graceSec: 1 }).catch(() => {});
 }
 
-/** Streams the workspace's tree into moved pod `pod`; null when both ends finished well, else why not. */
-async function sendTree(io: MoveIo, ns: string, pod: string, stdinFile: string | null): Promise<string | null> {
+/** The Cargo.lock sha256 a moved pod's warm version was built from, as its warm-copy container checks it, or null when it differs from the tree's. */
+function sameLockOf(p: KPod): string | null {
+  const env = (p.spec?.initContainers as { name?: string; env?: { name: string; value?: string }[] }[] | undefined)?.find((c) => c.name === WARM_COPY_CONTAINER)?.env ?? [];
+  const v = (n: string) => env.find((e) => e.name === n)?.value;
+  return v("AUTOCRAFT_WARM_SAME_LOCK") === "1" ? v("AUTOCRAFT_WARM_CARGO_LOCK") ?? null : null;
+}
+
+/**
+ * HAVE_SH's lines for moved pod `moved`: the crates and git commits the working tree's Cargo.lock needs that the pod's
+ * CARGO_HOME (its node's warm version) lacks, so the tree's copy brings them. None when the version was built from the tree's
+ * Cargo.lock as it is now. Throws when a read fails.
+ */
+async function cargoWanted(io: MoveIo, ns: string, moved: KPod): Promise<Buffer> {
+  const same = sameLockOf(moved);
+  if (same && (await treeState(io))?.lock === same) return Buffer.alloc(0);
+  const pod = moved.metadata.name;
+  const r = await execInWorkspace(io.db, io.api, io.workspaceId, ["sh", "-c", 'cat "$1" 2>/dev/null; exit 0', "lock", "/work/src/Cargo.lock"], { maxOut: 32 * 1024 * 1024, timeoutMs: 60_000 });
+  if (r.exitCode !== 0 || r.truncated) throw new Error(`the working tree's Cargo.lock could not be read (${r.error ?? (r.truncated ? "too large" : `exit ${r.exitCode}`)})`);
+  const wants = lockWants(r.stdout.toString("utf8"));
+  if (!wants.length) return Buffer.alloc(0);
+  const have = await execMoved(io, ns, pod, ["sh", "-c", HAVE_SH, "have", `/work/${VOLUME_CARGO_HOME}`, `/work/${MOVED_PARTIAL}`], { stdin: Buffer.from(`${wants.join("\n")}\n`), maxOut: 16 * 1024 * 1024, timeoutMs: 120_000 });
+  if (have.exitCode !== 0 || have.truncated) throw new Error(`the moved pod's crates could not be listed (${have.error ?? (have.truncated ? "too many" : `exit ${have.exitCode}`)})`);
+  // Only lines it was asked about go on to the workspace's snapshot.
+  const asked = new Set(wants);
+  const lacking = have.stdout.toString("utf8").split("\n").filter((l) => asked.has(l));
+  return Buffer.from(lacking.length ? `${lacking.join("\n")}\n` : "");
+}
+
+/** Streams the workspace's tree, and `cargo` (HAVE_SH's lines) from its CARGO_HOME, into moved pod `pod`; null when both ends finished well, else why not. */
+async function sendTree(io: MoveIo, ns: string, pod: string, stdinFile: string | null, cargo: Buffer): Promise<string | null> {
   const pipe = new Pipe(PIPE_HIGH_BYTES);
   // An unpack that fails ends the snapshot, which would otherwise stream into nothing.
   const stop = new AbortController();
@@ -675,7 +1028,7 @@ async function sendTree(io: MoveIo, ns: string, pod: string, stdinFile: string |
   const recv = execMoved(io, ns, pod, ["sh", "-c", RECEIVE_SH, "receive", "/work"], { stdin: pipe, timeoutMs: TREE_TIMEOUT_MS }).finally(() => pipe.close());
   void recv.then((r) => { if (r.exitCode !== 0 || r.error) stop.abort(); }, () => stop.abort());
   const send = execInWorkspace(io.db, io.api, io.workspaceId, ["sh", "-c", SNAPSHOT_SH, "snapshot", "/work", ...extra], {
-    onStdout: (b) => pipe.push(b), maxOut: 64 * 1024, timeoutMs: TREE_TIMEOUT_MS, signal: stop.signal,
+    stdin: cargo, onStdout: (b) => pipe.push(b), maxOut: 64 * 1024, timeoutMs: TREE_TIMEOUT_MS, signal: stop.signal,
   }).then((r) => {
     if (r.exitCode === 0 && !r.error) pipe.end();
     else pipe.fail(new Error(r.error ?? `exit ${r.exitCode}`));
