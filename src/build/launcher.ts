@@ -923,7 +923,7 @@ const shrinkable = (why: string): boolean => /Insufficient cpu/.test(why) && !/I
 
 /**
  * A pinned step pod its node had no room for in CPU within STUCK_STAGE_MS runs on that node with a smaller CPU request (pods.ts
- * shrunkCpu: half, never below what its and later stages' test steps need; the limit stays): CPU is compressible, and the finished earlier stages
+ * shrunkCpu: half, never below what its and later stages' test steps need; the steps' limits and job counts follow the request): CPU is compressible, and the finished earlier stages
  * stay. The run's reservation drops to the new request, and createPod caps the step containers' requests by it. Not a failed attempt.
  */
 async function shrink(c: EnvCtx, run: Run, t: TaskRow, pod: KPod, why: string, request: number): Promise<void> {

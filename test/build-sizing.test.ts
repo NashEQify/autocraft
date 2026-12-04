@@ -108,7 +108,14 @@ test("a step's CPU request is the median of the cores its measured runs used, be
   const pod = stepPod({ s, envId: "pods", taskId: 1, stage: 2, name: "p", pvc: "v", deadlineSec: 600, cpu, node: "node-a" }, "rust-stable:test", "autocraft:test", plan, groupsOf(plan)[0]!, prepared, false, "app") as { spec: Record<string, any> };
   const steps = [...pod.spec.initContainers, ...pod.spec.containers].filter((c: { name: string }) => c.name.startsWith("step-"));
   assert.deepEqual(steps.map((c: { resources: { requests: { cpu: string } } }) => Math.round(quantity(c.resources.requests.cpu) * 1000)), plan.map((p) => stepCpu(s, cpu, p.name)));
-  assert.ok(steps.every((c: { resources: { limits: { cpu: string } } }) => quantity(c.resources.limits.cpu) === quantity(s.cpuLimit)), "the limit stays the environment's");
+  for (const c of steps as { resources: { requests: { cpu: string }; limits: { cpu: string } }; env: { name: string; value: string }[] }[]) {
+    const req = quantity(c.resources.requests.cpu), lim = quantity(c.resources.limits.cpu);
+    assert.ok(lim >= req && lim <= 2 * req && lim <= quantity(s.cpuLimit), `the limit is within the request and twice it, at most the environment's (${req}/${lim})`);
+    const env = Object.fromEntries(c.env.map((e) => [e.name, e.value]));
+    for (const k of ["CARGO_BUILD_JOBS", "RUST_TEST_THREADS", "NEXTEST_TEST_THREADS"]) assert.equal(Number(env[k]), Math.ceil(req), `${k} follows the request`);
+    assert.equal(env.MAKEFLAGS, `-j${Math.ceil(req)}`);
+  }
+  assert.ok(quantity(steps[0].resources.limits.cpu) < quantity(s.cpuLimit), "a light step does not get the environment's whole limit");
   assert.equal(taskRequest(s, null, 0, false, planCpu(s, cpu, plan)).cpuM, cap, "the run reserves its largest step's request");
   await db.close();
 });
