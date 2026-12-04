@@ -1092,6 +1092,8 @@ export type KubeSettings = {
   maxStepSec: number;
   /** The wall time a test step's CPU request is sized for, from its measured CPU-seconds (src/build/pods.ts testStepCpu); never enforced. */
   testTargetSec: number;
+  /** The most cores a test step requests (at least cpuRequest still applies). */
+  testCpuMax: number;
   runtimeClassName: string | null;
   arch: "x86_64" | "aarch64";
   /** Workspace pods: how many run at once in the environment, and each one's resources and volume size. */

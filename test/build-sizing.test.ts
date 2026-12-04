@@ -91,15 +91,15 @@ test("a step's CPU request is the median of the cores its measured runs used, be
   await createEnv(db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 1, settings: s }, "op");
   const at = new Date().toISOString();
   await db.run(db.k.insertInto("main_ci").values({ repo: "app", head_sha: "a".repeat(40), branch: "main", state: "green", failing: "[]", checks: "[]", committed_at: at, headline: null, first_seen_at: at, state_changed_at: at, updated_at: at }));
-  const plan: TaskStep[] = ["fetch", "test", "lint"].map((name) => ({ name, cmd: ["true"], network: "none", timeoutSec: 600 }));
+  const plan: TaskStep[] = ["fetch", "build", "lint"].map((name) => ({ name, cmd: ["true"], network: "none", timeoutSec: 600 }));
   const build = async (cores: Record<string, number>) => await db.run(db.k.insertInto("build_tasks").values({
     step: "nightly", repo: "app", head_sha: "a".repeat(40), requires: "{}", plan: JSON.stringify(plan), state: "done", env_id: "pods", queued_at: at, ended_at: at,
     results: JSON.stringify(Object.entries(cores).map(([step, c]) => ({ step, exitCode: 0, durationMs: 600_000, timedOut: false, cpuMs: c * 600_000 }))),
   }));
-  for (const c of [10, 12, 14]) await build({ fetch: 0.5, test: c, lint: 30 });
+  for (const c of [10, 12, 14]) await build({ fetch: 0.5, build: c, lint: 30 });
   const cpu = (await repoSizing(db, "app")).cpu;
   const floor = quantity(s.cpuRequest) * 1000, cap = quantity(s.cpuLimit) * 1000;
-  assert.ok(stepCpu(s, cpu, "test") > 10_000 && stepCpu(s, cpu, "test") < 14_000, "the median run");
+  assert.ok(stepCpu(s, cpu, "build") > 10_000 && stepCpu(s, cpu, "build") < 14_000, "the median run");
   assert.equal(stepCpu(s, cpu, "fetch"), floor, "a light step keeps the environment's request");
   assert.equal(stepCpu(s, cpu, "lint"), cap, "at most the limit");
   assert.equal(stepCpu(s, cpu, "new step"), floor, "a step without history gets the environment's request");
@@ -113,10 +113,10 @@ test("a step's CPU request is the median of the cores its measured runs used, be
   await db.close();
 });
 
-test("a test step is sized from its CPU-seconds for the target time, not from the cores its throttled runs used, and the pinned-stage shrink keeps that size", async () => {
+test("a test step is sized from its CPU-seconds for the target time, not from the cores its throttled runs used, up to testCpuMax, and the pinned-stage shrink keeps that size", async () => {
   const db = await connectDb(":memory:");
   await putRepos(db, { name: "app" });
-  const s = parseSettings({ cpuRequest: "3", cpuLimit: "32", testTargetSec: 120 });
+  const s = parseSettings({ cpuRequest: "3", cpuLimit: "32", testTargetSec: 120, testCpuMax: 32 });
   await createEnv(db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 1, settings: s }, "op");
   const at = new Date().toISOString();
   await db.run(db.k.insertInto("main_ci").values({ repo: "app", head_sha: "a".repeat(40), branch: "main", state: "green", failing: "[]", checks: "[]", committed_at: at, headline: null, first_seen_at: at, state_changed_at: at, updated_at: at }));
@@ -145,5 +145,17 @@ test("a test step is sized from its CPU-seconds for the target time, not from th
   assert.ok(shrunk !== null && shrunk < lint && shrunk >= stepCpu(s, cpu, "test:pg:ci") && shrunk >= test, "smaller, but not below what the test steps request");
   assert.equal(shrunkCpu(s, cpu, plan, offline, Math.max(test, stepCpu(s, cpu, "test:pg:ci"))), null, "a pod at its test steps' size is not shrunk");
   assert.ok(shrunkCpu(s, cpu, plan.slice(0, 2), groupsOf(plan.slice(0, 2))[1]!, lint)! < shrunk!, "a stage without test steps is halved");
+
+  // testCpuMax caps the test steps' request, and the shrink keeps the capped size.
+  const capped = parseSettings({ testCpuMax: 4 }, s);
+  const cpuCapped = stepCpuOf(capped, sizing);
+  const small = stepCpu(capped, cpuCapped, "test");
+  assert.ok(small < test && small <= capped.testCpuMax * 1000 && small >= quantity(capped.cpuRequest) * 1000, "at most testCpuMax, at least the environment's request");
+  assert.ok(stepCpu(capped, cpuCapped, "test:pg:ci") <= capped.testCpuMax * 1000, "also without history");
+  const from = small * 1.5;
+  const shrunkCapped = shrunkCpu(capped, cpuCapped, plan, offline, from);
+  assert.ok(shrunkCapped !== null && shrunkCapped < from && shrunkCapped >= small && shrunkCapped > from / 2, "smaller, held at the capped test size rather than half");
+  assert.equal(shrunkCpu(capped, cpuCapped, plan, offline, small), null, "a pod at the capped test size is not shrunk");
+  assert.throws(() => parseSettings({ testCpuMax: 64 }, s), /testCpuMax/);
   await db.close();
 });

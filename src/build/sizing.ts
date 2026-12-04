@@ -13,7 +13,7 @@
 // CPU, per plan step: with AUTO_MIN_BUILDS measured runs of the step in the same builds, the request is the median run's average
 // cores (CPU time over run time, TaskResult.cpuMs), at least the environment's cpuRequest and at most its cpuLimit (pods.ts
 // stepCpu); without, the environment's cpuRequest. A test step is sized from its median run's CPU-seconds and the environment's
-// testTargetSec instead (pods.ts stepCpuOf); without history it gets half the cpuLimit. The limit is the environment's cpuLimit.
+// testTargetSec instead (pods.ts stepCpuOf); without history it gets half the cpuLimit; at most testCpuMax cores either way. The limit is the environment's cpuLimit.
 //
 // Warm target (src/build/warm-mount.ts): an operator's choice, or automatic from the repository's last published warm
 // version and the nodes' reflink probes (loadWarmReflink): on the task's volume (`pvc`) where the nodes reflink, else in

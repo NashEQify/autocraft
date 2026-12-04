@@ -27,7 +27,7 @@ export const DEFAULT_SETTINGS: KubeSettings = {
   namespace: "craft-builds", image: null, toolchainImages: {}, workerUrl: "http://autocraft-worker-api.craft.svc:8981",
   cpuRequest: "4", cpuLimit: "16", memoryRequest: "4Gi", memoryLimit: "8Gi", ephemeralRequest: "4Gi", ephemeralLimit: "16Gi",
   maxPodMemory: "64Gi", capacity: "cluster", nodeReserveCpu: "0", nodeReserveMemory: "0", priorityClassName: "craft-build-task",
-  storage: "40Gi", storageClass: "local-path", deadlineSec: 3 * 3600, maxStepSec: 7200, testTargetSec: 120, runtimeClassName: null, arch: "x86_64",
+  storage: "40Gi", storageClass: "local-path", deadlineSec: 3 * 3600, maxStepSec: 7200, testTargetSec: 120, testCpuMax: 8, runtimeClassName: null, arch: "x86_64",
   workspaceSlots: 12, workspaceCpuRequest: "2", workspaceCpuLimit: "16", workspaceMemoryRequest: "12Gi", workspaceMemoryLimit: "40Gi",
   workspaceEphemeralRequest: "4Gi", workspaceEphemeralLimit: "16Gi", workspaceStorage: "40Gi", sccacheUrl: null,
   warmWriter: false, display: false, cacheWriteUrl: null, writerSecret: null, signingSecret: null, crateMirror: null,
@@ -145,6 +145,10 @@ export function parseSettings(input: unknown, base: KubeSettings = DEFAULT_SETTI
         if (typeof v !== "number" || !Number.isInteger(v) || v < 30 || v > 3600) throw new BuildError(400, "testTargetSec must be 30 to 3600");
         out.testTargetSec = v;
         break;
+      case "testCpuMax":
+        if (typeof v !== "number" || !Number.isInteger(v) || v < 2) throw new BuildError(400, "testCpuMax must be a whole number of cores, at least 2");
+        out.testCpuMax = v;
+        break;
       case "runtimeClassName":
         if (v !== null && (typeof v !== "string" || !DNS_LABEL.test(v))) throw new BuildError(400, "runtimeClassName must be a runtime class name or null");
         out.runtimeClassName = v as string | null;
@@ -184,6 +188,7 @@ export function parseSettings(input: unknown, base: KubeSettings = DEFAULT_SETTI
     ["workspaceCpuRequest", "workspaceCpuLimit"], ["workspaceMemoryRequest", "workspaceMemoryLimit"], ["workspaceEphemeralRequest", "workspaceEphemeralLimit"]] as const) {
     if (quantity(out[req]) > quantity(out[lim])) throw new BuildError(400, `${req} must not exceed ${lim}`);
   }
+  if (out.testCpuMax > quantity(out.cpuLimit)) throw new BuildError(400, "testCpuMax must not exceed cpuLimit");
   if (quantity(out.memoryLimit) > quantity(out.maxPodMemory)) throw new BuildError(400, "memoryLimit must not exceed maxPodMemory");
   if (out.warmWriter) {
     const missing = (["sccacheUrl", "cacheWriteUrl", "writerSecret", "signingSecret"] as const).filter((k) => !out[k]);
@@ -527,11 +532,14 @@ export function stepCpuOf(s: KubeSettings, sizing: { cpu: Record<string, number>
 }
 /**
  * A plan step's CPU request in millicores: its stepCpuOf entry, at least the environment's cpuRequest (also what a step without
- * history gets; a test step without history gets half the cpuLimit) and at most its cpuLimit.
+ * history gets; a test step without history gets half the cpuLimit) and at most its cpuLimit. A test step asks for at most
+ * testCpuMax cores, since test builds stop getting faster above a few cores; the cpuRequest still wins.
  */
 export function stepCpu(s: KubeSettings, cpu: StepCpu | null | undefined, step: string): number {
   const floor = Math.ceil(quantity(s.cpuRequest) * 1000), cap = Math.ceil(quantity(s.cpuLimit) * 1000);
-  const used = cpu && Object.hasOwn(cpu, step) ? cpu[step]! : isTestStep(step) ? cap / 2 : 0;
+  const test = isTestStep(step);
+  let used = cpu && Object.hasOwn(cpu, step) ? cpu[step]! : test ? cap / 2 : 0;
+  if (test) used = Math.min(used, s.testCpuMax * 1000);
   return Math.min(cap, Math.max(floor, Number.isFinite(used) ? Math.ceil(used) : 0));
 }
 /** The least CPU request (millicores) the pinned-stage shrink goes down to. */
