@@ -105,6 +105,11 @@ export const PREPARE_TRIES = 3;
 const PREPARE_RETRY_MS = 30_000;
 /** A pod pinned to a warm node that the scheduler cannot place there for this long starts again on another warm node, or cold on any node. */
 export const WARM_PLACE_MS = 3 * 60_000;
+/**
+ * WARM_PLACE_MS when the scheduler says the warm node lacks the CPU or memory requested: workspaces never preempt, so a
+ * full node rarely frees up soon.
+ */
+export const WARM_FULL_MS = 30_000;
 /** Warm nodes a start tries before it goes cold: each takes WARM_PLACE_MS of the READY_LIMIT_MS a session waits. */
 export const WARM_NODE_TRIES = 3;
 /**
@@ -767,8 +772,11 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[], pvcs: KPvc[]): Pro
     }
     const sched = pod.status?.conditions?.find((x) => x.type === "PodScheduled");
     const warm = warmOf(w);
-    if (warm?.use && w.volume_fresh === 1 && sched?.status === "False" && now - Date.parse(w.pod_created_at ?? w.state_at) > WARM_PLACE_MS) {
-      return warmElsewhere(c, w, warm, warm.use, clean(sched.message ?? sched.reason ?? "not scheduled"));
+    if (warm?.use && w.volume_fresh === 1 && sched?.status === "False") {
+      const full = /Insufficient (cpu|memory)/.test(sched.message ?? "");
+      if (now - Date.parse(w.pod_created_at ?? w.state_at) > (full ? WARM_FULL_MS : WARM_PLACE_MS)) {
+        return warmElsewhere(c, w, warm, warm.use, clean(sched.message ?? sched.reason ?? "not scheduled"));
+      }
     }
     // A resume onto a kept volume, which local-path pins to its node (`node`): a pod that cannot go there may mean the node is gone.
     if (w.volume_fresh === 0 && w.node !== null && sched?.status === "False" && now - Date.parse(w.pod_created_at ?? w.state_at) > RESUME_PENDING_MS) {
