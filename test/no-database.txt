@@ -30,6 +30,7 @@ main-qualified-writes.test.ts
 markdown-html.test.ts
 mention-name.test.ts
 merge-hardening.test.ts
+merge-landing.test.ts
 mirror-wait.test.ts
 model-output-gates.test.ts
 no-floating-promises.test.ts

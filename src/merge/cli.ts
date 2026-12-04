@@ -10,6 +10,8 @@ import { mergeDryRun, setMergeDryRun } from "./dry-run.ts";
 import { MERGE_CHECK_NAME, mergeCheckOn } from "./check.ts";
 import { checksSummary, waitText } from "./car-feed.ts";
 import { carLines, closeWaitNow, closeWaitText } from "./queue-view.ts";
+import { landingText, loadLandingHistory, nextCarText, planLandings } from "./landing.ts";
+import { loadMetrics } from "./train/metrics.ts";
 import { loadMergeReport, reportText } from "./report.ts";
 import { mergeSettingsOf, mergeSettingsText, saveMergeSettings, type MergeSettingsPatch } from "./settings.ts";
 
@@ -89,7 +91,10 @@ export const commands = {
 /** The repo's queue in merge order (each PR's car or place and its state line), its cars bottom first, and the close rule's wait. */
 async function queueText(db: Db, repo: string, now: Date): Promise<string> {
   const [queue, train] = await Promise.all([queueOf(db, repo), loadTrain(db, repo)]);
-  const [vs, cars, wait] = await Promise.all([views(db, queue.entries.map((e) => e.item)), carLines(db, train, now), closeWaitNow(db, queue, train, now)]);
+  const [vs, cars, wait, history, metrics] = await Promise.all([
+    views(db, queue.entries.map((e) => e.item)), carLines(db, train, now), closeWaitNow(db, queue, train, now), loadLandingHistory(db, repo), loadMetrics(db, repo, now),
+  ]);
+  const plan = planLandings({ now, ciMs: metrics.ciMs, landed: history, cars, wait });
   const carOf = new Map(cars.flatMap((c) => c.members.map((n) => [n, c] as const)));
   const lines = [`${repo}: ${queue.entries.length} PR${queue.entries.length === 1 ? "" : "s"} queued, ${cars.length} car${cars.length === 1 ? "" : "s"}; next car: ${closeWaitText(wait)}`];
   queue.entries.forEach((e, i) => {
@@ -100,7 +105,8 @@ async function queueText(db: Db, repo: string, now: Date): Promise<string> {
   for (const c of cars) {
     const ci = c.minutesLeft === null ? "no CI yet" : `about ${c.minutesLeft} min of CI left`;
     lines.push(`  car ${c.index}${c.pr === null ? "" : ` (#${c.pr})`}: ${c.branch} (${c.state}, ${ci}): ${c.members.map((n) => `#${n}`).join(", ")}`);
-    lines.push(`    waits on: ${waitText(c.wait)}; checks: ${checksSummary(c.checks)}`);
+    lines.push(`    waits on: ${waitText(c.wait)}; checks: ${checksSummary(c.checks)}; ${landingText(plan.cars.get(c.id) ?? null)}`);
   }
+  if (plan.next) lines.push(`  next car: ${nextCarText(plan.next)}`);
   return lines.join("\n");
 }

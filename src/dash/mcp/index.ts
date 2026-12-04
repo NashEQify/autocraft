@@ -1220,9 +1220,12 @@ async function listMergeQueue(env: McpEnv, raw: unknown): Promise<ToolResult> {
   }));
   const cars = queue.repos.flatMap((r) => r.cars.map((c) => ({ repo: r.repo, car: c.index, state: c.state, pr: c.pr, members: c.members.map((n) => `${r.repo}#${n}`), minutesLeft: c.minutesLeft,
     waitsOn: c.waitText, checks: c.checks.map((k) => ({ name: k.name, state: k.state, role: k.role, url: k.url })), openedAt: c.openedAt, ciStartedAt: c.ciStartedAt, ciEndsAt: c.ciEndsAt,
-    feed: c.feed.map((f) => ({ at: f.at, event: f.kind, pr: f.number, detail: f.text })) })));
+    feed: c.feed.map((f) => ({ at: f.at, event: f.kind, pr: f.number, detail: f.text })),
+    lands: c.lands && { at: c.lands.at, latest: c.lands.late, lastCheck: c.lands.last, after: c.lands.via, fromCars: c.lands.cars } })));
+  // The next car of each repo's PRs in no car: when it leaves (null: no end time known) and lands.
+  const nextCars = queue.repos.flatMap((r) => (r.next ? [{ repo: r.repo, waits: r.next.waits, leaves: r.next.leaves, lands: r.next.at, latest: r.next.late, fromCars: r.next.cars }] : []));
   const header = `${all.length} PR${all.length === 1 ? "" : "s"} in the merge queue; showing ${prs.length}.${next !== null ? ` More: call again with cursor "${next}".` : ""}`;
-  return show(header, "merge queue", { total: all.length, prs, next, cars });
+  return show(header, "merge queue", { total: all.length, prs, next, cars, nextCars });
 }
 
 async function listModelCalls(env: McpEnv, raw: unknown): Promise<ToolResult> {

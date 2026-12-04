@@ -6,6 +6,7 @@ import type { EventKind, Goal, ItemKey, ItemKind, Part, QuestionKind, QuestionOp
 import type { InfraLayer, Outcome, TaskKind, TaskState } from "../../../task/contract.ts";
 import type { Rates } from "../../../../web/src/api/types.ts";
 import type { CarFeedEntry, CarWait } from "../../../merge/car-feed.ts";
+import type { CarLanding, NextCarLanding } from "../../../merge/landing.ts";
 
 /** The state fields every surface shows, copied from `View`. */
 export type StateFields = Pick<View, "label" | "line" | "delayed" | "state" | "goal" | "fullReview" | "weight" | "people" | "queue" | "task">;
@@ -246,6 +247,8 @@ export type QueueCarShape = {
   wait: CarWait; waitText: string;
   /** Its timeline, oldest first. A PR the viewer may not see is left out. */
   feed: CarFeedEntry[];
+  /** When it is expected to land (src/merge/landing.ts); null: it is red and does not land as it is. */
+  lands: CarLanding | null;
 };
 /**
  * A check or status on a car's tip. `state`: pending (not started, or waiting for approval), running, passed, failed (also cancelled
@@ -271,7 +274,12 @@ export type QueueLandedShape = { id: number; pr: number | null; prUrl: string | 
  * ejected in the last day and the last landed cars. A repo with nothing queued comes with every list empty.
  */
 export type QueueResponse = {
-  repos: { repo: string; entries: QueueEntryShape[]; cars: QueueCarShape[]; wait: QueueWaitShape | null; ejected: QueueEjectedShape[]; landed: QueueLandedShape[] }[];
+  repos: {
+    repo: string; entries: QueueEntryShape[]; cars: QueueCarShape[]; wait: QueueWaitShape | null;
+    /** When the next car of the PRs in no car leaves and lands; null when none waits. */
+    next: NextCarLanding | null;
+    ejected: QueueEjectedShape[]; landed: QueueLandedShape[];
+  }[];
 };
 
 // ---- Agents (the Work queue) ---------------------------------------------------------------------------------------------------

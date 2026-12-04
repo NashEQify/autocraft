@@ -98,8 +98,11 @@ export function Feed({ feed, label }: { feed: CarFeedEntry[]; label: string }) {
 
 const isDesktop = (): boolean => typeof window !== "undefined" && !!window.matchMedia?.("(min-width: 768px)").matches;
 
-/** The "waits on" line, then a fold with the car's times, checks and timeline. Closed on a phone, open on a desktop. */
-export function CarDetail({ c, now }: { c: QueueCarShape; now: number }) {
+/**
+ * The "waits on" line (`line` in its place when given), then a fold with the car's times, checks and timeline. Closed on a phone, open
+ * on a desktop.
+ */
+export function CarDetail({ c, now, line }: { c: QueueCarShape; now: number; line?: string }) {
   const id = useId();
   const [open, setOpen] = useState(isDesktop);
   const started = c.ciStartedAt ? Date.parse(c.ciStartedAt) : null;
@@ -111,7 +114,7 @@ export function CarDetail({ c, now }: { c: QueueCarShape; now: number }) {
   ];
   return (
     <div className="mt-1">
-      <p className="text-sm text-ink/80">{waitLine(c.wait)}</p>
+      <p className="text-sm text-ink/80">{line ?? waitLine(c.wait)}</p>
       <div className="-ml-4 mt-0.5 max-w-xs">
         <DisclosureButton open={open} onToggle={setOpen} controls={id} className="min-h-9 px-4 py-1 text-xs">{t("Checks and timeline")}</DisclosureButton>
       </div>
