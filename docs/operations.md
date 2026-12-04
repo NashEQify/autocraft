@@ -474,7 +474,7 @@ A call goes to a maintainer or operator whose cached GitHub permission is `write
 1. Follow-up turns of the sessions the Task Runner names in its claim, oldest first.
 2. Calls bound to the user, oldest first, then the user's own picks that are live (see [Model call queue](#model-call-queue)), oldest pick first; the fast lane takes only those that fit it.
 3. Gating calls: lint checks (`lint.*` prompts) and, for their own Task Runner, the fix turns, check reminders and resumes above.
-4. The rest, without the live picks of other users, by step class (security, then fix-up, review and decide steps, then the others), fewest running calls of the repo, the item's priority raised by time waited, fewest running calls of the step, oldest. A small-tier call ranks one class higher for every 2 minutes it has waited, up to the top step class, so a long Opus backlog cannot hold it.
+4. The rest, without the live picks of other users, by step class (security, then fix-up, review and decide steps, then the others), the weight tier of started work (urgent, then high, then the rest), fewest running calls of the repo, the item's priority raised by time waited, fewest running calls of the step, oldest. A small-tier call ranks one class higher for every 2 minutes it has waited, up to the top step class, so a long Opus backlog cannot hold it.
 
 **Fast lane.** Beside its slots the Task Runner runs one more slot, whose claims say `fastLane: true`. A fast-lane claim gets only follow-ups of the Task Runner's sessions, gating calls and small-tier calls, so these never wait for a long run to end. The Task Runner reports `slots` as its Max calls at once + 1. Codex, which runs one call at a time, has no fast lane; on macOS the fast lane holds a slot of its own.
 
