@@ -300,3 +300,26 @@ test("cars paused for a red car's triage run again as soon as it judges a flake,
     for (const db of dbs) await db.close();
   }
 });
+
+test("a rerun of a car whose runs still go cancels them first and reruns only in a later pass, once they ended", async () => {
+  const db = await migrated();
+  try {
+    const [car] = await openBurst(db, [{ repo: REPO, base: "main1", tip: "tipA", below: null, root: "main1", members: [member(1)], state: "open" }], AT, "test");
+    const w = worldOf(db, [waiting(1)]);
+    const going: CarCiReading = { ...failed(), runs: [...failed().runs, { runId: 8, workflow: "lint", createdAt: AT, startedAt: AT, completedAt: null, conclusion: null, cancelled: false }] };
+    const verdict = decideFailure(car!, going, noFacts(), PARAMS);
+    assert.equal(verdict.kind, "rerun");
+    const after = await applyVerdict(w.ctx, await loadTrain(db, REPO), car!, going, noFacts(), verdict);
+    assert.deepEqual(w.cancelled, [car!.id], "the runs still going are cancelled");
+    assert.deepEqual(w.reran, [], "no rerun while the cancel goes through");
+    const still = after.cars.find((c) => c.id === car!.id)!;
+    assert.equal(still.ciReruns, 0, "the rerun is not used up");
+    const ended: CarCiReading = { ...going, runs: going.runs.map((r) => ({ ...r, completedAt: r.completedAt ?? LATER, cancelled: r.completedAt === null })) };
+    const next = decideFailure(still, ended, noFacts(), PARAMS);
+    assert.equal(next.kind, "rerun");
+    await applyVerdict(w.ctx, after, still, ended, noFacts(), next);
+    assert.equal(w.reran.length, 1, "the next pass reruns them");
+  } finally {
+    await db.close();
+  }
+});

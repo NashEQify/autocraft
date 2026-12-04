@@ -34,6 +34,8 @@ import type { Car, CarCheck, CarCi, CarCiReading, CarCiState, CarRun, FirstFailu
 
 /** The audit login of the train's CI writes (the login of the cars' `batch-start` rows). */
 const ACTOR = "batch";
+/** GitHub's refusal of a rerun that asking again does not change: the run is too old, or its workflow changed or is gone. */
+export const FINAL_RERUN_REFUSAL = /cannot be (re-?tried|re-?run)|over a month|too old|workflow file .*(changed|deleted|not found)|is disabled/i;
 /** start() refuses with this when a member is no longer open at its car head: the car is rebuilt without it, not retried. */
 export const MEMBER_LEFT = "a PR in the car was closed, merged, pushed to or turned into a draft";
 /** start() refuses with this when a control ended the car while its PR was being opened; the PR is closed again. */
@@ -550,14 +552,21 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
           return false;
         }
       }
+      // A rerun GitHub did not start is no rerun: the stamp is taken back, so the next pass asks again. A refusal GitHub keeps
+      // (FINAL_RERUN_REFUSAL) or a rerun that started for some runs keeps it, and the car is handled as one whose rerun was used.
+      const back = () => updateCars(db, car.repo, [{ id: car.id, at: at(), set: { ciReruns: car.ciReruns, ciRerunAt: car.ciRerunAt, firstFailedAt: car.firstFailedAt, failedJob: car.failedJob } }]);
       const g = await carGrant(car);
-      if (!g) return false;
-      let all = true;
+      if (!g) { await back(); return false; }
+      let started = 0, final = false;
       for (const id of runIds) {
         const r = await ghRerunMainFailed(w, g, deps.exec, { repo: car.repo, head: car.tip, runId: id }, { batch: car.branch });
-        if (r.code !== 0) { all = false; log(`  ${car.branch}: run ${id} not rerun: ${oneLine(r.stderr || r.stdout, 160)}`); }
+        if (r.code === 0) { started++; continue; }
+        const why = oneLine(r.stderr || r.stdout, 160);
+        if (FINAL_RERUN_REFUSAL.test(why)) final = true;
+        log(`  ${car.branch}: run ${id} not rerun: ${why}`);
       }
-      return all;
+      if (started === 0 && !final) await back();
+      return started === runIds.length;
     },
 
     cancel,
