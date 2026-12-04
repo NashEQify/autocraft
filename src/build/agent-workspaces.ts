@@ -362,9 +362,16 @@ export { TOOL_NAMES };
 // ---- the runner's side ------------------------------------------------------------
 
 type Session = Pick<WorkspaceSession, "call" | "whenReady">;
-type Row = { id: number; workspace_id: number; tool: string; args: string; n?: number | null; agent_login?: string | null; progress?: string | null };
+type Row = { id: number; workspace_id: number; tool: string; args: string; n?: number | null; agent_login?: string | null; progress?: string | null; parent_id?: number | null };
 /** A single-quoted shell word. */
 const shellWord = (s: string): string => `'${s.replace(/'/g, "'\\''")}'`;
+/** The shell arguments that start build line `l` in the background, its output in its log. */
+const lineStart = (l: BuildLine): { command: string; background: true } => {
+  const dir = l.log.slice(0, l.log.lastIndexOf("/"));
+  return { command: `mkdir -p ${shellWord(dir)} && bash -c ${shellWord(l.command)} > ${shellWord(l.log)} 2>&1`, background: true };
+};
+/** Whether a build's row is the start of one of its lines: the only background shell call a build makes. */
+const isLineStart = (r: Pick<Row, "tool" | "args">): boolean => r.tool === "shell" && (parseArgs(r.args) as { background?: unknown } | null)?.background === true;
 /** The end of a build line's log: what a shell call printed after its status line. */
 const outputOf = (r: WorkspaceToolResult): string => r.text.slice(r.text.indexOf("\n") + 1).replace(/^\(no output\)$/, "");
 
@@ -395,15 +402,23 @@ export class AgentWorkspaceServer {
     });
   }
 
-  /** At start: rows an earlier runner left running. A shell command the session started is handed back to it (it re-attaches); any other is failed, since its outcome is unknown. */
+  /**
+   * At start: rows an earlier runner left running. A build carries on from its saved progress (#build): its lines' start rows
+   * are left to it, and its other rows (a status wait, a log tail, the file list, a read) are failed, since the build makes
+   * them again. Any other shell command the session started is handed back to it (it re-attaches); any other row is failed,
+   * since its outcome is unknown.
+   */
   async recover(): Promise<void> {
     const left = await loadRunningAgentCalls(this.db);
+    const builds = new Set(left.filter((r) => r.tool === BUILD_TOOL).map((r) => r.id));
+    // The builds' stale rows are settled first, so a session the resumed builds load does not count them as running.
     for (const r of left) {
-      if (r.tool === BUILD_TOOL) {
-        const running = progressOf(r.progress)?.lines.find((l) => l.state === "running" && l.call !== null);
-        const why = `failed: the runner restarted during the build${running ? `, at line ${running.line}; its command may still run (workspace_shell_kill {"id": ${running.call}} stops it)` : ""}; run the build again`;
-        if (await this.#settle(r.id, "failed", { text: why, isError: true })) await this.db.notify(REPLY_CHANNEL, String(r.id));
-      } else if (r.n !== null && isToolName(r.tool)) this.#run(r);
+      if (r.parent_id === null || !builds.has(r.parent_id) || isLineStart(r)) continue;
+      if (await this.#settle(r.id, "failed", { text: "failed: the runner restarted while this call ran; the build goes on with new calls", isError: true })) await this.db.notify(REPLY_CHANNEL, String(r.id));
+    }
+    for (const r of left) {
+      if (r.parent_id !== null && builds.has(r.parent_id)) continue;
+      if (r.tool === BUILD_TOOL || (r.n !== null && isToolName(r.tool))) this.#run(r);
       else if (await this.#settle(r.id, "failed", { text: "failed: the runner restarted while this call ran, so its outcome is unknown; check the workspace and call it again", isError: true })) await this.db.notify(REPLY_CHANNEL, String(r.id));
     }
   }
@@ -492,37 +507,52 @@ export class AgentWorkspaceServer {
    * Runs a build's lines one after another, each in the background with its output in a log file, polling its state, so a
    * line may run longer than one shell call and a lost exec stream does not stop it. Every line runs, also after one fails;
    * a line past its time limit is killed. Then it lists the files the globs match and reads the images among them.
+   *
+   * A build a restarted runner hands back (recover) carries on from the progress on its row: finished lines keep their
+   * state, the running line is followed through its shell call (#line), and the lines after it, the log ends and the files
+   * come as for any build.
    */
   async #build(r: Row, input: BuildInput): Promise<WorkspaceToolResult> {
-    const p: BuildProgress = {
+    const p: BuildProgress = progressOf(r.progress ?? null) ?? {
       startedAt: iso(), phase: "lines",
       lines: input.steps.map((command, i) => ({ line: i + 1, command, state: "waiting", exitCode: null, seconds: null, call: null, log: `${BUILD_LOG_DIR}/${r.id}/line-${i + 1}.log` })),
     };
     const save = async (): Promise<void> => { await markCalls(this.db, [{ id: r.id, set: { progress: JSON.stringify(p) } }]); };
     await save();
     const tails = new Map<number, string>();
+    const readTail = async (l: BuildLine): Promise<void> => {
+      if (input.logLines <= 0 || l.call === null) return;
+      const tail = await this.#sub(r, "shell", { command: `tail -n ${input.logLines} ${shellWord(l.log)}`, timeout_sec: 60 });
+      if (!tail.out.isError) tails.set(l.line, outputOf(tail.out));
+    };
     let gone: string | null = null;
+    /** The lines this runner ran or followed to their end. */
+    const ran = new Set<number>();
     for (const l of p.lines) {
-      const w = (await loadWorkspaces(this.db, { ids: [r.workspace_id] })).get(r.workspace_id);
-      if (!w || !(LIVE_STATES as string[]).includes(w.state)) gone ??= `the workspace is ${w?.state ?? "gone"}`;
-      if (gone) {
-        l.state = "not run";
-        continue;
+      // A line that ended before a restart keeps its state; a running one is followed, also once the workspace ended (its call says how it ended).
+      if (l.state !== "waiting" && l.state !== "running") continue;
+      if (l.state === "waiting") {
+        const w = (await loadWorkspaces(this.db, { ids: [r.workspace_id] })).get(r.workspace_id);
+        if (!w || !(LIVE_STATES as string[]).includes(w.state)) gone ??= `the workspace is ${w?.state ?? "gone"}`;
+        if (gone) {
+          l.state = "not run";
+          continue;
+        }
       }
+      const resume = l.state === "running";
       l.state = "running";
       await save();
-      const from = Date.now();
-      const end = await this.#line(r, l, input.stepMinutes * 60_000, save);
+      const end = await this.#line(r, l, input.stepMinutes * 60_000, save, resume);
       l.state = end.state;
       l.exitCode = end.exitCode;
-      l.seconds = Math.round((Date.now() - from) / 1000);
+      l.seconds = Math.max(0, Math.round((Date.now() - end.from) / 1000));
       if (end.error) tails.set(l.line, end.error);
-      else if (input.logLines > 0 && l.call !== null) {
-        const tail = await this.#sub(r, "shell", { command: `tail -n ${input.logLines} ${shellWord(l.log)}`, timeout_sec: 60 });
-        if (!tail.out.isError) tails.set(l.line, outputOf(tail.out));
-      }
+      else await readTail(l);
+      ran.add(l.line);
       await save();
     }
+    // The log ends of lines that ended before a restart, which the earlier runner held only in its memory.
+    for (const l of p.lines) if (!ran.has(l.line) && l.state !== "not run") await readTail(l);
     const images: ToolImage[] = [];
     const files: string[] = [];
     if (input.files.length && !gone) {
@@ -553,31 +583,47 @@ export class AgentWorkspaceServer {
     }
     p.phase = "ended";
     await save();
-    const logs = [...tails].map(([n, t]) => `--- line ${n}, end of its log (all of it: ${p.lines[n - 1]!.log}) ---\n${t.trim() || "(no output)"}`);
+    const logs = [...tails].sort(([a], [b]) => a - b).map(([n, t]) => `--- line ${n}, end of its log (all of it: ${p.lines[n - 1]!.log}) ---\n${t.trim() || "(no output)"}`);
     const text = [progressText(r.workspace_id, r.id, p), ...(gone ? [`The lines after the last that ran did not run: ${gone}.`] : []), ...(files.length ? ["Files:", ...files] : []), "", ...logs].join("\n");
     return { text: text.length > 100_000 ? `${text.slice(0, 100_000)}\n[cut: ${text.length - 100_000} more characters]` : text, ...(gone && p.lines[0]!.state === "not run" && { isError: true }), ...(images.length && { images }) };
   }
 
-  /** Runs one build line to its end or its time limit. */
-  async #line(r: Row, l: BuildLine, limitMs: number, save: () => Promise<void>): Promise<{ state: BuildLineState; exitCode: number | null; error?: string }> {
-    const dir = l.log.slice(0, l.log.lastIndexOf("/"));
-    const start = await this.#sub(r, "shell", { command: `mkdir -p ${shellWord(dir)} && bash -c ${shellWord(l.command)} > ${shellWord(l.log)} 2>&1`, background: true });
-    if (start.out.isError) return { state: "failed", exitCode: null, error: start.out.text };
-    l.call = start.id;
-    await save();
-    const until = Date.now() + limitMs;
+  /**
+   * Runs one build line to its end or its time limit; `from` is when it started (ms). With `resume` (an earlier runner
+   * started the line before it restarted), a line with a recorded call is followed through that call, timed from its row's
+   * start; one without hands its start row back to the session, which answers or re-attaches it, and is started only when
+   * it has no start row.
+   */
+  async #line(r: Row, l: BuildLine, limitMs: number, save: () => Promise<void>, resume: boolean): Promise<{ state: BuildLineState; exitCode: number | null; error?: string; from: number }> {
+    let from = Date.now();
+    const startedOf = (row: { started_at: string | null } | undefined): number => {
+      const at = row?.started_at ? Date.parse(row.started_at) : NaN;
+      return Number.isFinite(at) ? at : Date.now();
+    };
+    let call = l.call;
+    if (resume && call !== null) from = startedOf((await loadToolCalls(this.db, r.workspace_id, { id: call }))[0]);
+    else {
+      const args = lineStart(l);
+      const prior = resume ? (await loadToolCalls(this.db, r.workspace_id, { parentId: r.id, tool: "shell" })).findLast((x) => (parseArgs(x.args) as { command?: unknown } | null)?.command === args.command) : undefined;
+      if (prior) from = startedOf(prior);
+      const start = prior ? { id: prior.id, out: await this.sessionOf(r.workspace_id).call("shell", args, prior.id) } : await this.#sub(r, "shell", args);
+      if (start.out.isError) return { state: "failed", exitCode: null, error: start.out.text, from };
+      l.call = call = start.id;
+      await save();
+    }
+    const until = from + limitMs;
     for (;;) {
       const wait = Math.max(0, Math.min(300, Math.ceil((until - Date.now()) / 1000)));
-      const st = await this.#sub(r, "shell_status", { id: start.id, wait_sec: wait });
-      if (st.out.isError) return { state: "failed", exitCode: null, error: st.out.text };
+      const st = await this.#sub(r, "shell_status", { id: call, wait_sec: wait });
+      if (st.out.isError) return { state: "failed", exitCode: null, error: st.out.text, from };
       const head = st.out.text.split("\n", 1)[0]!;
       const exited = /^exited (\d+) after/.exec(head);
-      if (exited) return { state: exited[1] === "0" ? "ok" : "failed", exitCode: Number(exited[1]) };
-      if (head.startsWith("timed out")) return { state: "timed out", exitCode: null };
-      if (head.startsWith("killed")) return { state: "killed", exitCode: null };
+      if (exited) return { state: exited[1] === "0" ? "ok" : "failed", exitCode: Number(exited[1]), from };
+      if (head.startsWith("timed out")) return { state: "timed out", exitCode: null, from };
+      if (head.startsWith("killed")) return { state: "killed", exitCode: null, from };
       if (Date.now() >= until) {
-        await this.#sub(r, "shell_kill", { id: start.id });
-        return { state: "timed out", exitCode: null };
+        await this.#sub(r, "shell_kill", { id: call });
+        return { state: "timed out", exitCode: null, from };
       }
     }
   }

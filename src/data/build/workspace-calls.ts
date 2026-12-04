@@ -139,7 +139,7 @@ export async function loadCallResult(db: Db, id: number, workspaceId?: number): 
     .$if(workspaceId !== undefined, (b) => b.where("workspace_id", "=", workspaceId!)))) ?? null;
 }
 
-/** Calls of the workspace for the tool session, oldest first: by id, ids, tool and call number `n` (all given filters apply). */
+/** Calls of the workspace for the tool session, oldest first: by id, ids, tool, call number `n` and the build that made them (all given filters apply). */
 export async function loadToolCalls(db: Db, workspaceId: number, f: ToolCallQuery): Promise<WorkspaceCallRow[]> {
   if (f.ids && !f.ids.length) return [];
   const q = queryDb(db);
@@ -148,6 +148,7 @@ export async function loadToolCalls(db: Db, workspaceId: number, f: ToolCallQuer
     .$if(!!f.ids, (b) => b.where(kx.inList(db, "id", f.ids!, "bigint")))
     .$if(f.tool !== undefined, (b) => b.where("tool", "=", f.tool!))
     .$if(f.n !== undefined, (b) => b.where("n", "=", f.n!))
+    .$if(f.parentId !== undefined, (b) => b.where("parent_id", "=", f.parentId!))
     .orderBy("id"));
 }
 
