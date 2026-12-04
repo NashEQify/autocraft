@@ -19,7 +19,7 @@ import { adoptSeedFetches, DEPENDENCIES_CALL_MS, fetchDependencies, latestSeedFe
 import { READY_LIMIT_MS } from "./workspace-launch.ts";
 import { isHeavyCommand, workspaceCpu, workspaceCpuIo } from "./workspace-cpu.ts";
 import { BUILD_CONTAINER } from "./workspace-pods.ts";
-import { awaitBuildStart, buildEnd, buildPodOf, buildPodsOn, buildWait, markKilled, runsInBuildPod, startBuildPod, stopBuildCall, workspaceHelperBuilds, type BuildCommand } from "./workspace-build.ts";
+import { awaitBuildStart, buildCallWait, buildEnd, buildPodOf, buildPodsOn, keepMoving, markKilled, resumeMoved, runsInBuildPod, startBuildPod, stopBuildCall, workspaceHelperBuilds, type BuildCommand } from "./workspace-build.ts";
 import type { InfraLayer } from "../task/contract.ts";
 import { CALL_GRACE_MS, cleanOutput, execHelper, isWorkspaceInfra, resumeWorkspace, takeCallNumber, type WsHeader, type WsRaw } from "./workspaces.ts";
 
@@ -513,6 +513,8 @@ export class WorkspaceSession {
     const waiting = st.header?.kind === "error" && st.header.code === "nocall" ? await buildPodOf(this.io(), n) : null;
     if (st.header?.kind === "error" && st.header.code === "nocall" && !waiting) return null;
     if (st.header?.kind !== "status" && !waiting) return helperFailure(st, "the command's state in the workspace is unknown, so it was not run again");
+    // A moved build pod's call keeps being copied back after the restart.
+    if (st.header?.kind === "status" && st.header.state === "running") await resumeMoved(this.io(), n);
     if (background) return { text: JSON.stringify({ id: row }), acct: { bg: 1, limit: Math.round((this.cmds.get(row)?.limitMs ?? 0) / 1000) } };
     const startMs = prior.started_at ? Date.parse(prior.started_at) : Date.now();
     const cmd = this.cmds.get(row) ?? { n, run: this.runs.get(row) ?? null, startMs, limitMs: Number(a.timeout_sec ?? 120) * 1000, endMs: null, background: false };
@@ -611,6 +613,7 @@ export class WorkspaceSession {
       h = (await this.exec(["status", n, "--wait", String(wait), "--since", NO_OUTPUT], { maxOut: SMALL_OUT, timeoutMs: wait * 1000 + JOB_GRACE_MS })).header;
       if (h?.kind !== "status" || h.state !== "running") break;
       const found = await buildPodOf(io, cmd.n).catch(() => undefined);
+      keepMoving(io, cmd.n, found?.pod);
       if (found === undefined || (found && found.pod.status?.phase === "Running" && !found.pod.metadata.deletionTimestamp)) continue;
       // The pod ended or is gone while the call's files say it runs: the command ended with it.
       h = (await this.exec(["status", n, "--since", NO_OUTPUT], { maxOut: SMALL_OUT, timeoutMs: 30_000 })).header;
@@ -631,7 +634,7 @@ export class WorkspaceSession {
     const found = await buildPodOf(this.io(), n).catch(() => null);
     const phase = found?.pod.status?.phase;
     if (!found || phase === "Succeeded" || phase === "Failed") return null;
-    return buildWait(found.pod, found.node) ?? "the build pod is starting the command";
+    return buildCallWait(this.io(), n, found) ?? "the build pod is starting the command";
   }
 
   /**
@@ -745,6 +748,8 @@ export class WorkspaceSession {
     if (r.header?.kind !== "status") return helperFailure(r, "no status");
     const h = r.header;
     const ended = h.state !== "running";
+    // A command known to run in the workspace pod has no moved pod; one a restarted job rebuilt from its row may have.
+    if (!ended && this.cmds.get(id)?.build !== false) await resumeMoved(this.io(), n);
     const c = this.cmds.get(id);
     const ms = c && ended ? this.ended(c) : h.ms;
     this.seen.set(id, h.bytes);
@@ -790,6 +795,7 @@ export class WorkspaceSession {
     if (r.header?.kind !== "status") return helperFailure(r, "no status");
     const h = r.header;
     const ended = h.state !== "running";
+    if (!ended && this.cmds.get(id)?.build !== false) await resumeMoved(this.io(), n);
     const c = this.cmds.get(id);
     const ms = c && ended ? this.ended(c) : h.ms;
     return { text: statusLine(h), acct: { ref: id, ms, ended: ended ? 1 : 0 } };

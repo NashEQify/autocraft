@@ -2,10 +2,13 @@
 // real helper locally (deploy/container/ws, /work mapped to a scratch directory) for the workspace pod's execs, and runs the
 // build pod's own command the same way once the pod "starts". The pod mounts the workspace's volume with the workspace's
 // isolation and the repository's build size; while the node has no room the command waits and says so; its output and exit
-// status come back as the tool result; the workspace pod is never resized.
+// status come back as the tool result; the workspace pod is never resized. A command that only reads the tree moves to
+// another warm node when the workspace's node has no room for its pod (workspace-move.ts): the fake runs that pod on a volume
+// of its own, which gets the working tree through the job.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { createEnv, envSettings } from "../src/build/envs.ts";
@@ -13,7 +16,11 @@ import { KubeError, type ExecOptions, type ExecResult, type KPod, type KubeApi }
 import { quantity } from "../src/build/pods.ts";
 import { WS_POD_PATH } from "../src/build/workspace.ts";
 import { heavyCpuM } from "../src/build/workspace-cpu.ts";
-import { BUILD_CONTAINER, workspacePodSpec } from "../src/build/workspace-pods.ts";
+import { BUILD_CONTAINER, MOVED_LABEL, workspacePodSpec } from "../src/build/workspace-pods.ts";
+import { workspaceEnvHash } from "../src/build/workspace-layout.ts";
+import { moveTiming } from "../src/build/workspace-move.ts";
+import { warmKeyOfRepo } from "../src/data/build/warm-key.ts";
+import { setSizes } from "../src/data/build/sizes.ts";
 import { WorkspaceSession } from "../src/build/workspace-tools.ts";
 import { createWorkspace, moveWorkspace } from "../src/build/workspaces.ts";
 import { loadEnvs } from "../src/data/build/index.ts";
@@ -28,9 +35,10 @@ for (const d of ["src", "home", ".ws/calls"]) mkdirSync(join(root, d), { recursi
 const db = await connectDb(join(dir, "ws.db"));
 after(async () => await db.close());
 const helper = new URL("../deploy/container/ws", import.meta.url).pathname;
-const local = (p: string) => (p === WS_POD_PATH ? helper : p === "/work" || p.startsWith("/work/") ? root + p.slice(5) : p);
-const run = (argv: string[], stdin?: Buffer) => {
-  const p = spawn(argv[0]!, argv.slice(1), { env: { ...process.env, WS_ROOT: root } });
+const localIn = (at: string) => (p: string) => (p === WS_POD_PATH ? helper : p === "/work" || p.startsWith("/work/") ? at + p.slice(5) : p);
+const local = localIn(root);
+const run = (argv: string[], stdin?: Buffer, at = root) => {
+  const p = spawn(argv[0]!, argv.slice(1), { env: { ...process.env, WS_ROOT: at } });
   const out: Buffer[] = [];
   p.stdout.on("data", (b: Buffer) => out.push(b));
   p.stdin.end(stdin);
@@ -50,12 +58,27 @@ class BuildKube implements Partial<KubeApi> {
   quotaRefusals = 0;
   /** Reads of the build pods that fail before they answer. */
   listFailures = 0;
+  /** The warm status ConfigMaps the nodes' agents wrote. */
+  warm: object[] = [];
+  /** Each moved pod's own volume. */
+  roots = new Map<string, string>();
+  /** Moved pods that fail before they run anything (an init container failing). */
+  failMoved = 0;
+  /** The read of a moved call's files (READ_SH) that fails, counting from 1; 0 for none. */
+  failRead = 0;
+  reads = 0;
+  async listConfigMaps(): Promise<object[]> {
+    return this.warm;
+  }
+  async getNode(): Promise<null> {
+    return null;
+  }
   async listPods(_ns: string, selector: string): Promise<KPod[]> {
     if (!selector.includes("workspace-build")) return [{ metadata: { name: "ws-1", labels: { "craft.build/workspace": "1" } }, status: { phase: "Running" } } as KPod];
     if (this.listFailures > 0 && this.listFailures--) throw new KubeError(503, "the API server is restarting");
     const call = /build-call=(\d+)/.exec(selector)?.[1];
     const pods = [...this.builds.values()].filter((p) => !call || p.metadata.labels?.["craft.build/build-call"] === call);
-    for (const p of pods) if (p.status?.phase === "Pending" && this.pendingReads-- <= 0) this.start(p);
+    for (const p of pods) if (p.status?.phase === "Pending" && (p.metadata.labels?.[MOVED_LABEL] || this.pendingReads-- <= 0)) this.start(p);
     return pods;
   }
   async createPod(_ns: string, pod: object): Promise<void> {
@@ -63,25 +86,47 @@ class BuildKube implements Partial<KubeApi> {
     const spec = pod as Spec;
     this.created.push(spec);
     this.builds.set(spec.metadata.name, {
-      metadata: { name: spec.metadata.name, labels: spec.metadata.labels }, spec: {},
+      metadata: { name: spec.metadata.name, labels: spec.metadata.labels }, spec: { containers: spec.spec.containers, initContainers: spec.spec.initContainers },
       status: { phase: "Pending", conditions: [{ type: "PodScheduled", status: "False", reason: "Unschedulable", message: "0/3 nodes are available: 1 Insufficient cpu." }] },
     });
   }
   private start(p: KPod): void {
-    p.spec = { nodeName: "node-a" };
+    const node = p.metadata.labels?.[MOVED_LABEL];
+    p.spec = { ...p.spec, nodeName: node ?? "node-a" };
     p.status = { phase: "Running", startTime: new Date().toISOString() };
+    if (node && this.failMoved > 0 && this.failMoved--) {
+      p.status = { phase: "Failed", reason: "Error" };
+      return;
+    }
+    const at = node ? mkdtempSync(join(dir, "moved-")) : root;
+    if (node) {
+      // What the moved pod's init containers leave: the layout's dirs and a finished warm copy.
+      for (const d of ["src", "ext", "home", ".ws/calls"]) mkdirSync(join(at, d), { recursive: true });
+      writeFileSync(join(at, "warm-copy.json"), JSON.stringify({ state: "done" }));
+      this.roots.set(p.metadata.name, at);
+    }
     const c = this.created.find((x) => x.metadata.name === p.metadata.name)!.spec.containers[0];
     // The pod's own display stays out of the test: it would start on this machine.
-    const argv = (c.command as string[]).map((a, i) => (i === 2 ? a.replace(/if command -v Xvfb[\s\S]*?\nfi\n/, "") : local(a)));
+    const argv = (c.command as string[]).map((a, i) => (i === 2 ? a.replace(/if command -v Xvfb[\s\S]*?\nfi\n/, "") : localIn(at)(a)));
     assert.ok(!argv[2]!.includes("Xvfb"));
-    void run(argv).then(() => { p.status = { phase: "Succeeded" }; });
+    void run(argv, undefined, at).then(() => { p.status = { phase: "Succeeded" }; });
   }
   async exec(_ns: string, pod: string, container: string, argv: string[], o: ExecOptions): Promise<ExecResult> {
-    assert.equal(argv[0], WS_POD_PATH);
+    assert.ok(argv[0] === WS_POD_PATH || (argv[0] === "sh" && argv[1] === "-c"), argv.join(" "));
     assert.ok(pod === "ws-1" || container === BUILD_CONTAINER, `exec in ${pod}/${container}`);
     if (container === BUILD_CONTAINER) this.buildExecs.push(argv.slice(1));
-    const r = await run(["sh", helper, ...argv.slice(1).map(local)], Buffer.isBuffer(o.stdin) ? o.stdin : undefined);
-    return { exitCode: r.code, stdout: r.stdout, stderr: Buffer.alloc(0), truncated: false };
+    if (argv[3] === "read" && ++this.reads === this.failRead) throw new KubeError(500, "the kubelet is restarting");
+    const at = this.roots.get(pod) ?? root;
+    let stdin: Buffer | undefined;
+    if (Buffer.isBuffer(o.stdin)) stdin = o.stdin;
+    else if (o.stdin) {
+      const parts: Buffer[] = [];
+      for await (const b of o.stdin) parts.push(b);
+      stdin = Buffer.concat(parts);
+    }
+    const r = argv[0] === "sh" ? await run(["sh", "-c", argv[2]!, ...argv.slice(3).map(localIn(at))], stdin, at) : await run(["sh", helper, ...argv.slice(1).map(localIn(at))], stdin, at);
+    if (o.onStdout) await o.onStdout(r.stdout);
+    return { exitCode: r.code, stdout: o.onStdout ? Buffer.alloc(0) : r.stdout, stderr: Buffer.alloc(0), truncated: false };
   }
   async resizePodCpu(): Promise<KPod> {
     this.resized++;
@@ -215,4 +260,77 @@ test("commands that start a server, send work to the background or ask for the w
   }
   assert.equal(kube.created.length, before, "no build pod");
   assert.ok(kube.resized > 0, "the heavy ones were raised in place");
+});
+
+test("a command that only reads the tree moves to a warm node once its pod waits a minute for room; one that writes into the tree keeps waiting", async () => {
+  Object.assign(moveTiming, { unschedulableMs: 300, pollMs: 50, relayMs: 50, planEveryMs: 0 });
+  // A git working tree with an uncommitted edit, and a cargo that shows where it runs and what tree it sees.
+  const src = join(root, "src");
+  writeFileSync(join(src, "Cargo.lock"), "# lock\n");
+  const git = (...a: string[]) => run(["git", "-C", src, ...a]);
+  assert.equal((await git("init", "-q")).code, 0);
+  writeFileSync(join(src, "edit.txt"), "uncommitted edit\n");
+  const bin = join(dir, "bin");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, "cargo"), '#!/bin/sh\necho "cargo $* in $(pwd): $(cat edit.txt)"\nsleep 0.5\necho done\nexit 2\n');
+  chmodSync(join(bin, "cargo"), 0o755);
+  const path = process.env.PATH;
+  process.env.PATH = `${bin}:${path}`;
+  after(() => { process.env.PATH = path; });
+  // The workspace builds at the CI paths, and node-b holds the repository's warm version built from this Cargo.lock.
+  const lock = createHash("sha256").update("# lock\n").digest("hex");
+  const prepared = { env: {}, checkouts: [], cacheVersion: null, cargoLock: lock };
+  await db.run(db.k.updateTable("workspaces").set({ layout: 2, prepared: JSON.stringify(prepared) }).where("id", "=", ws));
+  await setSizes(db, [{ repo: "open-app", warmTarget: "pvc" }], "test");
+  const key = warmKeyOfRepo("open-app");
+  const status = {
+    version: 1, node: "node-b", updated: Date.now(), fs: { sizeBytes: 1, usedBytes: 0, usedPct: 10 }, warmBytes: { current: 0, grace: 0 }, pending: {}, badBlobs: {},
+    keys: { [key]: { commit: "b".repeat(40), stored: Date.now(), bytes: 1e9, image: "toolchain:test", envHash: workspaceEnvHash(prepared), synced: Date.now(), cargoLock: lock } },
+  };
+  kube.warm = [{ metadata: { name: "warm-status-node-b" }, data: { "status.json": JSON.stringify(status) } }];
+  kube.pendingReads = 1e9;
+  // A failed read of the moved pod's call files while it runs is read again.
+  kube.failRead = 3;
+
+  const r = await shellCall({ command: "cargo check --workspace 2>&1", timeout_sec: 60 });
+  assert.match(r.text, /^exited 2 after/, r.text);
+  const moved = kube.created.filter((p) => p.metadata.labels[MOVED_LABEL]);
+  assert.equal(moved.length, 1, "one moved pod");
+  assert.equal(moved[0]!.metadata.labels[MOVED_LABEL], "node-b");
+  const at = kube.roots.get(moved[0]!.metadata.name)!;
+  assert.ok(r.text.includes(`cargo check --workspace in ${at}/src: uncommitted edit\ndone`), `it ran on the moved pod's volume with the working tree: ${r.text}`);
+  assert.ok(kube.reads > kube.failRead, "a read failed and the copy went on");
+  assert.match(r.text, /waited .* for the build pod/, r.text);
+  assert.ok(![...kube.builds.values()].some((p) => p.metadata.labels?.["craft.build/build-call"] === moved[0]!.metadata.labels["craft.build/build-call"] && !p.metadata.labels?.[MOVED_LABEL]), "the on-node pod is gone");
+
+  // The moved pod ends once the call's end is copied back; the next build command waits for that.
+  for (let i = 0; i < 50 && [...kube.builds.values()].some((p) => p.status?.phase === "Running"); i++) await new Promise((res) => setTimeout(res, 100));
+  const writes = JSON.parse((await shellCall({ command: "cargo clippy --fix --allow-dirty", background: true })).text) as { id: number };
+  await new Promise((res) => setTimeout(res, 1000));
+  const session = new WorkspaceSession(db, api, ws);
+  const call = async (tool: string, args: unknown) => await session.call(tool, args, Number((await db.get(db.k.insertInto("workspace_calls")
+    .values({ workspace_id: ws, tool, args: JSON.stringify(args), state: "queued", created_at: new Date().toISOString() }).returning("id")))!.id));
+  const st = await call("shell_status", { id: writes.id, wait_sec: 0 });
+  assert.match(st.text, /waiting for build room on node-a.*not moved to another node: `cargo clippy --fix --allow-dirty`: --fix writes outside the target/, st.text);
+  assert.equal(kube.created.filter((p) => p.metadata.labels[MOVED_LABEL]).length, 1, "the tree-writing command did not move");
+  await call("shell_kill", { id: writes.id });
+});
+
+test("a moved pod that fails before it gets the tree is given up, and the command runs on the workspace's node without a failure", async () => {
+  for (let i = 0; i < 50 && [...kube.builds.values()].some((p) => p.status?.phase === "Running"); i++) await new Promise((res) => setTimeout(res, 100));
+  const movedBefore = new Set(kube.created.filter((p) => p.metadata.labels[MOVED_LABEL]).map((p) => p.metadata.name));
+  const path = process.env.PATH;
+  process.env.PATH = `${join(dir, "bin")}:${path}`;
+  after(() => { process.env.PATH = path; });
+  kube.failMoved = 1;
+  kube.pendingReads = 1e9;
+  const result = shellCall({ command: "cargo test", timeout_sec: 60 });
+  const tried = () => kube.created.filter((p) => p.metadata.labels[MOVED_LABEL] && !movedBefore.has(p.metadata.name)).map((p) => p.metadata.name);
+  for (let i = 0; i < 100 && !(tried().length && !tried().some((name) => kube.builds.has(name))); i++) await new Promise((res) => setTimeout(res, 100));
+  assert.equal(tried().length, 1, "it tried to move");
+  assert.ok(!kube.builds.has(tried()[0]!), "the failed moved pod is deleted");
+  kube.pendingReads = 0;
+  const r = await result;
+  assert.match(r.text, /^exited 2 after/, r.text);
+  assert.ok(r.text.includes(`cargo test in ${root}/src`), `it ran on the workspace's volume: ${r.text}`);
 });
