@@ -14,7 +14,7 @@ import type { ExecOptions, ExecResult, KNode, KPod, KubeApi } from "../src/build
 import { launcherPass, LauncherState } from "../src/build/launcher.ts";
 import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
 import { IDLE_PARK_MS, NODE_LOST_MS, PARKED_VOLUME_MS, RESUME_PENDING_MS, workspacePass, WorkspaceState } from "../src/build/workspace-launch.ts";
-import { createWorkspace, getCheckpoint, getWorkspace, RESUME_TRIES, resumeWorkspace } from "../src/build/workspaces.ts";
+import { createWorkspace, endWorkspace, getCheckpoint, getWorkspace, RESUME_TRIES, resumeWorkspace } from "../src/build/workspaces.ts";
 import { WS_POD_PATH } from "../src/build/workspace.ts";
 import { FETCH_LABEL, memberOptConfig } from "../src/build/workspace-pods.ts";
 import { seedFetchDir, seedFetchWait } from "../src/build/workspace-fetch.ts";
@@ -65,6 +65,8 @@ class FakeKube implements KubeApi {
   put: Buffer | null = null;
   /** The checkpoint's read fails. */
   checkpointFails = false;
+  /** Untars whose exec connection drops before the exit status. */
+  untarDrops = 0;
   /** Nodes by name; a missing one is gone. */
   nodes = new Map<string, KNode>([["node-a", { metadata: { name: "node-a" }, status: { conditions: [{ type: "Ready", status: "True" }] } }]]);
   async getNode(name: string) { return this.nodes.get(name) ?? null; }
@@ -80,6 +82,10 @@ class FakeKube implements KubeApi {
   async exec(_ns: string, _pod: string, _container: string, argv: string[], opts: ExecOptions): Promise<ExecResult> {
     this.execs.push(argv);
     const ok = (stdout: Buffer | string): ExecResult => ({ exitCode: 0, stdout: Buffer.from(stdout), stderr: Buffer.alloc(0), truncated: false });
+    if (argv[0] === WS_POD_PATH && argv[1] === "untar" && this.untarDrops > 0) {
+      this.untarDrops--;
+      return { exitCode: null, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), truncated: false, error: "EOF", transport: true };
+    }
     if (argv[0] === WS_POD_PATH && argv[1] === "untar") {
       const chunks: Buffer[] = [];
       const input = opts.stdin ?? Buffer.alloc(0);
@@ -200,6 +206,24 @@ async function readyWorkspace(o: { baseSha?: string; envId?: string } = {}): Pro
   assert.equal((await getWorkspace(db, id))!.state, "ready");
   return id;
 }
+
+test("a seed whose exec connection drops is tried once more; a second drop fails the workspace", async () => {
+  for (const drops of [1, 2]) {
+    const id = await createWorkspace(db, { repo: "open-app", baseSha: SHA, envId: "pods", owner: "cli" }, clock);
+    await pass();
+    kube.untarDrops = drops;
+    kube.run(`ws-${id}`);
+    await pass();
+    assert.equal((await getWorkspace(db, id))!.state, "seeding", "the first drop is not the end");
+    clock += 20_000;
+    await pass();
+    const w = (await getWorkspace(db, id))!;
+    if (drops === 1) assert.equal(w.state, "ready");
+    else assert.match(`${w.state} ${w.error}`, /^failed Seeding failed in 2 tries/);
+    await endWorkspace(db, id, clock);
+    await pass();
+  }
+});
 
 test("a background command the session has not seen end keeps the workspace from parking", async () => {
   const id = await readyWorkspace();

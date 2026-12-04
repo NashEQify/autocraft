@@ -1,5 +1,5 @@
 // The review takeover (a `do` with preset `takeover`, TaskTrigger.takeover): a writer's changes-requested review that stood for the
-// repo's review_takeover_days with no activity of the author (src/item/next.ts reviewHold) is made by AutoCraft. The harness reads
+// repo's review_takeover_hours with no activity of the author (src/item/next.ts reviewHold) is made by AutoCraft. The harness reads
 // the reviews live (their body and the reviewer's unresolved threads), a model reading (takeover.classify) splits them into concrete
 // changes or calls them an objection to the scope or design; changes become the session's instruction, and so the push check's
 // scope, and the session runs as any `do` does. After a push, or when the changes were there already, a second reading

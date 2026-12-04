@@ -6,18 +6,18 @@ import type { StandingReview } from "../item/contract.ts";
 import type { Task, TakeoverPoint } from "./contract.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
 
-const DAY_MS = 86_400_000;
+const HOUR_MS = 3_600_000;
 
 /** A branch at least this many commits behind the default branch is updated before the takeover's session (src/task/kinds/update.ts). */
 export const TAKEOVER_BEHIND_COMMITS = 50;
 /** The most requested changes one takeover takes; a review that asks for more is left to a person (an objection). */
 export const TAKEOVER_POINTS_MAX = 20;
 
-/** When the takeover of reviews whose clock is `clock` comes due: `days` later; null without a clock or with the setting at 0. */
-export function takeoverAtOf(clock: string | null | undefined, days: number): string | null {
-  if (!clock || !(days > 0)) return null;
+/** When the takeover of reviews whose clock is `clock` comes due: `hours` later; null without a clock or with the setting at 0. */
+export function takeoverAtOf(clock: string | null | undefined, hours: number): string | null {
+  if (!clock || !(hours > 0)) return null;
   const at = Date.parse(clock);
-  return Number.isFinite(at) ? new Date(at + days * DAY_MS).toISOString() : null;
+  return Number.isFinite(at) ? new Date(at + hours * HOUR_MS).toISOString() : null;
 }
 
 const idsOf = (reviews: readonly Pick<StandingReview, "id">[]): string => reviews.map((r) => r.id).sort().join(",");

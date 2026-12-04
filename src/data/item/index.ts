@@ -248,6 +248,14 @@ export async function itemsInStates(db: Db, states: readonly State[], o?: { repo
   return (await q.all(sel)).map((r) => ({ repo: r.repo, number: Number(r.number) }));
 }
 
+/** The repo's items that wait on a writer's changes-requested review (a `github` wait, `what` changes-requested), by number. */
+export async function changesRequestedWaits(db: Db, repo: string): Promise<ItemKey[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("item_state").select(["repo", "number", "wait_detail"])
+    .where("repo", "=", repo).where("state", "=", "waiting").where("wait_kind", "=", "github").orderBy("number"));
+  return rows.filter((r) => parse<{ what?: unknown }>(r.wait_detail as string | null, {}).what === "changes-requested").map((r) => ({ repo: r.repo, number: Number(r.number) }));
+}
+
 /**
  * Idle and parked rows with a live task or an open question: what the sweep checks of them (I4, I5, I10), since the schema's
  * checks hold the rest of their invariants. Read from the live tasks and the open questions (partial indexes tasks_live and

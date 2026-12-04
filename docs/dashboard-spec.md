@@ -128,7 +128,7 @@ One item pane. It reads the item (`GET /api/v2/items/<repo>/<n>`: `view()`'s lab
 
 `GET /api/v2/agents`: **Running**, **Waiting** and **Recently finished** (the last 50) tasks, each with its item, kind, state or outcome, Task Runner and who asked for it; for operators and maintainers also **Task Runners**, each with its running tasks and its cost over 24 hours. Cost a Task Runner did not report shows as "cost not reported", never as zero.
 
-The transcript pages are for operators and maintainers of a repo the run touches. Each try in an item's Events links to its transcript ("Transcript of try N").
+The transcript pages are for operators and maintainers of a repo the run touches. Each try in an item's Events links to its transcript ("Transcript of try N"). `get_item` (and `autocraft item`) gives the same readers the same links for the item's current task, the running try's live.
 
 A transcript reads as a thread: the model's own text turns in full, and everything else folded to one line each that a button opens: each tool call with its result as one row (the tool, its main argument such as the file, command or pattern, and how its result came out: line count, error, or running), thinking (with its first words), session and other events, and a subagent's whole run as one row that opens to its own thread. Expand all and Collapse all act on the rows shown; rows that arrive later start folded, so a live transcript grows below without moving.
 

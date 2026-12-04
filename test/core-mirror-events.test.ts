@@ -21,6 +21,7 @@ import { insertQuestion, loadQuestion } from "../src/data/item/index.ts";
 import { addGateRecord, endRun, insertRun, insertTask, loadTask, moveTask } from "../src/data/task/index.ts";
 import { REPORT_LOST } from "../src/task/contract.ts";
 import { WORKFLOWS_REASON } from "../src/github/push-error.ts";
+import { JobEndedError } from "../src/runner/job-scope.ts";
 
 const START = "2026-12-01T08:00:00.000Z";
 const at = (min: number) => new Date(Date.parse(START) + min * 60_000).toISOString();
@@ -281,7 +282,7 @@ test("a sweep a restart interrupted goes on after the last item it saved, and it
     loadItemRows: async (_db, page) => new Map(page.map((k) => [`${k.repo}#${k.number}`, row(k)])),
     liveTasksMany: async () => new Map(), openQuestionsOf: async () => new Map(),
     recheckItem: async (_db, item) => {
-      if (item.number === stopAt) throw new Error("runner stopped");
+      if (item.number === stopAt) throw new JobEndedError(1);
       rerun.push(item.number);
       const missed = item.number === 3;
       return { after: missed ? "idle" : "asking", next: missed ? { type: "done", state: "idle" } : { type: "ask" } } as never;
@@ -299,6 +300,36 @@ test("a sweep a restart interrupted goes on after the last item it saved, and it
   assert.deepEqual([...new Set([...Array.from({ length: from.after.number }, (_, i) => i + 1), ...rerun])].length, items.length, "every item is re-run");
   assert.equal(r.checked, items.length, "the report counts the earlier run's re-runs");
   assert.deepEqual(r.corrected.map((c) => c.item.number), [3], "and keeps its corrections");
+});
+
+test("an item whose step throws is reported and skipped: the sweep applies the other mirror ends and re-runs every other item", async () => {
+  const items = [key(1), key(2), key(3)];
+  const row = (item: ItemKey) => ({ item, state: "asking", wait: null }) as unknown as ItemRow;
+  const rerun: number[] = [], ended: number[] = [];
+  const deps: Partial<SweepDeps> = {
+    liftMergeBreakers: async () => [], strandedTasks: async () => [], liveRuns: async () => [], restingRowsWithWork: async () => [],
+    openItemsWithoutRow: async () => [], ensureItemRows: async () => [] as never, mergeCallLive: async () => false,
+    rowsOffMirror: async () => [10, 11].map((n) => ({ item: key(n), state: "idle", github: "MERGED", mergedBy: null, updatedAt: null })) as never,
+    reduceItem: async (_db, event) => {
+      if (event.item.number === 10) throw new TypeError("Cannot read properties of undefined (reading 'length')");
+      ended.push(event.item.number);
+      return { after: "merged" } as never;
+    },
+    itemsInStates: async (_db, _states, o) => items.filter((k) => !o?.after || k.number > o.after.number).slice(0, o?.limit ?? 200),
+    loadItemRow: async (_db, item) => row(item),
+    loadItemRows: async (_db, page) => new Map(page.map((k) => [`${k.repo}#${k.number}`, row(k)])),
+    liveTasksMany: async () => new Map(), openQuestionsOf: async () => new Map(),
+    recheckItem: async (_db, item) => {
+      if (item.number === 1) throw new Error("facts unreadable");
+      rerun.push(item.number);
+      return { after: "asking", next: { type: "ask" } } as never;
+    },
+  };
+  const db = { together: <T>(f: () => Promise<T>) => f() } as unknown as Db;
+  const r = await sweep(db, at(10), deps);
+  assert.deepEqual(ended, [11], "the mirror end after the failing one is applied");
+  assert.deepEqual(rerun, [2, 3], "the items after the failing one are re-run");
+  assert.deepEqual(r.violations.filter((v) => v.invariant === "reduce").map((v) => v.item.number).sort((a, b) => a - b), [1, 10], "each failure is reported");
 });
 
 test("a PR the mirror sees for the first time links the open PRs whose text already named it, by number and link, and not a longer number", async () => {
