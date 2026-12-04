@@ -127,6 +127,12 @@ export const SETTINGS = {
    */
   workspaceBuildElsewhere: reg("workspace_build_elsewhere", "bool", true, { live: true, owner: "build", shown: false }, (r) => r !== "off"),
   /** With workspace_wait_park: how long the workspace has been idle and its wait has lasted before it parks, in seconds. */
+  /**
+   * How long, in minutes, the head of the build queue (the first queued task that does not fit) waits before the pod launcher holds
+   * room for it: until then smaller tasks behind it take any room that is free; after it, only those that fit beside the held room.
+   * 0 holds the room at once. Read at every launcher pass.
+   */
+  buildHeadReserveMinutes: reg("build_head_reserve_minutes", "int", 15, { live: true, owner: "build", shown: false }, (r) => intIn(r, 0, 24 * 60, 15)),
   workspaceWaitParkGraceSec: reg("workspace_wait_park_grace_sec", "int", 60, { live: true, owner: "build", shown: false }, (r) => intIn(r, 0, 3600, 60)),
   /**
    * With workspace_wait_park: when such a wait parks. `pool`: only while the workspace pool has requests waiting; `pool-or-long`:
