@@ -48,7 +48,12 @@ class FakeKube implements KubeApi, CapacityApi {
   #refused(kind: "pod" | "pvc", o: object) {
     if (this.refuse?.(kind, (o as { metadata: { labels: Record<string, string> } }).metadata.labels)) throw new Error("HTTP 429 too many requests");
   }
-  async listPods(_ns: string, sel: string) { return [...this.pods.values()].filter((p) => matches(p.metadata.labels, sel)); }
+  /** The API does not answer a list. */
+  down = false;
+  async listPods(_ns: string, sel: string) {
+    if (this.down) throw new Error("connect ECONNREFUSED");
+    return [...this.pods.values()].filter((p) => matches(p.metadata.labels, sel));
+  }
   async createPod(ns: string, pod: object) {
     this.#refused("pod", pod);
     const p = structuredClone(pod) as Pod;
@@ -730,6 +735,29 @@ test("a warm writer takes only warm builds, at the newest default-branch head; n
   await d.run(d.k.updateTable("build_tasks").set({ state: "queued", env_id: null }).where("id", "=", warm));
   assert.deepEqual((await claim(d, "pods", 4)).tasks.map((t) => t.id), [pr], "a plain environment never takes a warm build");
   await d.close();
+});
+
+test("while the cluster API is unreachable, a pod's wait for room ends: the outage counts against the deadline", async () => {
+  const id = await simple();
+  await pass();
+  kube.end(kube.only(id));
+  await pass();
+  kube.end(kube.only(id), { source: { exitCode: 0, message: SOURCE_OK } });
+  await pass();
+  await db.run(db.k.updateTable("build_pod_runs").set({ restarts: MAX_RESTARTS, started_at: new Date(clock - 2 * 3600_000).toISOString() }).where("task_id", "=", id));
+  kube.only(id).status = structuredClone(SHORT_MEMORY);
+  await pass();
+  kube.down = true;
+  try {
+    clock += 30 * 60_000;
+    await pass();
+    clock += 70 * 60_000;
+    await pass();
+    assert.equal(await runOf(id), undefined, "given up while the API is down");
+    assert.equal((await queued(id)).state, "queued", "lost: requeued once");
+  } finally {
+    kube.down = false;
+  }
 });
 
 test("an added repo's warm build is taken with its switch off; within the interval only a head whose Cargo.lock changed is", async () => {

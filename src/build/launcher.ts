@@ -255,9 +255,13 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
   first = started;
 
   const api = d.api;
-  // Without the API, runs past their deadline are still given up, so their slots come back.
+  // Without the API, runs past their deadline are still given up, so their slots come back. No pod is seen waiting for room
+  // meanwhile: an open wait ends here, so the outage counts against the deadline.
   const offline = async (text: string) => {
-    for (const run of await runs()) if (overdue(ctx, run)) await lose(ctx, run, overdueText(ctx));
+    for (const run of await runs()) {
+      if (run.waiting_since) await trackWait(ctx, run, undefined, false, now(), false);
+      if (overdue(ctx, run)) await lose(ctx, run, `The task passed its deadline of ${s.deadlineSec} s while the runner could not reach the Kubernetes API`);
+    }
     await report({ state: "fail", text: text.slice(0, 300) }, false);
   };
   if (!api) return offline("The runner is not running in a Kubernetes cluster, so it cannot start build pods");
@@ -767,13 +771,15 @@ function podFailure(pod: KPod): string {
 /**
  * Keeps the run's wait for room (waited_ms, waiting_since) up to date: a wait starts when its listed pod is seen Pending and
  * unscheduled, and ends when a listed pod is not, or the run has no pod (a quota wait counts against the deadline: the quota is
- * the build budget). A pod waiting on its volume is not waiting for room (its run goes back to the queue at the deadline).
+ * the build budget). A pod waiting on its volume is not waiting for room (its run goes back to the queue at the deadline). A
+ * waiting pod deleted and created again (shrink, restart, replace) keeps the wait open: the run still waits for room until a
+ * listed pod of it is scheduled. `api: false` (the runner cannot list pods) ends an open wait.
  */
-async function trackWait(c: EnvCtx, run: Run, listed: KPod | undefined, onVolume: boolean, now: number): Promise<void> {
+async function trackWait(c: EnvCtx, run: Run, listed: KPod | undefined, onVolume: boolean, now: number, api = true): Promise<void> {
   const waiting = !!listed && !onVolume && listed.status?.phase === "Pending" && !!listed.status.conditions?.some((x) => x.type === "PodScheduled" && x.status === "False");
   let patch: PodRunPatch | null = null;
   if (waiting && !run.waiting_since) patch = { waiting_since: new Date(now).toISOString() };
-  else if (run.waiting_since && (listed ? !waiting : !run.pod)) patch = { waited_ms: waitedMs(run, now), waiting_since: null };
+  else if (run.waiting_since && (!api || (listed ? !waiting : !run.pod))) patch = { waited_ms: waitedMs(run, now), waiting_since: null };
   if (!patch) return;
   await patchRun(c.d.db, run.task_id, patch);
   Object.assign(run, patch);
@@ -859,7 +865,7 @@ async function advance(c: EnvCtx, run: Run): Promise<void> {
         if (run.stage !== STAGE_TASK && stuck && run.restarts < MAX_RESTARTS) return restart(c, run, t, pod, why);
         if (kind === "capacity-wait") {
           const restarted = run.restarts >= MAX_RESTARTS ? ` after ${MAX_RESTARTS} restarts on other nodes` : "";
-          c.pending.push(`Task ${t.id} waits for room on node ${pod.spec?.nodeName ?? run.node ?? "of its volume"} until its deadline${restarted}: ${why}`.slice(0, 300));
+          c.pending.push(`Task ${t.id} waits for room on node ${pod.spec?.nodeName ?? run.node ?? "of its volume"}, at most as long as its deadline in all${restarted}: ${why}`.slice(0, 300));
           return;
         }
         if (kind === "replace" && run.replaces < MAX_REPLACES) return replace(c, run, t, why);
@@ -954,7 +960,7 @@ async function restart(c: EnvCtx, run: Run, t: TaskRow, pod: KPod, why: string):
   const { db } = c.d;
   const restarts = run.restarts + 1;
   const where = run.node ? `node ${run.node}` : "the node of its volume";
-  const last = restarts >= MAX_RESTARTS ? "; if no node has room again, it waits for room on its node until its deadline" : "";
+  const last = restarts >= MAX_RESTARTS ? "; if no node has room again, it waits for room on its node, at most as long as its deadline in all" : "";
   c.d.log(`pod launcher: task ${run.task_id}: ${where} had no room for stage ${run.stage} (${why}); starting it again elsewhere`);
   await appendLog(db, c.env.id, run.task_id, "environment",
     `Restarted on another node: ${where} had no room for stage ${run.stage} for ${minutes(STUCK_STAGE_MS)} (${clean(why)}). The task runs again from its first stage on a new volume (restart ${restarts} of ${MAX_RESTARTS}${last}).\n`);

@@ -303,19 +303,22 @@ export function lockMark(v: string | undefined): WarmLockMark | null {
   }
 }
 
-/** Per repo of `repos`: the head of its last published warm version (its newest done warm build), and its stored WarmLockMark. 2 statements. */
-export async function loadWarmLockInputs(db: Db, repos: string[]): Promise<Map<string, { published: string | null; mark: WarmLockMark | null }>> {
+/**
+ * Per repo of `repos`: the head of its newest warm build that is done, claimed or running (a build in flight already brings its
+ * head's Cargo.lock), and its stored WarmLockMark. 2 statements.
+ */
+export async function loadWarmLockInputs(db: Db, repos: string[]): Promise<Map<string, { baseline: string | null; mark: WarmLockMark | null }>> {
   const names = [...new Set(repos)];
-  const out = new Map<string, { published: string | null; mark: WarmLockMark | null }>();
+  const out = new Map<string, { baseline: string | null; mark: WarmLockMark | null }>();
   if (!names.length) return out;
   const q = queryDb(db), { k } = q;
   const [done, marks] = await db.together(() => Promise.all([
     q.all(k.selectFrom("main.build_tasks").select(["repo", "head_sha"]).where("id", "in",
-      k.selectFrom("main.build_tasks").select((eb) => eb.fn.max<number>("id").as("id")).where("step", "=", WARM_STEP).where("state", "=", "done").where(kx.inList(db, "repo", names)).groupBy("repo"))),
+      k.selectFrom("main.build_tasks").select((eb) => eb.fn.max<number>("id").as("id")).where("step", "=", WARM_STEP).where("state", "in", ["done", "claimed", "running"]).where(kx.inList(db, "repo", names)).groupBy("repo"))),
     q.all(k.selectFrom("main.build_state").select(["key", "value"]).where(kx.inList(db, "key", names.map(warmLockKey)))),
   ]));
-  const published = new Map(done.map((r) => [r.repo, r.head_sha])), mark = new Map(marks.map((r) => [r.key, r.value]));
-  for (const repo of names) out.set(repo, { published: published.get(repo) ?? null, mark: lockMark(mark.get(warmLockKey(repo))) });
+  const baseline = new Map(done.map((r) => [r.repo, r.head_sha])), mark = new Map(marks.map((r) => [r.key, r.value]));
+  for (const repo of names) out.set(repo, { baseline: baseline.get(repo) ?? null, mark: lockMark(mark.get(warmLockKey(repo))) });
   return out;
 }
 
@@ -334,8 +337,8 @@ export function warmGate(f: WarmFacts, _nowMs: number, force = false): "queue" |
 
 /**
  * The claim-time gate for the queued warm task `taskId`: it waits while another warm build of the repo runs, while the last one was
- * claimed less than `minIntervalMs` ago (a burst of merges coalesces into one publish) unless the head's Cargo.lock changed since the
- * last published version (placement and warm starts need the new lock's crates), or when the head was built already, unless this
+ * claimed less than `minIntervalMs` ago (a burst of merges coalesces into one publish) unless the head's Cargo.lock differs from the
+ * newest warm build's (placement and warm starts need the new lock's crates), or when the head was built already, unless this
  * task is the forced rebuild.
  */
 export function warmClaimGate(f: WarmFacts, nowMs: number, taskId: number, minIntervalMs = 15 * 60_000): "claim" | "wait" {

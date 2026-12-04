@@ -8,7 +8,7 @@
 //   image gets one queued task, unless one is already queued or running. A new head or a new toolchain image both count.
 // - At claim the queued task takes the newest head, so merges that land while it waits share one build (warmClaim).
 // - Builds of one repo start at least warm_min_interval_minutes apart (default 15): a burst of merges coalesces into one
-//   publish. A head whose Cargo.lock differs from the last published version's skips that interval (markLockChanges): placement
+//   publish. A head whose Cargo.lock differs from the newest warm build's (done or in flight) skips that interval (markLockChanges): placement
 //   and warm starts need the new lock's crates. A head whose warm build failed is not built again under the same AutoCraft version; the next head or a new version is.
 // - The warm store's gc runs in the producer pod at most once a day (takeGc, releaseGc).
 import type { TaskStep } from "../../web/src/api/types.ts";
@@ -179,11 +179,16 @@ export async function rebuildWarm(db: Db, repo: string, by: string): Promise<num
 }
 
 /** Queues the warm builds the covered repos need (warmCoverage) and marks their heads' Cargo.lock changes; returns how many it queued. Nothing without an enabled warm writer. */
-export async function warmPass(db: Db, o: { compare?: CompareLocks } = {}): Promise<number> {
+export async function warmPass(db: Db, o: { compare?: CompareLocks; log?: (line: string) => void } = {}): Promise<number> {
   const w = (await writers(db))[0]?.s;
   if (!w) return 0;
   const { ids, facts } = await queueWarmFor(db, (await warmCoverage(db)).repos.map((r) => r.repo), w, false);
-  await markLockChanges(db, facts, Date.now(), o.compare);
+  try {
+    await markLockChanges(db, facts, Date.now(), o.compare);
+  } catch (e) {
+    // The marks only shorten a wait: the poll goes on, and the next one marks again.
+    o.log?.(`warm: Cargo.lock marks: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+  }
   return ids.size;
 }
 
@@ -192,7 +197,7 @@ export type CompareLocks = (repo: string, from: string | null, to: string) => Pr
 
 /**
  * Records, for each repo of `facts` whose unbuilt head waits only for the minimum interval, whether that head's Cargo.lock differs from
- * the one of the repo's last published warm version (warmClaimGate lets such a head skip the interval). Once per head, read in
+ * the one of the repo's newest warm build that is done, claimed or running (warmClaimGate lets such a head skip the interval). Once per head, read in
  * AutoCraft's clone; a clone that cannot tell records nothing, so the head keeps the interval and the next poll asks again.
  */
 async function markLockChanges(db: Db, facts: Map<string, WarmFacts>, nowMs: number, compare?: CompareLocks): Promise<void> {
@@ -205,7 +210,7 @@ async function markLockChanges(db: Db, facts: Map<string, WarmFacts>, nowMs: num
   for (const repo of held) {
     const head = facts.get(repo)!.head!, i = inputs.get(repo);
     if (i?.mark?.head === head) continue;
-    const changed = await cmp(repo, i?.published ?? null, head);
+    const changed = await cmp(repo, i?.baseline ?? null, head);
     if (changed !== null) marks.push({ repo, head, changed });
   }
   await saveWarmLockMarks(db, marks);
