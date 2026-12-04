@@ -19,6 +19,8 @@ import { SIM_THRESHOLD } from "./dupes/scan.ts";
 import { featuresRepoOnlySqlite } from "./db/feature-repo-only.ts";
 import { sonarOptionalSqlite } from "./db/sonar-optional.ts";
 import { runnerMaxCallsSqlite } from "./db/runner-max-calls.ts";
+import { takeoverHoursSqlite } from "./db/takeover-hours.ts";
+import { buildClassAutoSqlite } from "./db/build-class-auto.ts";
 import { repoSwitchSqlite } from "./db/repo-switch.ts";
 import { switchOffUnapprovedSqlite } from "./db/switch-off-unapproved.ts";
 import { runsRecheckSqlite } from "./db/runs-recheck.ts";
@@ -470,6 +472,9 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["build_pod_runs", "image", "TEXT"],
   // Restarts of a build pod run from its first stage on a new volume when its volume's node stayed full (src/build/launcher.ts).
   ["build_pod_runs", "restarts", "INTEGER NOT NULL DEFAULT 0"],
+  // Time a build pod run's pods waited, unscheduled, for room on a node, and since when its current pod waits: its deadline counts neither (src/build/launcher.ts).
+  ["build_pod_runs", "waited_ms", "INTEGER NOT NULL DEFAULT 0"],
+  ["build_pod_runs", "waiting_since", "TEXT"],
 ];
 
 // Indexes on added columns: they can only be created once the column exists.
@@ -921,6 +926,10 @@ function migrateValues(db: DatabaseSync): void {
   db.prepare("DELETE FROM main.settings WHERE key = 'direction_proposals_since'").run();
   // A user's Max calls at once becomes each of their Task Runners' own.
   runnerMaxCallsSqlite(db);
+  // The review takeover's days become hours.
+  takeoverHoursSqlite(db);
+  // Build environments that stored the old default priority class give each build pod its own.
+  buildClassAutoSqlite(db);
   // Jev usage saved without a cost is priced from its input tokens.
   const JEV_UNPRICED = "model LIKE 'jev%' AND cost_usd IS NULL AND input_tokens IS NOT NULL";
   if (db.prepare(`SELECT 1 FROM main.token_usage WHERE ${JEV_UNPRICED} LIMIT 1`).get()) {

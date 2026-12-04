@@ -26,8 +26,8 @@ import { TOOLCHAIN_ID_CONTAINER } from "../warm/toolchain.ts";
 export const DEFAULT_SETTINGS: KubeSettings = {
   namespace: "craft-builds", image: null, toolchainImages: {}, workerUrl: "http://autocraft-worker-api.craft.svc:8981",
   cpuRequest: "4", cpuLimit: "16", memoryRequest: "4Gi", memoryLimit: "8Gi", ephemeralRequest: "4Gi", ephemeralLimit: "16Gi",
-  maxPodMemory: "64Gi", capacity: "cluster", nodeReserveCpu: "0", nodeReserveMemory: "0", priorityClassName: "craft-build-task",
-  storage: "40Gi", storageClass: "local-path", deadlineSec: 3 * 3600, maxStepSec: 7200, runtimeClassName: null, arch: "x86_64",
+  maxPodMemory: "64Gi", capacity: "cluster", nodeReserveCpu: "0", nodeReserveMemory: "0", priorityClassName: null,
+  storage: "40Gi", storageClass: "local-path", deadlineSec: 3 * 3600, maxStepSec: 7200, testTargetSec: 120, testCpuMax: 8, runtimeClassName: null, arch: "x86_64",
   workspaceSlots: 12, workspaceCpuRequest: "2", workspaceCpuLimit: "16", workspaceMemoryRequest: "12Gi", workspaceMemoryLimit: "40Gi",
   workspaceEphemeralRequest: "4Gi", workspaceEphemeralLimit: "16Gi", workspaceStorage: "40Gi", sccacheUrl: null,
   warmWriter: false, display: false, cacheWriteUrl: null, writerSecret: null, signingSecret: null, crateMirror: null,
@@ -141,6 +141,14 @@ export function parseSettings(input: unknown, base: KubeSettings = DEFAULT_SETTI
         if (typeof v !== "number" || !Number.isInteger(v) || v < 60 || v > 7200) throw new BuildError(400, "maxStepSec must be 60 to 7200");
         out.maxStepSec = v;
         break;
+      case "testTargetSec":
+        if (typeof v !== "number" || !Number.isInteger(v) || v < 30 || v > 3600) throw new BuildError(400, "testTargetSec must be 30 to 3600");
+        out.testTargetSec = v;
+        break;
+      case "testCpuMax":
+        if (typeof v !== "number" || !Number.isInteger(v) || v < 2) throw new BuildError(400, "testCpuMax must be a whole number of cores, at least 2");
+        out.testCpuMax = v;
+        break;
       case "runtimeClassName":
         if (v !== null && (typeof v !== "string" || !DNS_LABEL.test(v))) throw new BuildError(400, "runtimeClassName must be a runtime class name or null");
         out.runtimeClassName = v as string | null;
@@ -180,6 +188,7 @@ export function parseSettings(input: unknown, base: KubeSettings = DEFAULT_SETTI
     ["workspaceCpuRequest", "workspaceCpuLimit"], ["workspaceMemoryRequest", "workspaceMemoryLimit"], ["workspaceEphemeralRequest", "workspaceEphemeralLimit"]] as const) {
     if (quantity(out[req]) > quantity(out[lim])) throw new BuildError(400, `${req} must not exceed ${lim}`);
   }
+  if ("testCpuMax" in o && out.testCpuMax > quantity(out.cpuLimit)) throw new BuildError(400, "testCpuMax must not exceed cpuLimit");
   if (quantity(out.memoryLimit) > quantity(out.maxPodMemory)) throw new BuildError(400, "memoryLimit must not exceed maxPodMemory");
   if (out.warmWriter) {
     const missing = (["sccacheUrl", "cacheWriteUrl", "writerSecret", "signingSecret"] as const).filter((k) => !out[k]);
@@ -290,7 +299,28 @@ export function parsePrepared(message: string | undefined): { ok: true; prepared
  * bound there); the task pod prefers it (nodeAffinity). `cpuCap`: millicores no step container requests more than (a pod that
  * shrank its request because its node had no room for more).
  */
-export type PodCtx = { s: KubeSettings; envId: string; taskId: number; stage: number; name: string; pvc: string; deadlineSec: number; memory?: StepMemory | null; cpu?: StepCpu; node?: string | null; cpuCap?: number };
+export type PodCtx = { s: KubeSettings; envId: string; taskId: number; stage: number; name: string; pvc: string; deadlineSec: number; memory?: StepMemory | null; cpu?: StepCpu; node?: string | null; cpuCap?: number; lane?: BuildLane };
+
+/** The PriorityClasses of build pods (buildPriorityClass). Workspaces and their session build pods have their own (workspace-pods.ts). */
+export const BUILD_CLASSES = { continue: "craft-build-continue", merge: "craft-merge", build: "craft-build" } as const;
+/** The value of `craft-build`, the lowest build class (the cluster defines the classes). */
+export const BUILD_CLASS_FLOOR = 1000;
+/**
+ * `merge`: a task on the merge path (priority 0 or above: gate, merge, AutoCraft CI, red main fix) or for an urgent item;
+ * `build`: the rest (PR builds, warm producers, nightly).
+ */
+export type BuildLane = "merge" | "build";
+/** The lane of a task: `priority` is its claim priority (src/build/choose.ts), `urgent` whether its item is started work of urgent weight. */
+export const laneOf = (priority: number, urgent: boolean): BuildLane => (priority >= 0 || urgent ? "merge" : "build");
+
+/**
+ * A build pod's PriorityClass: the environment's `priorityClassName` when an operator set one; otherwise a stage after the task
+ * pod's (its volume is bound to a node, so a started run finishes before new runs start) gets the continue class, and the task
+ * pod its lane's.
+ */
+export function buildPriorityClass(s: KubeSettings, stage: number, lane: BuildLane = "build"): string {
+  return s.priorityClassName ?? (stage > STAGE_TASK ? BUILD_CLASSES.continue : BUILD_CLASSES[lane]);
+}
 
 /**
  * Each step copies the pristine tree into its own /src (the container runtime's "writes are dropped after the step") and runs
@@ -498,20 +528,64 @@ export function stepMemory(s: KubeSettings, m: StepMemory | null | undefined): {
   return { request: String(Math.min(Math.ceil(m.requestBytes), limit)), limit: String(limit) };
 }
 
-/** Per plan step name, the millicores the repository's runs of it typically used (src/build/sizing.ts). */
+/** Per plan step name, the millicores the step asks for before the environment's bounds (stepCpuOf). */
 export type StepCpu = Record<string, number>;
+/** A plan step as CPU sizing reads it; a bare name is a step without `cpuFromRequest`. */
+export type CpuStep = string | Pick<TaskStep, "name" | "cpuFromRequest">;
+const stepName = (step: CpuStep): string => (typeof step === "string" ? step : step.name);
+const fromRequest = (step: CpuStep): boolean => typeof step !== "string" && !!step.cpuFromRequest;
 /**
- * A plan step's CPU request in millicores: the cores its runs typically used, at least the environment's cpuRequest (also what a
- * step without history gets) and at most its cpuLimit.
+ * A `cpuFromRequest` step's millicores from the CPU-seconds its runs typically took: the cores that finish them within the
+ * environment's testTargetSec (a soft target, never a limit), rounded up to a power of two of at least 2.
  */
-export function stepCpu(s: KubeSettings, cpu: StepCpu | null | undefined, step: string): number {
+export function testStepCpu(s: Pick<KubeSettings, "testTargetSec">, cpuSeconds: number): number {
+  const cores = Math.ceil(cpuSeconds / s.testTargetSec);
+  return 2 ** Math.ceil(Math.log2(Math.max(2, cores))) * 1000;
+}
+/**
+ * The repository's per-step CPU for `plan`: the cores each step's runs typically used, except that a `cpuFromRequest` step (a test
+ * runner that sets its concurrency from the CPU request) is sized from its CPU-seconds (testStepCpu). The cores of such a run are
+ * what its pod allowed, so they would keep a small request small.
+ */
+export function stepCpuOf(s: KubeSettings, sizing: { cpu: Record<string, number>; cpuSeconds: Record<string, number> }, plan: readonly CpuStep[]): StepCpu {
+  const out: StepCpu = { ...sizing.cpu };
+  for (const step of plan) {
+    if (!fromRequest(step)) continue;
+    const name = stepName(step);
+    if (Object.hasOwn(sizing.cpuSeconds, name)) out[name] = testStepCpu(s, sizing.cpuSeconds[name]!);
+    else delete out[name];
+  }
+  return out;
+}
+/**
+ * A plan step's CPU request in millicores: its stepCpuOf entry, at least the environment's cpuRequest (also what a step without
+ * history gets) and at most its cpuLimit. A `cpuFromRequest` step without history gets half the cpuLimit, and asks for at most
+ * testCpuMax cores, since test runs stop getting faster above a few cores; the cpuRequest still wins.
+ */
+export function stepCpu(s: KubeSettings, cpu: StepCpu | null | undefined, step: CpuStep): number {
   const floor = Math.ceil(quantity(s.cpuRequest) * 1000), cap = Math.ceil(quantity(s.cpuLimit) * 1000);
-  const used = cpu && Object.hasOwn(cpu, step) ? cpu[step]! : 0;
+  const name = stepName(step), sized = fromRequest(step);
+  let used = cpu && Object.hasOwn(cpu, name) ? cpu[name]! : sized ? cap / 2 : 0;
+  if (sized) used = Math.min(used, s.testCpuMax * 1000);
   return Math.min(cap, Math.max(floor, Number.isFinite(used) ? Math.ceil(used) : 0));
 }
+/** The least CPU request (millicores) the pinned-stage shrink goes down to. */
+export const SHRINK_MIN_CPU_M = 1000;
+/**
+ * The CPU request (millicores) of a pinned step pod of group `index` that its node had no room for, which requested `oldM`: half
+ * of it, at least SHRINK_MIN_CPU_M and at least what the `cpuFromRequest` steps of this and every later group request (stepCpu),
+ * since the run's reservation drops to it and caps every later stage's steps; null when that is not below `oldM`.
+ */
+export function shrunkCpu(s: KubeSettings, cpu: StepCpu | null | undefined, plan: TaskStep[], index: number, oldM: number): number | null {
+  const first = groupsOf(plan)[index]?.steps[0];
+  if (first === undefined) return null;
+  const sized = plan.slice(first).filter((x) => x.cpuFromRequest);
+  const request = Math.max(SHRINK_MIN_CPU_M, Math.floor(oldM / 2), ...sized.map((x) => Math.min(oldM, stepCpu(s, cpu, x))));
+  return request < oldM ? request : null;
+}
 /** The largest CPU request (millicores) of the plan's steps (stepCpu); the environment's cpuRequest for an empty plan. */
-export const planCpu = (s: KubeSettings, cpu: StepCpu | null | undefined, plan: readonly { name: string }[]): number =>
-  Math.max(stepCpu(s, null, ""), ...plan.map((p) => stepCpu(s, cpu, p.name)));
+export const planCpu = (s: KubeSettings, cpu: StepCpu | null | undefined, plan: readonly CpuStep[]): number =>
+  Math.max(stepCpu(s, null, ""), ...plan.map((p) => stepCpu(s, cpu, p)));
 
 /**
  * A step container's resources; `extraMemory` bytes (the in-memory warm target) are added to its memory request and limit.
@@ -588,11 +662,12 @@ export const HEAVY_LABEL = { "craft.build/heavy": "true" } as const;
  */
 export const CONTROL_PLANE_LABEL = "node-role.kubernetes.io/control-plane";
 /**
- * Control-plane nodes run etcd, which heavy pods stall: pods the scheduler places prefer workers, and a control-plane
- * node takes one only when no worker has room. Merge this into a pod's affinity with `preferWorkers`.
+ * Control-plane nodes run etcd: pods the scheduler places lean towards workers, a light preference that the scheduler's
+ * resource scoring and a pod's other preferences outweigh, so the control-plane nodes' cores are used too (k3s keeps its own
+ * reserve there). Merge this into a pod's affinity with `preferWorkers`.
  */
 export const PREFER_WORKERS = {
-  weight: 100,
+  weight: 10,
   preference: { matchExpressions: [{ key: CONTROL_PLANE_LABEL, operator: "DoesNotExist" }] },
 };
 
@@ -635,7 +710,7 @@ function pod(c: PodCtx, network: "api" | TaskStep["network"], volumes: object[],
       terminationGracePeriodSeconds: 5,
       nodeSelector: { "kubernetes.io/arch": ARCH_LABEL[c.s.arch] },
       affinity: preferWorkers(c.node ? nodeAffinity(c.stage, c.node) : c.stage === STAGE_TASK ? AWAY_FROM_HEAVY : {}),
-      ...(c.s.priorityClassName ? { priorityClassName: c.s.priorityClassName } : {}),
+      priorityClassName: buildPriorityClass(c.s, c.stage, c.lane),
       ...(c.s.runtimeClassName ? { runtimeClassName: c.s.runtimeClassName } : {}),
       securityContext: { runAsNonRoot: true, runAsUser: POD_UID, runAsGroup: POD_UID, fsGroup: POD_UID, seccompProfile: { type: "RuntimeDefault" } },
       volumes: [{ name: "work", persistentVolumeClaim: { claimName: c.pvc } }, ...volumes],
@@ -824,7 +899,7 @@ export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskSt
       : { ...(offline ? prepared.env : {}), ...(mp ? mp.env : {}), HOME: "/tmp", CARGO_HOME: "/cache/cargo", CARGO_TARGET_DIR: "/target", CI: "1" };
     if (c.s.display && !writing) Object.assign(env, renderEnv(c.s.arch));
     if (step.postgres) Object.assign(env, POSTGRES_ENV);
-    return container(stepContainer(i), image, stepResources(c.s, c.memory, extraMemory ?? copyMemory ?? 0, stepCpu(c.s, c.cpu, step.name), c.cpuCap), {
+    return container(stepContainer(i), image, stepResources(c.s, c.memory, extraMemory ?? copyMemory ?? 0, stepCpu(c.s, c.cpu, step), c.cpuCap), {
       command: ["/bin/sh", "-c", writing && ci ? WARM_STEP_WRAPPER : cached(step) ? CACHE_STEP_WRAPPER : STEP_WRAPPER, "step", String(stepCap(c.s, step)), ...step.cmd],
       workingDir: ci ? checkout : "/src",
       env: [...envList(env), ...(writing && cached(step) ? writerEnv(c.s.writerSecret!, "SCCACHE_WEBDAV_USERNAME", "SCCACHE_WEBDAV_PASSWORD") : [])],

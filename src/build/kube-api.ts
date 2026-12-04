@@ -141,6 +141,13 @@ export type ExecOptions = {
   stdin?: Buffer | AsyncIterable<Buffer>;
   /** Bytes of stdout and stderr together; past it the stream is closed and `truncated` set. */
   maxOut: number;
+  /**
+   * Takes stdout as it arrives instead of the result's `stdout` (which stays empty; `maxOut` then counts stderr only). A promise
+   * returned holds the stream's reading until it settles, so a slow consumer bounds what is buffered.
+   */
+  onStdout?: (chunk: Buffer) => void | Promise<void>;
+  /** Ends the exec at once when aborted (`error` "aborted", a transport failure). */
+  signal?: AbortSignal;
   /** From the upgrade to the end of the stream. */
   timeoutMs: number;
   /** Default 10 s. */
@@ -313,7 +320,7 @@ function execStream(ws: WsConn, o: ExecOptions): Promise<ExecResult> {
   return new Promise((resolve) => {
     const out: Buffer[] = [], err: Buffer[] = [];
     let used = 0, truncated = false, ended = false, sawStatus = false;
-    let exitCode: number | null = null, error: string | undefined, transport = false;
+    let exitCode: number | null = null, error: string | undefined, transport = false, paused = 0;
     const end = () => {
       if (ended) return;
       ended = true;
@@ -327,11 +334,27 @@ function execStream(ws: WsConn, o: ExecOptions): Promise<ExecResult> {
       transport = true;
       end();
     }, o.timeoutMs);
+    const abort = () => {
+      exitCode = null;
+      error = "aborted";
+      transport = true;
+      end();
+    };
+    if (o.signal?.aborted) queueMicrotask(abort);
+    else o.signal?.addEventListener("abort", abort, { once: true });
     ws.start({
       onMessage: (m) => {
         if (ended || m.length === 0) return;
         const ch = m[0], data = m.subarray(1);
-        if (ch === 1 || ch === 2) {
+        if (ch === 1 && o.onStdout) {
+          const held = o.onStdout(Buffer.from(data));
+          if (held) {
+            if (paused++ === 0) ws.pause();
+            void held.catch(() => {}).then(() => {
+              if (--paused === 0) ws.resume();
+            });
+          }
+        } else if (ch === 1 || ch === 2) {
           const take = data.subarray(0, Math.max(0, o.maxOut - used));
           if (take.length) {
             (ch === 1 ? out : err).push(Buffer.from(take));

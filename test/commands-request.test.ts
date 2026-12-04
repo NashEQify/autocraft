@@ -577,3 +577,67 @@ test("an after's refused chain does not name an item of a private repo the sende
   const shown = await run(true);
   assert.ok(shown.line.includes("vault#5"), "a sender who may see the repo gets the item named");
 });
+
+test("free text answering a plan question changes the plan on every surface, with no reader; plain commands and questions still read as they are", async () => {
+  const planQuestion = (): Question => ({
+    id: 8, item: ITEM, kind: "recommendation", text: "Plan revision 1 is ready (size L). Implement it as planned? Or reply with changes to the plan.",
+    recommendation: [{ word: "implement", thenMerge: false }], options: [], cause: { kind: "recommendation", head: null, taskId: 4, plan: 5 }, taskId: 4, askedAt: AT, inbox: ["mira"], state: "open",
+  });
+  const planned = (question: Question | null = planQuestion()) => {
+    const w = world(rowOf({ kind: "issue", goal: "review", state: "asking", afterReview: "plan" }), question);
+    w.store.facts = async () => ({ ...factsOf(w.now().row, w.now().question), kind: "issue", plan: { taskId: 5, rev: 1, head: "h1", size: "L" }, implementationPr: null }) as unknown as Facts;
+    return w;
+  };
+  let asked = 0;
+  const readers = { choose: async () => (asked++, { "none of these": 0.9 }), translate: async () => (asked++, null), score: async () => (asked++, null) };
+  const words = "Change the plan: keep the parser where it is instead of moving it into a new module.\nRead the cached copy first and only fetch when it is older than a day.";
+
+  const github = planned();
+  const r = await send(`@autocraftbot ${words}`, github, {}, { readers, slug: "autocraftbot" });
+  assert.equal(r.kind, "applied");
+  assert.deepEqual(r.kind === "applied" && r.reading.commands, [{ word: "plan", instructions: words }], "the words as written, without the mention");
+  const e = github.events[0]!;
+  assert.equal(e.kind === "answer" && e.questionId, 8, "the words answer the plan's question");
+  assert.deepEqual(github.tasks.map((x) => x.kind), ["plan"]);
+  assert.ok(github.tasks[0]!.instruction?.includes("older than a day"), "the new revision gets the words");
+  assert.equal(asked, 0, "no reader is asked");
+
+  // A surface that takes a late reply applies it at once: no message is recorded for a read job.
+  const dash = planned();
+  const d = await request(null as never, { actor: { login: "mira", githubId: 1 }, on: ITEM, items: [], text: words, via: "dashboard" }, { ...DASHBOARD, store: dash.store, now: () => AT, readers });
+  assert.equal(d.kind, "applied");
+  assert.deepEqual(dash.events.map((x) => x.kind), ["answer"]);
+  assert.equal(dash.queued.length, 0);
+  assert.deepEqual(dash.tasks.map((x) => x.kind), ["plan"]);
+
+  // The same message delivered again (a gateway resume, a second replica) is not recorded as a new message or read.
+  const again = async () => await request(null as never, { actor: { login: "mira", githubId: 1 }, on: ITEM, items: [], text: words, via: "discord", replyTo: "discord:1/2/3" }, { ...DASHBOARD, store: dash2.store, now: () => AT, readers });
+  const dash2 = planned();
+  assert.equal((await again()).kind, "applied");
+  const copy = await again();
+  assert.equal(copy.kind, "refused");
+  assert.deepEqual(dash2.events.map((x) => x.kind), ["answer"]);
+  assert.equal(dash2.queued.length, 0);
+  assert.deepEqual(dash2.tasks.map((x) => x.kind), ["plan"]);
+
+  // Quoted lines, code and HTML comments are not the sender's words: they stay out of the plan change.
+  const quoted = planned();
+  const said = "> Someone else's idea: rewrite everything.\n<!-- hidden note -->\nKeep the parser where it is.\n```\ncode block\n```";
+  const qd = await send(said, quoted, {}, { readers });
+  assert.deepEqual(qd.kind === "applied" && qd.reading.commands, [{ word: "plan", instructions: "Keep the parser where it is." }]);
+
+  // A plain command and a question read as they always did.
+  const yes = planned();
+  await send("implement", yes, {}, { readers });
+  assert.equal(yes.now().row.goal, "implement");
+  const why = planned();
+  const q = await send("ask why the parser moves?", why, {}, { readers });
+  assert.deepEqual(q.kind === "applied" && q.reading.commands.map((c) => c.word === "do" && c.form), ["read-only"]);
+  assert.equal(asked, 0);
+
+  // With no plan question open, the same words go to the router.
+  const none = planned(null);
+  const n = await send(words, none, {}, { readers });
+  assert.equal(n.kind, "ambiguous");
+  assert.ok(asked > 0, "the router read it");
+});
