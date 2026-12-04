@@ -16,10 +16,10 @@ import { mainHeadsOf } from "../mirror/fragments.ts";
 import { headOf } from "./main-head.ts";
 import { createTasks } from "./tasks-write.ts";
 import type {
-  MemorySource, NewTask, RepoSizing, SizePatch, StepMemory, WarmFacts, WarmQueueRow, WarmSource, WarmTarget,
+  MemorySource, NewTask, RepoSizing, SizePatch, StepMemory, WarmFacts, WarmLockMark, WarmQueueRow, WarmSource, WarmTarget,
 } from "./types.ts";
 import { WARM_STEP } from "./types.ts";
-import { warmBytesKey, warmKeyOfRepo, warmRebuildKey } from "./warm-key.ts";
+import { warmBytesKey, warmKeyOfRepo, warmLockKey, warmRebuildKey } from "./warm-key.ts";
 import { loadWarmReflink } from "./build-state.ts";
 
 /** Measured builds the history size needs, and how far back it looks. */
@@ -260,8 +260,8 @@ function ranWith(r: { sandbox_env: string | null; warm_image: string | null }, i
 
 /**
  * What the warm gates read for each of `repos`, in one wave of 4 statements: the current default-branch head (the main-CI head the
- * latest poll saw), whether a finished warm build at it counts (`attempted`), the open warm tasks, the newest warm claim and the
- * forced rebuild. A finished build counts when it was queued under `o.rev` or later; a failed one when it was queued under `o.version`
+ * latest poll saw), whether a finished warm build at it counts (`attempted`), the open warm tasks, the newest warm claim, the
+ * forced rebuild and whether the head's Cargo.lock changed since the last published warm version. A finished build counts when it was queued under `o.rev` or later; a failed one when it was queued under `o.version`
  * (each version tries a failing head once); both only for the toolchain image `o.image`.
  */
 export async function loadWarmFacts(db: Db, repos: string[], o: { version: string; rev: number; image: string }): Promise<Map<string, WarmFacts>> {
@@ -278,18 +278,53 @@ export async function loadWarmFacts(db: Db, repos: string[], o: { version: strin
         (eb) => eb.fn.sum<number>(eb.case().when("state", "in", ["queued", "claimed", "running"]).then(1).else(0).end()).as("open"),
         (eb) => eb.fn.sum<number>(eb.case().when("state", "in", ["claimed", "running"]).then(1).else(0).end()).as("active"), (eb) => eb.fn.max("claimed_at").as("newest")])
       .where("step", "=", WARM_STEP).where(kx.inList(db, "repo", names)).groupBy("repo")),
-    q.all(k.selectFrom("main.build_state").select(["key", "value"]).where(kx.inList(db, "key", names.map(warmRebuildKey)))),
+    q.all(k.selectFrom("main.build_state").select(["key", "value"]).where(kx.inList(db, "key", [...names.map(warmRebuildKey), ...names.map(warmLockKey)]))),
   ]));
   const attempted = new Set(finished.filter((r) => (r.state === "done" ? (r.warm_rev ?? 0) >= o.rev : r.warm_version === o.version) && ranWith(r, o.image)).map((r) => r.repo));
   const openOf = new Map(counts.map((r) => [r.repo, r])), claimed = new Map(counts.map((r) => [r.repo, r.newest])), force = new Map(forced.map((r) => [r.key, Number(r.value)]));
   for (const h of heads) {
-    const f = openOf.get(h.repo), id = force.get(warmRebuildKey(h.repo));
+    const f = openOf.get(h.repo), id = force.get(warmRebuildKey(h.repo)), head = (h.head as string | null) ?? null;
+    const lock = lockMark(forced.find((r) => r.key === warmLockKey(h.repo))?.value);
     out.set(h.repo, {
-      head: (h.head as string | null) ?? null, attempted: attempted.has(h.repo), open: Number(f?.open ?? 0), active: Number(f?.active ?? 0),
-      newestClaimedAt: claimed.get(h.repo) ?? null, forcedTask: id !== undefined && Number.isInteger(id) ? id : null,
+      head, attempted: attempted.has(h.repo), open: Number(f?.open ?? 0), active: Number(f?.active ?? 0),
+      newestClaimedAt: claimed.get(h.repo) ?? null, forcedTask: id !== undefined && Number.isInteger(id) ? id : null, lockChanged: head !== null && lock?.head === head && lock.changed,
     });
   }
   return out;
+}
+
+/** A stored WarmLockMark, or null when the value is not one. */
+export function lockMark(v: string | undefined): WarmLockMark | null {
+  try {
+    const o = JSON.parse(v ?? "") as Partial<WarmLockMark>;
+    return o && typeof o.head === "string" && typeof o.changed === "boolean" ? { head: o.head, changed: o.changed } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Per repo of `repos`: the head of its last published warm version (its newest done warm build), and its stored WarmLockMark. 2 statements. */
+export async function loadWarmLockInputs(db: Db, repos: string[]): Promise<Map<string, { published: string | null; mark: WarmLockMark | null }>> {
+  const names = [...new Set(repos)];
+  const out = new Map<string, { published: string | null; mark: WarmLockMark | null }>();
+  if (!names.length) return out;
+  const q = queryDb(db), { k } = q;
+  const [done, marks] = await db.together(() => Promise.all([
+    q.all(k.selectFrom("main.build_tasks").select(["repo", "head_sha"]).where("id", "in",
+      k.selectFrom("main.build_tasks").select((eb) => eb.fn.max<number>("id").as("id")).where("step", "=", WARM_STEP).where("state", "=", "done").where(kx.inList(db, "repo", names)).groupBy("repo"))),
+    q.all(k.selectFrom("main.build_state").select(["key", "value"]).where(kx.inList(db, "key", names.map(warmLockKey)))),
+  ]));
+  const published = new Map(done.map((r) => [r.repo, r.head_sha])), mark = new Map(marks.map((r) => [r.key, r.value]));
+  for (const repo of names) out.set(repo, { published: published.get(repo) ?? null, mark: lockMark(mark.get(warmLockKey(repo))) });
+  return out;
+}
+
+/** Stores a WarmLockMark per repo. 1 statement. */
+export async function saveWarmLockMarks(db: Db, rows: ({ repo: string } & WarmLockMark)[]): Promise<void> {
+  if (!rows.length) return;
+  const q = queryDb(db), at = new Date().toISOString();
+  const values = rows.map((r) => ({ key: warmLockKey(r.repo), value: JSON.stringify({ head: r.head, changed: r.changed }), updated_at: at }));
+  for (const part of kx.batches(values)) await q.run(q.k.insertInto("main.build_state").values(part).onConflict((oc) => oc.column("key").doUpdateSet(kx.excluded(["value", "updated_at"]))));
 }
 
 /** Whether a warm build of the repo's head is to be queued: it has a head, no warm task is open, and the head was not built already (unless `force`). */
@@ -299,12 +334,13 @@ export function warmGate(f: WarmFacts, _nowMs: number, force = false): "queue" |
 
 /**
  * The claim-time gate for the queued warm task `taskId`: it waits while another warm build of the repo runs, while the last one was
- * claimed less than `minIntervalMs` ago (a burst of merges coalesces into one publish), or when the head was built already, unless
- * this task is the forced rebuild.
+ * claimed less than `minIntervalMs` ago (a burst of merges coalesces into one publish) unless the head's Cargo.lock changed since the
+ * last published version (placement and warm starts need the new lock's crates), or when the head was built already, unless this
+ * task is the forced rebuild.
  */
 export function warmClaimGate(f: WarmFacts, nowMs: number, taskId: number, minIntervalMs = 15 * 60_000): "claim" | "wait" {
   if (!f.head || f.active > 0) return "wait";
-  if (f.newestClaimedAt !== null && f.newestClaimedAt > new Date(nowMs - minIntervalMs).toISOString()) return "wait";
+  if (!f.lockChanged && f.newestClaimedAt !== null && f.newestClaimedAt > new Date(nowMs - minIntervalMs).toISOString()) return "wait";
   return f.forcedTask !== taskId && f.attempted ? "wait" : "claim";
 }
 

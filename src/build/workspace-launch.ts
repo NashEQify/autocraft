@@ -65,7 +65,8 @@ import { gateConfig } from "./gate-settings.ts";
 import { EXT_ARCHIVE_MAX_BYTES, gateStepEnv } from "../worker/environment.ts";
 import { CARGO_MARK_FILE, changedFrom, parseLsTree, type CopyMark } from "../worker/warm-copy.ts";
 import { launchOrder } from "./launch-order.ts";
-import { describeHeader, endWorkspace, execInWorkspace, execWs, getCheckpoint, getWorkspace, itemSessionOf, limitsOf, LIVE_STATES, moveWorkspace, POD_STATES, RESUME_TRIES, resumeWorkspace, type WorkspaceRow, type WorkspaceStateName, type WsCallResult } from "./workspaces.ts";
+import { describeHeader, endWorkspace, execInWorkspace, execWs, getCheckpoint, getWorkspace, itemSessionOf, limitsOf, LIVE_STATES, moveWorkspace, POD_STATES, RESUME_TRIES, resumeWorkspace, WorkspaceInfraError, type WorkspaceRow, type WorkspaceStateName, type WsCallResult } from "./workspaces.ts";
+import { infraOf } from "../github/push-error.ts";
 import { effect } from "../db/effects.ts";
 import { liveSessions, liveTasks, liveTasksMany } from "../data/task/index.ts";
 import { loadOpenTasks, workspaceInUse } from "../data/build/index.ts";
@@ -143,6 +144,8 @@ export class WorkspaceState {
   counts = new Map<string, string>();
   /** Failed reads of each requested workspace's CI gate: how many, and when the next may start. */
   prepareTries = new Map<number, { tries: number; next: number }>();
+  /** Seeds of each seeding workspace that failed in a way that passes (seedPasses): how many, when the next may start, and its environment. */
+  seedTries = new Map<number, { tries: number; next: number; env: string }>();
   /** The idle ready workspaces being parked for a requested one that waits for their slot. */
   yielding = new Set<number>();
   /** Per workspace, the pod resize the kubelet reported it cannot apply now that the log already has. */
@@ -284,6 +287,8 @@ async function envPass(c: Ctx): Promise<void> {
   for (const p of pods) if (!kept(p) && !p.metadata.deletionTimestamp) await api.deletePod(ns, p.metadata.name).catch((e: Error) => c.d.log(`workspace launcher: delete pod ${p.metadata.name}: ${e.message}`));
   for (const v of pvcs) if (!pvcNames.has(v.metadata.name)) await api.deletePvc(ns, v.metadata.name).catch((e: Error) => c.d.log(`workspace launcher: delete volume ${v.metadata.name}: ${e.message}`));
   for (const m of [c.state.unknownSince, c.state.checkpointTried, c.state.prepareTries, c.state.resizeNoted, c.state.lowerFailed]) for (const id of m.keys()) if (!owned.some((w) => w.id === id)) m.delete(id);
+  // The state is shared by every environment's pass: each takes back only its own workspaces' entries.
+  for (const [id, t] of c.state.seedTries) if (t.env === c.env.id && !owned.some((w) => w.id === id)) c.state.seedTries.delete(id);
 
   const n = (st: string) => owned.filter((w) => w.state === st).length;
   const line = `${n("starting") + n("seeding") + n("ready")}/${s.workspaceSlots} running (${n("ready")} ready), ${n("parked")} parked, ${n("requested")} waiting`;
@@ -829,8 +834,9 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[], pvcs: KPvc[]): Pro
     return;
   }
   if (w.state === "seeding") {
-    // Nothing in flight for a seeding row: the runner restarted while it seeded.
+    // Nothing in flight for a seeding row: the runner restarted while it seeded, or its last seed failed in a way that passes.
     if (age > SEED_LIMIT_MS) return giveUp(c, w, `Seeding took longer than ${SEED_LIMIT_MS / 60_000} min`);
+    if ((c.state.seedTries.get(w.id)?.next ?? 0) > now) return;
     background(c, w.id, () => seed(c, w.id));
     return;
   }
@@ -1015,19 +1021,37 @@ export async function warmChanges(repo: string, warmCommit: string, base: string
  * Whether the Cargo.lock files of `to` differ from those of `from`, read in AutoCraft's clone; with `from` null, whether `to` has
  * any. A clone that cannot tell counts as a difference.
  */
-export async function cargoLocksDiffer(repo: string, from: string | null, to: string): Promise<boolean> {
+export const cargoLocksDiffer = async (repo: string, from: string | null, to: string): Promise<boolean> => (await compareCargoLocks(repo, from, to)) ?? true;
+
+/** As cargoLocksDiffer, but null when the clone cannot tell. */
+export async function compareCargoLocks(repo: string, from: string | null, to: string): Promise<boolean | null> {
   try {
     const g = await cloneWith(repo, to);
     if (from === null) return (await g.must(["ls-tree", "-r", "-z", "--name-only", to])).split("\0").some((p) => p === "Cargo.lock" || p.endsWith("/Cargo.lock"));
     if ((await g.git(["cat-file", "-e", `${from}^{commit}`])).code !== 0) await cloneWith(repo, from, "warm");
-    return (await g.git(["diff", "--quiet", from, to, "--", "Cargo.lock", ":(glob)**/Cargo.lock"])).code !== 0;
+    const r = await g.git(["diff", "--quiet", from, to, "--", "Cargo.lock", ":(glob)**/Cargo.lock"]);
+    return r.code === 0 ? false : r.code === 1 ? true : null;
   } catch {
-    return true;
+    return null;
   }
 }
 
 /** The base commit `ws untar` made, or null when it failed. */
 const untarCommit = (r: WsCallResult): string | null => (r.header?.kind === "ok" && /^[0-9a-f]{40}$/.test(r.header.fields[0] ?? "") ? r.header.fields[0]! : null);
+
+/** Seeds of one workspace start, the first included, when the earlier ones failed in a way that passes; the next starts SEED_RETRY_MS after a failure. */
+const SEED_TRIES = 2;
+const SEED_RETRY_MS = 15_000;
+
+/**
+ * A seed failure that passes: a git command of AutoCraft's clone ended by its time limit (a stalled share; the same command
+ * normally takes a second), the exec connection to the pod failing (WorkspaceInfraError, a cluster API error that passes), or
+ * a network failure (push-error.ts infraOf).
+ */
+const seedPasses = (e: unknown): boolean => infraOf(e) !== null || /killed by SIG[A-Z]+|error dialing backend|\bEOF\b/.test(errText(e));
+
+/** The error of a `ws` call that failed: a WorkspaceInfraError when the exec connection failed before the command's exit status. */
+const wsFailure = (r: WsCallResult, message: string): Error => (r.transport ? new WorkspaceInfraError(502, message) : new Error(message));
 
 async function seed(c: Ctx, id: number): Promise<void> {
   const { db } = c.d;
@@ -1051,7 +1075,7 @@ async function seed(c: Ctx, id: number): Promise<void> {
       r = await untar();
     }
     const commit = untarCommit(r);
-    if (!commit) throw new Error(`ws untar: ${r.error ?? describeHeader(r.header)}${r.stderr ? `: ${r.stderr.trim().split("\n").pop()}` : ""}`);
+    if (!commit) throw wsFailure(r, `ws untar: ${r.error ?? describeHeader(r.header)}${r.stderr ? `: ${r.stderr.trim().split("\n").pop()}` : ""}`);
     // Before the checkpoint: the files it changes get newer mtimes when it applies.
     const ci = w.layout === LAYOUT_CI ? await seedCi(c, w, deadline) : {};
     const checkpoint = w.base_commit ? await applyCheckpoint(c, id) : null;
@@ -1073,8 +1097,17 @@ async function seed(c: Ctx, id: number): Promise<void> {
       c.d.log(`workspace launcher: workspace ${id} ${w.base_commit ? `rebuilt from base and ${applied ? `the checkpoint of ${w.checkpoint_at}` : "no checkpoint"}${fetching ? "; its dependencies are being fetched" : ""}` : `ready${fetching ? "; its dependencies are being fetched" : ""}`} (base ${commit.slice(0, 8)})`);
       await workspaceReady(db, w.repo);
     }
+    c.state.seedTries.delete(id);
   } catch (e) {
-    await giveUp(c, w, `Seeding failed: ${errText(e)}`);
+    // One that passes is tried again by a later pass while the row stays seeding (within SEED_LIMIT_MS of its start).
+    const tries = (c.state.seedTries.get(id)?.tries ?? 0) + 1;
+    if (tries < SEED_TRIES && seedPasses(e) && c.now() + SEED_RETRY_MS < deadline) {
+      c.state.seedTries.set(id, { tries, next: c.now() + SEED_RETRY_MS, env: c.env.id });
+      c.d.log(`workspace launcher: workspace ${id}: seeding failed in a way that passes (${errText(e)}); trying again in ${SEED_RETRY_MS / 1000} s (try ${tries + 1} of ${SEED_TRIES})`);
+      return;
+    }
+    c.state.seedTries.delete(id);
+    await giveUp(c, w, `Seeding failed${tries > 1 ? ` in ${tries} tries` : ""}: ${errText(e)}`);
   } finally {
     // The workspace did not become ready on this seed: no call waits for a fetch that will not run.
     if (fetchRow !== null) await (await import("./workspace-fetch.ts")).dropSeedFetch(db, fetchRow, "the workspace did not become ready on this seed", { now: c.now }).catch((e: unknown) => c.d.log(`workspace launcher: workspace ${id}: ${errText(e)}`));

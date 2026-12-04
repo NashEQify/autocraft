@@ -170,7 +170,10 @@ export type RepoSizing = {
 /** One kind of change per row: `memory` (`memorySource` "oom" is a floor and is not audited), `warmTarget` (null: automatic), `reset` (memory back to automatic) or `clear` (the row removed). */
 export type SizePatch = { repo: string; memory?: StepMemory; memorySource?: "operator" | "oom"; warmTarget?: WarmTarget | null; reset?: boolean; clear?: boolean; reason?: string };
 /** What the warm gates read per repo: the default-branch head, whether a finished warm build at it counts, open warm tasks (queued, claimed or running), those claimed or running, the newest warm claim, and the task a forced rebuild queued. */
-export type WarmFacts = { head: string | null; attempted: boolean; open: number; active: number; newestClaimedAt: string | null; forcedTask: number | null };
+/** `lockChanged`: the head's Cargo.lock differs from the one of the repo's last published warm version (a WarmLockMark of this head). */
+export type WarmFacts = { head: string | null; attempted: boolean; open: number; active: number; newestClaimedAt: string | null; forcedTask: number | null; lockChanged: boolean };
+/** Whether `head`'s Cargo.lock files differ from those of the repo's last published warm version. */
+export type WarmLockMark = { head: string; changed: boolean };
 /** A warm build to queue: the plan is the producer's (it depends on the writer environment), `version` and `rev` are the AutoCraft version and producer revision it is queued under. */
 export type WarmQueueRow = { repo: string; head: string; image: string; plan: TaskStep[]; version: string; rev: number; force: boolean; jobId: number | null };
 export type StoredCaches = { version: 1; readAt: number | null; nodes: unknown[]; placement: unknown; placementNote: string | null; mirror: { allowlist: string[] | null; error: string | null; readAt: number } | null };

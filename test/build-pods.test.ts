@@ -15,7 +15,7 @@ import { launcherPass, LauncherState, MAX_RESTARTS } from "../src/build/launcher
 import { computeChecks } from "../src/health-checks.ts";
 import { BUILD_CLASSES, DEFAULT_SETTINGS, groupsOf, PENDING_LIMIT_MS, PREFER_WORKERS, preferWorkers, kubeCapabilities, parseSettings, quantity, stepPod, type Prepared } from "../src/build/pods.ts";
 import { claim, createTask, getTask } from "../src/build/tasks.ts";
-import { queueWarm, WARM_PRODUCER_REV } from "../src/build/warm-queue.ts";
+import { changeWarmRepos, queueWarm, WARM_PRODUCER_REV, warmPass } from "../src/build/warm-queue.ts";
 import { createWorkspace } from "../src/build/workspaces.ts";
 import { warmPlan } from "../src/worker/rust.ts";
 import { startWorkerServer } from "../src/build/worker-api.ts";
@@ -504,6 +504,27 @@ test("a step pod short of CPU on its volume's node, with no restarts left, runs 
   assert.match(log, /smaller CPU request/);
 });
 
+test("a pinned step pod's wait for room does not use the task's deadline; a wait as long as the deadline ends the task", async () => {
+  const id = await simple();
+  await pass();
+  kube.end(kube.only(id));
+  await pass();
+  kube.end(kube.only(id), { source: { exitCode: 0, message: SOURCE_OK } });
+  await pass();
+  // Its earlier stages ran for 2 hours.
+  await db.run(db.k.updateTable("build_pod_runs").set({ restarts: MAX_RESTARTS, started_at: new Date(clock - 2 * 3600_000).toISOString() }).where("task_id", "=", id));
+  const step = kube.only(id);
+  step.status = structuredClone(SHORT_MEMORY);
+  await pass();
+  clock += 90 * 60_000;
+  await pass();
+  assert.equal((await queued(id)).state, "running", "past the deadline from its start, but most of that time it waited for room");
+  assert.equal(kube.only(id).metadata.name, step.metadata.name);
+  clock += 2 * 3600_000;
+  await pass();
+  assert.equal((await queued(id)).state, "failed");
+});
+
 test("with a compile cache, offline build steps read it at the CI runners' paths; fetch and bare steps never reach it", () => {
   const s = { ...DEFAULT_SETTINGS, sccacheUrl: "http://cache.test:8080" };
   const plan = [
@@ -708,6 +729,34 @@ test("a warm writer takes only warm builds, at the newest default-branch head; n
   assert.equal(got[0]!.plan[0]!.network, "mirror", "with a crate mirror the environment fetches through it");
   await d.run(d.k.updateTable("build_tasks").set({ state: "queued", env_id: null }).where("id", "=", warm));
   assert.deepEqual((await claim(d, "pods", 4)).tasks.map((t) => t.id), [pr], "a plain environment never takes a warm build");
+  await d.close();
+});
+
+test("an added repo's warm build is taken with its switch off; within the interval only a head whose Cargo.lock changed is", async () => {
+  const d = await connectDb(":memory:");
+  await d.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 0)");
+  await putRepos(d, { name: "app", visibility: "public" });
+  await createEnv(d, { id: "warm", label: "Warm", kind: "kubernetes", slots: 4, settings: WARM }, "op");
+  await kubeReport(d, "warm", kubeCapabilities(WARM), 4, undefined, true);
+  await changeWarmRepos(d, "add", "app", "op");
+  const head = async (sha: string, at: string) => await d.run(d.k.insertInto("main_ci").values({
+    repo: "app", head_sha: sha, branch: "main", state: "green", failing: "[]", checks: "[]", committed_at: at, headline: null, first_seen_at: at, state_changed_at: at, updated_at: at,
+  }));
+  const [a, b, c] = ["a", "b", "c"].map((x) => x.repeat(40));
+  const lockOf: Record<string, string> = { [a]: "1", [b]: "1", [c]: "2" };
+  const compare = async (_repo: string, from: string | null, to: string) => lockOf[from ?? ""] !== lockOf[to];
+  await head(a, "2026-01-01T00:00:00Z");
+  assert.equal(await warmPass(d, { compare }), 1);
+  const first = (await claim(d, "warm", 4)).tasks;
+  assert.deepEqual(first.map((t) => t.headSha), [a], "a switched-off repo's warm build is taken");
+  await d.run(d.k.updateTable("build_tasks").set({ state: "done" }).where("id", "=", first[0]!.id));
+
+  await head(b, "2026-01-01T01:00:00Z");
+  assert.equal(await warmPass(d, { compare }), 1);
+  assert.deepEqual((await claim(d, "warm", 4)).tasks, [], "the same Cargo.lock waits for the interval");
+  await head(c, "2026-01-01T02:00:00Z");
+  await warmPass(d, { compare });
+  assert.deepEqual((await claim(d, "warm", 4)).tasks.map((t) => t.headSha), [c], "a changed Cargo.lock skips it");
   await d.close();
 });
 

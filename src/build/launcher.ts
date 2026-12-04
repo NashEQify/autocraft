@@ -12,7 +12,8 @@
 // task pod only prefers the node picked for it, the scheduler has the final say and the run follows its pod; and while
 // one of our pods is Unschedulable, nothing new is claimed. A pod the cluster takes away (preemption, eviction) runs again on the
 // same volume without using one of the task's attempts. A later stage's pod that its volume's node has no room for starts
-// the task again from its first stage on a new volume, also without using an attempt (restart).
+// the task again from its first stage on a new volume, also without using an attempt (restart). The task's deadline does not
+// count time its pods waited, unscheduled, for room on a node; once such waits add up to the deadline, the task fails.
 //
 // Volumes (src/build/volumes.ts): a pod that waits on its volume (its claim waits on the volume provisioner, or the scheduler
 // could not bind its volumes) waits for the cluster's storage, not for room: it is never lost, shrunk, restarted or placed
@@ -420,7 +421,11 @@ function reported(message: string | undefined): string {
   return clean(message);
 }
 const runMs = (term: { startedAt?: string; finishedAt?: string }): number => Math.max(0, Date.parse(term.finishedAt ?? "") - Date.parse(term.startedAt ?? "")) || 0;
-const overdue = (c: EnvCtx, run: Run): boolean => c.now() > Date.parse(run.started_at) + c.s.deadlineSec * 1000 + DEADLINE_MARGIN_MS;
+/** Time the run's pods waited, unscheduled, for room on a node (trackWait): the task's deadline does not count it. */
+const waitedMs = (run: Run, now: number): number => run.waited_ms + (run.waiting_since ? Math.max(0, now - Date.parse(run.waiting_since)) : 0);
+/** Seconds of the task's deadline left: it counts from the run's start, less the time its pods waited for room. */
+const leftSec = (c: EnvCtx, run: Run): number => c.s.deadlineSec - (c.now() - Date.parse(run.started_at) - waitedMs(run, c.now())) / 1000;
+const overdue = (c: EnvCtx, run: Run): boolean => leftSec(c, run) * 1000 < -DEADLINE_MARGIN_MS;
 const overdueText = (c: EnvCtx) => `The task passed its deadline of ${c.s.deadlineSec} s and its pod did not stop`;
 
 const toRes = (r: { cpuM: number; memBytes: number }): Res => ({ cpu: r.cpuM, mem: r.memBytes });
@@ -638,7 +643,7 @@ async function createPod(c: EnvCtx, run: Run, t: TaskRow, stage: number, spec: (
   // Only the task pod's class follows the lane (later stages take the continue class), and an operator's class replaces it.
   const lane = stage === STAGE_TASK && !c.s.priorityClassName ? laneOf(t.priority, t.priority < 0 && await urgentItem(c, t)) : undefined;
   const now = c.now();
-  const left = c.s.deadlineSec - (now - Date.parse(run.started_at)) / 1000;
+  const left = leftSec(c, run);
   const name = `acb-${run.task_id}-${stage}-${randomBytes(3).toString("hex")}`;
   const ctx: PodCtx = { s: c.s, envId: c.env.id, taskId: run.task_id, stage, name, pvc: run.pvc, deadlineSec: Math.min(deadlineSec, left), memory, cpu, node: run.node, ...(run.reserved_cpu_m ? { cpuCap: run.reserved_cpu_m } : {}), ...(lane ? { lane } : {}) };
   const at = new Date(now).toISOString();
@@ -759,6 +764,21 @@ function podFailure(pod: KPod): string {
   return `The build pod failed${st?.reason ? ` (${st.reason}${st.message ? `: ${st.message}` : ""})` : ""}`.slice(0, 300);
 }
 
+/**
+ * Keeps the run's wait for room (waited_ms, waiting_since) up to date: a wait starts when its listed pod is seen Pending and
+ * unscheduled, and ends when a listed pod is not, or the run has no pod (a quota wait counts against the deadline: the quota is
+ * the build budget). A pod waiting on its volume is not waiting for room (its run goes back to the queue at the deadline).
+ */
+async function trackWait(c: EnvCtx, run: Run, listed: KPod | undefined, onVolume: boolean, now: number): Promise<void> {
+  const waiting = !!listed && !onVolume && listed.status?.phase === "Pending" && !!listed.status.conditions?.some((x) => x.type === "PodScheduled" && x.status === "False");
+  let patch: PodRunPatch | null = null;
+  if (waiting && !run.waiting_since) patch = { waiting_since: new Date(now).toISOString() };
+  else if (run.waiting_since && (listed ? !waiting : !run.pod)) patch = { waited_ms: waitedMs(run, now), waiting_since: null };
+  if (!patch) return;
+  await patchRun(c.d.db, run.task_id, patch);
+  Object.assign(run, patch);
+}
+
 async function advance(c: EnvCtx, run: Run): Promise<void> {
   const { db } = c.d;
   const now = c.now();
@@ -766,6 +786,9 @@ async function advance(c: EnvCtx, run: Run): Promise<void> {
   if (!t || t.env_id !== c.env.id || (t.state !== "claimed" && t.state !== "running")) return removeRun(c, run);
   const listed = run.pod ? c.pods.find((p) => p.metadata.name === run.pod) : undefined;
   const onVolume = !!listed && waitsOnVolume(listed, c.pvcs.find((v) => v.metadata.name === run.pvc));
+  await trackWait(c, run, listed, onVolume, now);
+  // Waiting for room does not use the deadline, but it is bounded: a run that waited as long as its deadline ends as below.
+  if (waitedMs(run, now) > c.s.deadlineSec * 1000) return finish(c, run, run.failed ?? `the task waited ${minutes(waitedMs(run, now))} for room on a node for its build pods`);
   if (overdue(c, run)) {
     // Its time went waiting on the cluster's storage: queued again without using an attempt (it waits for the layer).
     if (onVolume) return giveBack(c, run, "its build pod waited on its volume until the task's deadline");
@@ -1102,7 +1125,7 @@ async function createStage(c: EnvCtx, run: Run, t: TaskRow, stage: number): Prom
   const { db } = c.d;
   const plan = json<TaskStep[]>(t.plan, []);
   const groups = groupsOf(plan);
-  const left = c.s.deadlineSec - (c.now() - Date.parse(run.started_at)) / 1000;
+  const left = leftSec(c, run);
   if (left < 60) return finish(c, run, run.failed ?? `the task passed its deadline of ${c.s.deadlineSec} s`);
   let spec: (ctx: PodCtx) => object;
   let deadline: number | undefined;
