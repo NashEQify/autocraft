@@ -37,6 +37,7 @@ no-floating-promises.test.ts
 no-package-imports.test.ts
 no-raw-sql.test.ts
 old-links.test.ts
+pasted-prs.test.ts
 pg-schema.test.ts
 prepush.test.ts
 prompt-harness.test.ts
