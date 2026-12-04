@@ -10,6 +10,10 @@ import { ciStepEnv, LAYOUT_SH, workspaceEnvHash, type WorkspacePrepared } from "
 import { isNodeToolchain, nodeFetchScript, nodeWorkspaceEnv, WORKSPACE_PNPM_DIRS } from "../worker/node.ts";
 
 export const WORKSPACE_APP = "autocraft-workspace";
+/** The PriorityClass of workspace pods: above every build pod's, never preempting, so a session's pod waits for room. */
+export const WORKSPACE_CLASS = "craft-workspace-v2";
+/** The PriorityClass of the short-lived pods a session starts for one command (build, moved build and fetch pods): just below workspaces. */
+export const SESSION_BUILD_CLASS = "craft-session-build";
 export const WS_CONTAINER = "workspace";
 const COPY_CONTAINER = "ws-helper";
 const LAYOUT_CONTAINER = "ws-layout";
@@ -156,7 +160,7 @@ export function workspacePodSpec(c: WorkspacePodCtx) {
     spec: {
       restartPolicy: "Never", automountServiceAccountToken: false, enableServiceLinks: false,
       activeDeadlineSeconds: Math.max(300, Math.round(c.limits.deadlineSec)), terminationGracePeriodSeconds: 10,
-      priorityClassName: "craft-workspace-shared",
+      priorityClassName: WORKSPACE_CLASS,
       nodeSelector: { "kubernetes.io/arch": s.arch === "aarch64" ? "arm64" : "amd64" },
       ...(s.runtimeClassName ? { runtimeClassName: s.runtimeClassName } : {}),
       securityContext: podSecurity,
@@ -301,7 +305,7 @@ export function workspaceFetchPodSpec(c: FetchPodCtx) {
     spec: {
       restartPolicy: "Never", automountServiceAccountToken: false, enableServiceLinks: false,
       activeDeadlineSeconds: FETCH_DEADLINE_SEC, terminationGracePeriodSeconds: 5,
-      priorityClassName: "craft-workspace-shared",
+      priorityClassName: SESSION_BUILD_CLASS,
       nodeSelector: { "kubernetes.io/arch": s.arch === "aarch64" ? "arm64" : "amd64" },
       affinity: preferWorkers(),
       ...(s.runtimeClassName ? { runtimeClassName: s.runtimeClassName } : {}),
@@ -384,8 +388,8 @@ export type BuildPodCtx = {
 
 /**
  * A short-lived pod on the workspace's volume that runs one heavy shell command of its session (src/build/workspace-build.ts):
- * the workspace pod's mounts, working directory, env, uid, network class (none) and priority, no credentials and no service
- * account token, with a CPU and memory request of its own (the repository's build size), so the workspace keeps its idle
+ * the workspace pod's mounts, working directory, env, uid and network class (none), SESSION_BUILD_CLASS, no credentials and no
+ * service account token, with a CPU and memory request of its own (the repository's build size), so the workspace keeps its idle
  * size. The volume is local-path, so the scheduler puts it on the workspace's node, beside its pod. The command's call
  * files are on the volume, where the workspace pod's helper reads its status and output as for a command of its own.
  * CARGO_BUILD_JOBS and the test threads follow the request, unless the workspace's env sets them (a repository's CI that
@@ -404,7 +408,7 @@ export function workspaceBuildPodSpec(c: BuildPodCtx) {
     spec: {
       restartPolicy: "Never", automountServiceAccountToken: false, enableServiceLinks: false,
       activeDeadlineSeconds: c.limitSec + BUILD_DEADLINE_ROOM_SEC, terminationGracePeriodSeconds: 10,
-      priorityClassName: "craft-workspace-shared",
+      priorityClassName: SESSION_BUILD_CLASS,
       nodeSelector: { "kubernetes.io/arch": s.arch === "aarch64" ? "arm64" : "amd64" },
       affinity: preferWorkers(),
       ...(s.runtimeClassName ? { runtimeClassName: s.runtimeClassName } : {}),
@@ -489,7 +493,7 @@ export function movedBuildPodSpec(c: MovedBuildPodCtx) {
     spec: {
       restartPolicy: "Never", automountServiceAccountToken: false, enableServiceLinks: false,
       activeDeadlineSeconds: c.limitSec + BUILD_DEADLINE_ROOM_SEC + MOVED_DEADLINE_ROOM_SEC, terminationGracePeriodSeconds: 10,
-      priorityClassName: "craft-workspace-shared",
+      priorityClassName: SESSION_BUILD_CLASS,
       nodeSelector: { "kubernetes.io/arch": s.arch === "aarch64" ? "arm64" : "amd64" },
       affinity: { nodeAffinity: { requiredDuringSchedulingIgnoredDuringExecution: { nodeSelectorTerms: [{ matchExpressions: [{ key: "kubernetes.io/hostname", operator: "In", values: [use.node] }] }] } } },
       ...(s.runtimeClassName ? { runtimeClassName: s.runtimeClassName } : {}),

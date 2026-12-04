@@ -41,12 +41,13 @@ import { MirrorAllowlistWriter } from "./mirror-sources.ts";
 import {
   APP_LABEL, ARCH_LABEL, DISK_CONTAINER, MIRROR_WAIT_CONTAINER, POSTGRES_CONTAINER, POSTGRES_WAIT_CONTAINER, envSelector, FIRST_GROUP, groupsOf, CREATE_TRIES, kubeCapabilities, LIST_GRACE_MS, PACKAGES_CONTAINER, parsePrepared, PENDING_LIMIT_MS, PENDING_WARN_MS, PULL_LIMIT_MS,
   ciCheckout, PULL_REASONS, pvcSpec, stepMemory, warmEnvHash, quantity, sourcePod, STAGE_SOURCE, STAGE_TASK, stepCap, stepContainer, stepCpuMs, stepPod, STUCK_MS, taskLimits, taskPod, taskRequest, toolchainImage, uploadPod, uploadStage,
-  stepPeak, WARM_GC_CONTAINER, WARM_PUBLISH_CONTAINER, WARM_RESTORE_CONTAINER, type Group, type KubeSettings, type PodCtx, planCpu, shrunkCpu, stepCpuOf, type StepCpu, type Prepared, type StepMemory, type WarmPod, warmCopyMemory, warmMemory,
+  stepPeak, WARM_GC_CONTAINER, WARM_PUBLISH_CONTAINER, WARM_RESTORE_CONTAINER, type Group, type KubeSettings, BUILD_CLASS_FLOOR, laneOf, type PodCtx, planCpu, shrunkCpu, stepCpuOf, type StepCpu, type Prepared, type StepMemory, type WarmPod, warmCopyMemory, warmMemory,
 } from "./pods.ts";
 import { autocraftVersion, recordTrimmedPublish, recordWarmBytes, releaseGc, takeGc, WARM_PRODUCER_REV, warmBytes } from "./warm-queue.ts";
 import { workspacePass, WorkspaceState } from "./workspace-launch.ts";
 import { claimConfigKeys } from "./choose.ts";
 import { readConfig } from "../data/control/index.ts";
+import { claimLevels, URGENT_TIER, weightTier } from "../remote/level.ts";
 import { appendLog, finishTask, loseTask, pickTasks, satisfies, type ClaimFit, MAX_CHUNK_BYTES, MAX_LOG_BYTES, WARM_STEP, warmKeyOf } from "./tasks.ts";
 import { WARM_TOOLCHAINS, appendTaskLogs, claimRun, failQueuedTasks, loadClaimInputs, loadEnvPass, loadEnvTasks, loadTasks, reportKubeEnv, releaseClaims, removePodRuns, savePodRuns, saveWarmReflink, touchTasks } from "../data/build/index.ts";
 import type { ClaimInputs, EnvRecord, PodRun, PodRunPatch } from "../data/build/index.ts";
@@ -78,7 +79,7 @@ export const STUCK_STAGE_MS = 5 * 60_000;
 export const MAX_RESTARTS = 3;
 
 type Run = PodRun;
-type TaskRow = { id: number; step: string; state: string; env_id: string | null; repo: string; plan: string; requires: string; log_bytes: number; warm_key: string | null };
+type TaskRow = { id: number; step: string; state: string; env_id: string | null; repo: string; number: number | null; priority: number; plan: string; requires: string; log_bytes: number; warm_key: string | null };
 type EnvRow = { id: string; enabled: boolean; slots: number; settings: unknown; health: EnvRecord["health"] };
 type Kept = Prepared & { image: string };
 
@@ -386,7 +387,7 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
 
 const taskOf = async (db: Db, id: number): Promise<TaskRow | undefined> => {
   const t = (await loadTasks(db, [id])).get(id);
-  return t && { id: t.id, step: t.step, state: t.state, env_id: t.envId, repo: t.repo, plan: JSON.stringify(t.plan), requires: JSON.stringify(t.requires), log_bytes: t.logBytes, warm_key: t.warmKey };
+  return t && { id: t.id, step: t.step, state: t.state, env_id: t.envId, repo: t.repo, number: t.number, priority: t.priority, plan: JSON.stringify(t.plan), requires: JSON.stringify(t.requires), log_bytes: t.logBytes, warm_key: t.warmKey };
 };
 /** Patches the pod run of a task. */
 const patchRun = async (db: Db, taskId: number, patch: PodRunPatch): Promise<void> => void await savePodRuns(db, [{ taskId, patch }]);
@@ -491,7 +492,7 @@ async function readView(c: EnvCtx): Promise<CapView> {
     // The build namespace's other pods (workspaces at their current, possibly raised, requests) come off their nodes' room;
     // build pods are counted by their runs' reservations. Pods in other namespaces are not readable: the scheduler places
     // a task pod (pods.ts taskPod: a preferred node), so a node full of those still takes no task.
-    const cap = computeCapacity({ nodes, pods, quota, reservations, settings: { archLabel, nodeReserve: reserve, buildPriority: 0 } });
+    const cap = computeCapacity({ nodes, pods, quota, reservations, settings: { archLabel, nodeReserve: reserve, buildPriority: BUILD_CLASS_FLOOR } });
     // The bound counts every node of the arch, Ready or not, cordoned or not: one that comes back may take the task.
     const arch = nodes.filter((n) => n.arch === archLabel);
     const room = arch.map((n) => ({ cpu: n.allocatable.cpu - reserve.cpu, mem: n.allocatable.mem - reserve.mem }));
@@ -603,7 +604,7 @@ async function start(c: EnvCtx, run: Run, taskId: number, key: string, view: Cap
     const t = (await taskOf(db, taskId))!;
     await place(c, run, t, c.cluster ? view : null);
     await c.api!.createPvc(c.s.namespace, pvcSpec(c.s, c.env.id, taskId, pvc));
-    await createPod(c, run, STAGE_TASK, (ctx) => taskPod(ctx, runImage(c, run), key));
+    await createPod(c, run, t, STAGE_TASK, (ctx) => taskPod(ctx, runImage(c, run), key));
     c.d.log(`pod launcher: task ${taskId} started on ${c.env.id}${run.node ? ` (prefers node ${run.node})` : ""}`);
     return null;
   } catch (e) {
@@ -616,12 +617,30 @@ async function start(c: EnvCtx, run: Run, taskId: number, key: string, view: Cap
   }
 }
 
+/**
+ * Whether the task's item is started work of urgent weight, which puts a task below the merge path's priority on the merge
+ * lane (pods.ts laneOf). Read when its task pod is made, so a weight set while the task waited counts. A failed read counts as
+ * not urgent: the pod starts in its priority's class rather than not at all.
+ */
+async function urgentItem(c: EnvCtx, t: TaskRow): Promise<boolean> {
+  if (t.number === null) return false;
+  try {
+    const level = (await claimLevels(c.d.db, [{ repo: t.repo, number: t.number }])).get(`${t.repo}#${t.number}`);
+    return level !== undefined && weightTier(level) === URGENT_TIER;
+  } catch (e) {
+    c.d.log(`pod launcher: task ${t.id}: could not read its item's weight (${(e as Error).message}); its pod takes its priority's class`);
+    return false;
+  }
+}
+
 /** Records the stage's pod on the run, then creates it on the run's node; throws when the create fails. */
-async function createPod(c: EnvCtx, run: Run, stage: number, spec: (ctx: PodCtx) => object, deadlineSec = APP_POD_SEC, memory?: StepMemory, cpu?: StepCpu): Promise<void> {
+async function createPod(c: EnvCtx, run: Run, t: TaskRow, stage: number, spec: (ctx: PodCtx) => object, deadlineSec = APP_POD_SEC, memory?: StepMemory, cpu?: StepCpu): Promise<void> {
+  // Only the task pod's class follows the lane (later stages take the continue class), and an operator's class replaces it.
+  const lane = stage === STAGE_TASK && !c.s.priorityClassName ? laneOf(t.priority, t.priority < 0 && await urgentItem(c, t)) : undefined;
   const now = c.now();
   const left = c.s.deadlineSec - (now - Date.parse(run.started_at)) / 1000;
   const name = `acb-${run.task_id}-${stage}-${randomBytes(3).toString("hex")}`;
-  const ctx: PodCtx = { s: c.s, envId: c.env.id, taskId: run.task_id, stage, name, pvc: run.pvc, deadlineSec: Math.min(deadlineSec, left), memory, cpu, node: run.node, ...(run.reserved_cpu_m ? { cpuCap: run.reserved_cpu_m } : {}) };
+  const ctx: PodCtx = { s: c.s, envId: c.env.id, taskId: run.task_id, stage, name, pvc: run.pvc, deadlineSec: Math.min(deadlineSec, left), memory, cpu, node: run.node, ...(run.reserved_cpu_m ? { cpuCap: run.reserved_cpu_m } : {}), ...(lane ? { lane } : {}) };
   const at = new Date(now).toISOString();
   await patchRun(c.d.db, run.task_id, { stage, pod: name, pod_created_at: at });
   Object.assign(run, { stage, pod: name, pod_created_at: at });
@@ -1152,7 +1171,7 @@ async function createStage(c: EnvCtx, run: Run, t: TaskRow, stage: number): Prom
     spec = (ctx) => uploadPod(ctx, runImage(c, run), key, run.ran);
   } else return lose(c, run, `The build pod run is at an unknown stage ${stage}`);
   try {
-    await createPod(c, run, stage, spec, deadline, memory, cpu);
+    await createPod(c, run, t, stage, spec, deadline, memory, cpu);
     c.state.quotaWait.delete(run.task_id);
     await patchRun(db, run.task_id, { create_tries: 0, failing_since: null, retry_at: null });
   } catch (e) {
