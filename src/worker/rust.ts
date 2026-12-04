@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { TaskStep } from "./types.ts";
 import { WORKSPACE_BUILD_TARGETS, WORKSPACE_TEST_TARGETS } from "./rust-targets.ts";
 import type { TaskStep as PlanStep } from "../../web/src/api/types.ts";
+import { CLIPPY_COMMAND } from "../task/lint/index.ts";
 
 export type RustPlanOptions = {
   /** Cargo arguments shared by build and test, e.g. ["--workspace"] or ["-p", "app"]. */
@@ -79,10 +80,17 @@ export const WARM_BUILD_SCRIPT = [
   `exec cargo build --locked ${WORKSPACE_BUILD_TARGETS.join(" ")}`,
 ].join("\n");
 
-/** The plan of a warm producer task: fetch the dependencies (through the crate mirror when the environment has one), then build. */
+/**
+ * The plan of a warm producer task: fetch the dependencies (through the crate mirror when the environment has one), build,
+ * then run the lint task's exact clippy invocation (CLIPPY_COMMAND) in the same pod and target, so the published target holds
+ * clippy's check units and a warm start's first clippy rebuilds only what changed. Its output is thrown away and it ends in
+ * `true`: a clippy finding or failure on the default branch must not fail the warm build. CLIPPY_COMMAND is read only here,
+ * not at the top level: the lint module imports this one.
+ */
 export function warmPlan(o: { mirror: boolean }): PlanStep[] {
   return [
     { name: "fetch deps", cmd: ["sh", "-c", FETCH_SCRIPT], network: o.mirror ? "mirror" : "fetch", timeoutSec: 900 },
     { name: "warm build", cmd: ["sh", "-c", WARM_BUILD_SCRIPT], network: "none", timeoutSec: 7200 },
+    { name: "warm clippy", cmd: ["sh", "-c", `${CLIPPY_COMMAND} > /dev/null 2>&1; true`], network: "none", timeoutSec: 3600 },
   ];
 }
