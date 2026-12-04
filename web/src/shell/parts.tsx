@@ -198,7 +198,7 @@ export function MainCiDots() {
     <Link to="/main-ci" className="flex shrink-0 items-center gap-1.5 px-1 text-xs text-ink/60 hover:text-ink" aria-label="Main CI" title="Main CI">
       <HeartbeatIcon className="text-sm" />
       {shown.map((s) => (
-        <span key={s} className="flex items-center gap-0.5" title={`${MAIN_CI_LABEL[s]}: ${summary[s]}`}>
+        <span key={s} className="flex items-center gap-0.5" title={`${t(MAIN_CI_LABEL[s])}: ${summary[s]}`}>
           <span className={cn("size-1.5 rounded-full", MAIN_CI_DOT[s])} />
           <span className="num font-medium text-ink">{summary[s]}</span>
         </span>

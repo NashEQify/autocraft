@@ -2,6 +2,7 @@
 import { ArrowSquareOutIcon } from "@phosphor-icons/react";
 import { Link } from "react-router-dom";
 import { useQuery } from "../../api/client";
+import { t } from "../../../../src/i18n/index.ts";
 import type { MainCiRepo, MainCiState } from "../../api/types";
 import type { ViewProps } from "../../registry/types";
 import { MainCiBadge, MAIN_CI_LABEL } from "../../ui/atoms/MainCiBadge";
@@ -59,7 +60,7 @@ function StateCell({ r }: { r: MainCiRepo }) {
   return (
     <span className="inline-flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
       <MainCiBadge state={r.state} />
-      {r.headState !== r.state && <span className="text-xs text-ink/60">{r.headState === "superseded" ? "newest head superseded" : "newest head checking"}</span>}
+      {r.headState !== r.state && <span className="text-xs text-ink/60">{r.headState === "superseded" ? t("newest head superseded") : "newest head checking"}</span>}
     </span>
   );
 }
@@ -181,7 +182,7 @@ export function MainCiView(_: ViewProps) {
         </Chip>
         {STATES.filter((s) => count(s) > 0 || s === stateFilter).map((s) => (
           <Chip key={s} active={stateFilter === s} count={count(s)} onClick={() => update({ state: stateFilter === s ? null : s })}>
-            {MAIN_CI_LABEL[s]}
+            {t(MAIN_CI_LABEL[s])}
           </Chip>
         ))}
         {repoFilter && (

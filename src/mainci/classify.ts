@@ -13,9 +13,11 @@ export const TURN = /main CI turn/i;
 
 /**
  * red: a gate check failed (a repo without gate-named checks: any failed check the optional list does not match).
- * superseded: the main CI turn check passed and every gate check was skipped: a newer tip of the branch superseded the run, which
- * tested nothing (runs without a turn check, from before it existed, keep their result).
- * running: something is pending and nothing blocks. optional: only non-blocking checks failed.
+ * running: something is pending and nothing blocks.
+ * superseded: nothing is pending, the main CI turn check passed and every gate check was skipped: a newer tip of the branch
+ * superseded the run, which tested nothing (runs without a turn check, from before it existed, keep their result). It wins over
+ * optional: a non-gate check that failed in such a run does not show on the head.
+ * optional: only non-blocking checks failed.
  * green: every check passed or was skipped. none: no checks. `expected`: checks the head will get (AutoCraft CI in a repo whose CI
  * AutoCraft runs); one not posted yet counts as pending, so the head is running, never none or green, until it reports.
  */
@@ -27,9 +29,9 @@ export function classify(given: MainCheck[], optional: string[] = [], expected: 
   const isOptional = optionalMatcher(optional);
   const blocking = hasGate ? failed.filter((c) => GATE.test(c.name)) : failed.filter((c) => !isOptional(c.name));
   if (blocking.length) return "red";
+  if (checks.some((c) => c.state === "pending")) return "running";
   const gates = checks.filter((c) => GATE.test(c.name));
   if (gates.length && gates.every((c) => c.state === "skipped") && checks.some((c) => TURN.test(c.name) && c.state === "success")) return "superseded";
-  if (checks.some((c) => c.state === "pending")) return "running";
   return failed.length ? "optional" : "green";
 }
 

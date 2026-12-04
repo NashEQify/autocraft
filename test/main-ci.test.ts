@@ -39,6 +39,8 @@ test("classify: a run whose turn passed and whose gate legs were all skipped is 
   assert.equal(classify([c("ci / main CI turn", "success"), ...legs("success")]), "green", "the gate legs ran");
   assert.equal(classify([c("ci / main CI turn", "success"), c("ci / gate (ubuntu-24.04)", "success"), c("ci / gate (windows-2025)", "pending")]), "running");
   assert.equal(classify([c("ci / main CI turn", "success"), c("ci / gate (ubuntu-24.04)", "failure"), c("ci / gate (windows-2025)", "skipped")]), "red");
+  assert.equal(classify([c("ci / main CI turn", "success"), ...legs("skipped")], [], ["AutoCraft CI"]), "running", "an expected check that has not reported keeps the head running");
+  assert.equal(classify([c("ci / main CI turn", "success"), ...legs("skipped"), c("lint", "failure")]), "superseded", "a failed non-gate check does not show on a run that tested nothing");
 });
 
 test("prNumberOf reads merge commits and squash titles", () => {

@@ -403,7 +403,7 @@ export async function noNewFailures(db: Db, repo: string, at: { head: string; ba
   /** Whether the default branch's head `sha` stopped the entry's check at its step; true for an entry of any other check. */
   const sameStop = async (sha: string, stop: Stop | undefined): Promise<boolean> => {
     if (!stop) return true;
-    const m = await (stored.get(sha) ?? stored.set(sha, loadMainFailures(db, repo, sha)).get(sha)!);
+    const m = await (stored.get(sha) ?? stored.set(sha, testedHeadAt(db, repo, sha).then((h) => loadMainFailures(db, repo, h?.head_sha ?? sha))).get(sha)!);
     return m?.state === "read" && m.keys[stop.check]?.stoppedAt === stop.step;
   };
   let unread = false, outside = false;

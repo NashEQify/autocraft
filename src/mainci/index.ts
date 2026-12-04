@@ -207,9 +207,9 @@ async function show(args: string[]): Promise<void> {
     else throw new Error(`unknown argument ${args[i]}\nusage: main-ci [--repo R]`);
   }
   const rows = (await mainCiRepos(await openDb())).filter((r) => !only || r.repo === only);
-  console.log(`${"repo".padEnd(28)} ${"state".padEnd(12)} ${"head".padEnd(9)} ${"red since".padEnd(21)} failing`);
+  console.log(`${"repo".padEnd(28)} ${"state".padEnd(14)} ${"head".padEnd(9)} ${"red since".padEnd(21)} failing`);
   for (const r of rows) {
-    console.log(`${r.repo.padEnd(28)} ${(r.state === r.headState ? r.state : `${r.state}/${r.headState}`).padEnd(12)} ${r.headSha.slice(0, 8).padEnd(9)} ${(r.redSince ?? "-").padEnd(21)} ${r.failing.map((f) => f.name).join(", ") || "-"}${r.culprit ? `  culprit ${r.culprit.sha.slice(0, 8)}${r.culprit.pr ? ` #${r.culprit.pr}` : ""}` : ""}`);
+    console.log(`${r.repo.padEnd(28)} ${(r.state === r.headState ? r.state : `${r.state}/${r.headState}`).padEnd(14)} ${r.headSha.slice(0, 8).padEnd(9)} ${(r.redSince ?? "-").padEnd(21)} ${r.failing.map((f) => f.name).join(", ") || "-"}${r.culprit ? `  culprit ${r.culprit.sha.slice(0, 8)}${r.culprit.pr ? ` #${r.culprit.pr}` : ""}` : ""}`);
   }
 }
 

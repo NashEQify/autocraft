@@ -116,7 +116,7 @@ export interface MainCiRepo {
   /** What AutoCraft is doing about the red head ("rerunning failed jobs", "asked an operator", "needs a fix", ...); null when nothing. */
   autocraft: string | null;
 }
-/** GET /api/main-ci: red first, then optional, running, none, green; each group by name. */
+/** GET /api/main-ci: red first, then optional, running, superseded, none, green; each group by name. */
 export interface MainCi {
   summary: MainCiSummary;
   repos: MainCiRepo[];
