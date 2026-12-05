@@ -211,6 +211,22 @@ test("one review's passes spread over the opted-in runners with room, and fall b
   // No opted-in runner has room: the pass queues for the review's own runner, on the smallest tier above its own it offers.
   const busy = passRouter(view([runner("ana", { models: { top: "claude-opus-4", mid: "claude-sonnet-4" }, slots: 1, leased: 1 }), runner("cy")], { cy: { manualOnly: true } }), review, row(1, auto), "ana");
   assert.deepEqual(busy("small"), { login: "ana", tier: "mid" });
+
+  // The review's own runner that cannot take calls gets no pass: none is queued for a runner that would give it back.
+  const cy = runner("cy");
+  const cannot: [Partial<RunnerRow>, string][] = [
+    [{ loginRenewsAt: NOW + 10 * 60_000 }, "its login renews"],
+    [{ readiness: "login-refresh", until: new Date(NOW + 10 * 60_000).toISOString() }, "login-refresh"],
+    [{ readiness: "quota-held", until: new Date(NOW + 10 * 60_000).toISOString() }, "quota-held"],
+    [{ reportedAt: NOW - 60 * 60_000 }, "offline"],
+  ];
+  for (const [o, why] of cannot) {
+    const route = passRouter(view([runner("ana", o), cy], { cy: { manualOnly: true } }), review, row(1, auto), "ana");
+    assert.equal(route("top"), null, why);
+  }
+  // A full own runner still takes it: a slot frees in time.
+  const full = passRouter(view([runner("ana", { slots: 2, leased: 1 }), cy], { cy: { manualOnly: true } }), review, row(1, auto), "ana");
+  assert.deepEqual(full("top"), { login: "ana", tier: "top" });
 });
 
 // ---- the routing invariant over generated worlds -----------------------------------------------------------------------------
