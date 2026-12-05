@@ -115,52 +115,66 @@ async function someoneWaits(db: Db): Promise<void> {
   throw new Error("no session waits for a lock");
 }
 
-for (const mode of ["lock", "serializable"] as const) {
-  test(`pg_write_mode ${mode}: a claim waits for the old holder's write under way, and the old holder's write that waits for a claim is refused`, { skip: needsPg, timeout: 60_000 }, async () => {
-    await withApp(async (db) => {
-      await db.prepare("INSERT INTO settings (key, value) VALUES ('pg_write_mode', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(mode);
-      forgetDomainSetting();
-      try {
-        // The old holder's write holds while the claim comes: the claim commits after it, so the write is not lost.
-        const a = await claimed(db, "pod-a:1");
-        await takeBack(db, a.id);
-        let release!: () => void;
-        const held = new Promise<void>((r) => { release = r; });
-        const write = a.scope.run(() => db.write(async () => {
-          await db.prepare("INSERT INTO fence_probe (job, what) VALUES (?, 'held')").run(a.id);
-          await held;
-        }));
-        await sleep(50);
-        const claim = claimJob(db, { ...RULES, repo: repoOf.get(a.id)!, id: a.id, holder: "pod-b:1" });
-        await someoneWaits(db);
-        release();
-        await write;
-        assert.notEqual(await claim, null);
-        assert.deepEqual(await probes(db, a.id), ["held"]);
+/**
+ * The kinds of write the race runs. A plain write takes the writer lock exclusive, which the claim's batch waits for as well, so
+ * there the claim's own lock is not what orders the two; a row write takes no writer lock, so the job's fence lock alone does.
+ */
+const KINDS: { name: string; opts: { rows: true } | undefined }[] = [
+  { name: "a write under the writer lock", opts: undefined },
+  { name: "a row write", opts: { rows: true } },
+];
 
-        // The claim holds while the old holder's write comes: the write waits, then reads the new claim and is refused.
-        const c = await claimed(db, "pod-a:1");
-        await takeBack(db, c.id);
-        let done!: () => void;
-        const open = new Promise<void>((r) => { done = r; });
-        let claimedNow!: () => void;
-        const inClaim = new Promise<void>((r) => { claimedNow = r; });
-        const claiming = jobsWrite(db, async () => {
-          const epoch = await claimJob(db, { ...RULES, repo: repoOf.get(c.id)!, id: c.id, holder: "pod-b:1" });
-          claimedNow();
-          await open;
-          return epoch;
-        });
-        await inClaim;
-        const late = c.scope.run(() => db.write(() => db.prepare("INSERT INTO fence_probe (job, what) VALUES (?, 'late')").run(c.id)));
-        await someoneWaits(db);
-        done();
-        assert.notEqual(await claiming, null);
-        await assert.rejects(late, isFenced, "the old holder's write after the claim is refused");
-        assert.deepEqual(await probes(db, c.id), []);
-      } finally {
+for (const mode of ["lock", "serializable"] as const) {
+  for (const kind of KINDS) {
+    test(`pg_write_mode ${mode}, ${kind.name}: a claim waits for the old holder's write under way, and the old holder's write that waits for a claim is refused`, { skip: needsPg, timeout: 60_000 }, async () => {
+      await withApp(async (db) => {
+        await db.prepare("INSERT INTO settings (key, value) VALUES ('pg_write_mode', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(mode);
         forgetDomainSetting();
-      }
+        try {
+          // The old holder's write holds while the claim comes: the claim commits after it, so the write is not lost.
+          const a = await claimed(db, "pod-a:1");
+          await takeBack(db, a.id);
+          let release!: () => void;
+          const held = new Promise<void>((r) => { release = r; });
+          let inserted!: () => void;
+          const wrote = new Promise<void>((r) => { inserted = r; });
+          const write = a.scope.run(() => db.write(async () => {
+            await db.prepare("INSERT INTO fence_probe (job, what) VALUES (?, 'held')").run(a.id);
+            inserted();
+            await held;
+          }, kind.opts));
+          await wrote;
+          const claim = claimJob(db, { ...RULES, repo: repoOf.get(a.id)!, id: a.id, holder: "pod-b:1" });
+          await someoneWaits(db);
+          release();
+          await write;
+          assert.notEqual(await claim, null);
+          assert.deepEqual(await probes(db, a.id), ["held"]);
+
+          // The claim holds while the old holder's write comes: the write waits, then reads the new claim and is refused.
+          const c = await claimed(db, "pod-a:1");
+          await takeBack(db, c.id);
+          let done!: () => void;
+          const open = new Promise<void>((r) => { done = r; });
+          let claimedNow!: () => void;
+          const inClaim = new Promise<void>((r) => { claimedNow = r; });
+          const claiming = jobsWrite(db, async () => {
+            const epoch = await claimJob(db, { ...RULES, repo: repoOf.get(c.id)!, id: c.id, holder: "pod-b:1" });
+            claimedNow();
+            await open;
+            return epoch;
+          });
+          await inClaim;
+          const late = c.scope.run(() => db.write(() => db.prepare("INSERT INTO fence_probe (job, what) VALUES (?, 'late')").run(c.id), kind.opts));
+          await someoneWaits(db);
+          done();
+          assert.notEqual(await claiming, null);
+          await assert.rejects(late, isFenced, "the old holder's write after the claim is refused");
+          assert.deepEqual(await probes(db, c.id), []);
+        } finally {
+          forgetDomainSetting();
+        }
+      });
     });
-  });
+  }
 }

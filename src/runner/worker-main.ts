@@ -6,7 +6,7 @@
 // `ended` carries the exit code the job's own process would have exited with (src/runner/exec.ts), so the runner records
 // every end the same way (endJob). `holder` and `epoch` are the lease of the runner's claim, which the job's writes are fenced
 // to (src/db/fence.ts).
-import { createWriteStream, type WriteStream } from "node:fs";
+import { appendFileSync, createWriteStream, type WriteStream } from "node:fs";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { startWorkspaceHost, toolHostMode, type WorkspaceHost } from "../build/workspace-host.ts";
 import { openDb } from "../db/open.ts";
@@ -62,6 +62,14 @@ export async function workerMain(o: { settleMs?: number } = {}): Promise<void> {
 
   const start = (m: Extract<ToWorker, { op: "start" }>): void => {
     if (jobs.has(m.id) || !db) return;
+    // The runner always sends both; one without the other is a broken hand-off, and the job does not run without its fence.
+    if ((m.holder === undefined) !== (m.epoch === undefined)) {
+      const line = `job ${m.id}: start message has only one of holder and epoch; not running the job without its fence`;
+      console.error(line);
+      try { appendFileSync(m.logPath, `${line}\n`); } catch { /* the line is on the worker's own output */ }
+      send({ k: POOL_KIND, op: "ended", id: m.id, code: 1 });
+      return;
+    }
     const log = createWriteStream(m.logPath, { flags: "a" });
     log.on("error", (e) => console.error(`job ${m.id}: log not written: ${e.message}`));
     const lease = m.holder !== undefined && m.epoch !== undefined ? { holder: m.holder, epoch: m.epoch } : null;

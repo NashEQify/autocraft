@@ -163,11 +163,16 @@ export function runJobScoped(id: number, o: { db: Db; scope: JobScope; deadlineM
  * its process group (model calls, builds) and exits with the stop's code.
  */
 export async function execJob(id: number): Promise<number> {
-  const db = await openDb();
-  // The runner's claim lease (src/runner/runner.ts spawnJob); a command-line run (src/runner/cli-job.ts) has none.
-  // The processes the job starts do not inherit it.
-  const lease = parseLeaseEnv(process.env[JOB_LEASE_ENV]);
+  // The runner's claim lease (src/runner/runner.ts spawnJob); a command-line run (src/runner/cli-job.ts) sets none. A value that
+  // is set but not a lease is a broken hand-off: the job does not run unfenced. The processes the job starts do not inherit it.
+  const leaseText = process.env[JOB_LEASE_ENV];
+  const lease = parseLeaseEnv(leaseText);
   delete process.env[JOB_LEASE_ENV];
+  if (leaseText !== undefined && !lease) {
+    console.error(`job ${id}: ${JOB_LEASE_ENV} is set but is not a lease (<epoch>:<holder>); not running the job without its fence`);
+    return 1;
+  }
+  const db = await openDb();
   const scope = new JobScope(id, (t) => void process.stdout.write(t), lease);
   const deadlineMin = Number(process.env[JOB_DEADLINE_ENV]);
   const job = runJobScoped(id, { db, scope, deadlineMin: deadlineMin > 0 ? deadlineMin : null });

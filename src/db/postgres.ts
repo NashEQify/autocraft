@@ -543,8 +543,8 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
     await setSession((text) => conn.executeQuery(raw(text)), sessionSettings, "pool connections", (l) => console.warn(l));
   };
   // Locks are taken in one order: domains, gate, writer, named, role fence, job fence, streams. A write takes the writer lock exclusive unless
-  // it names a lock or writes rows only (WriteOptions.rows); those take it only while `row_writes` is "off" (a named one only
-  // in a fenced process, where it took it before the fence lock existed). A write with domains (WriteOptions.locks) whose
+  // it names a lock or writes rows only (WriteOptions.rows); those take it only while `row_writes` is "off" (a named one also
+  // in a fenced process or a leased job, where it takes ROWS_GATE for the fence locks). A write with domains (WriteOptions.locks) whose
   // classes are all enabled (`tx.shared`) takes it shared: first its domains' locks, in their one order (src/db/domains.ts),
   // so its wait for a domain holds no writer lock and keeps no exclusive writer waiting, nor the shared requests queued
   // behind one; then the gate, the writer lock, the fence and its declared stream locks. Nothing that holds the writer lock
@@ -645,7 +645,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
   /**
    * Every statement on `conn` passes here. Outside a transaction, a write runs as a transaction of its own under the writer
    * lock, so it waits for an open write transaction as on SQLite, where a count-then-write inside db.write would otherwise
-   * race with it. Reads outside a transaction take no lock, nor do the writes of a rowWrites handle in a process without a fence.
+   * race with it. Reads outside a transaction take no lock, nor do the writes of a rowWrites handle in a process without a fence outside a leased job (inside one, a lone write takes its locks and checks the fence).
    */
   const lockWrites = (conn: K.DatabaseConnection): void => {
     const run = conn.executeQuery.bind(conn);
