@@ -21,11 +21,11 @@ export async function beginStage(db: Db, runId: number, stage: string, data: unk
     .onConflict((oc) => oc.columns(["run_id", "stage"]).doUpdateSet({ data: text, result: null, started_at: at, ended_at: null, version: SAVED_STATE_VERSION })))));
 }
 
-/** Records the result of `stage` of run `runId`. 1 statement. */
+/** Records the result of `stage` of run `runId`; its version stays, as `data` is not rewritten here. 1 statement. */
 export async function endStage(db: Db, runId: number, stage: string, result: unknown, at: string): Promise<void> {
   const q = queryDb(db);
   await retryRows(db, () => atomically(db, 1, async () => await q.run(q.k.updateTable("main.task_run_stages")
-    .set({ result: JSON.stringify(result), ended_at: at, version: SAVED_STATE_VERSION }).where("run_id", "=", runId).where("stage", "=", stage))));
+    .set({ result: JSON.stringify(result), ended_at: at }).where("run_id", "=", runId).where("stage", "=", stage))));
 }
 
 /**

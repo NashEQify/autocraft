@@ -4,7 +4,7 @@
 // calls or agent runs, which lie outside it, runs again under the writer lock (outsideJobs).
 import { appendFileSync } from "node:fs";
 import type { Db } from "../db/index.ts";
-import { clearLeases, expiredHolds, jobLeftovers, jobsBatch, jobsWrite, loadJobs, loadLaneState, loadRunning, markCancelQueued, markCancelRequested, markEnded, markEndedStatements, markResumed, releaseJobLeases, releaseLeases, removeLaneState, RUNNER_STOPPED, saveLaneState, serverNowIso, type HeldRow, type ResumeKind } from "../data/jobs/index.ts";
+import { clearLeases, expiredHolds, jobLeftovers, jobsBatch, jobsWrite, loadJobs, loadLaneState, loadRunning, markCancelQueued, markCancelRequested, markEnded, markEndedStatements, markResumed, releaseJobLeases, releaseLeases, removeLaneState, NEWER_STATE_FAILED, RUNNER_STOPPED, saveLaneState, serverNowIso, type HeldRow, type ResumeKind } from "../data/jobs/index.ts";
 import { failRunning } from "../data/inference/index.ts";
 import { clearJobReplies, withdrawJobCalls } from "../data/runners/index.ts";
 import { MAX_RESUMES } from "./resuming.ts";
@@ -112,15 +112,17 @@ export async function resumeJobs(db: Db, rows: { id: number; kind: ResumeKind }[
   const resumed = await jobsWrite(db, async () => {
     const got = await markResumed(db, rows);
     if (got.length) {
-      for (const r of got) outsideJobs(db, await failRunning(db, "The runner stopped during this call.", { jobId: r.id }));
+      // A handover is no stop: the run ended by itself, so its open agent runs say that.
+      for (const r of got) outsideJobs(db, await failRunning(db, kinds.get(r.id) === "handover" ? "The job was handed over to a newer worker during this call." : "The runner stopped during this call.", { jobId: r.id }));
       await releaseLeases(db, { jobIds: got.map((r) => r.id) });
     }
     return got;
   });
   for (const r of resumed) {
     if (!r.log_path) continue;
-    const crash = kinds.get(r.id) === "crash";
-    try { appendFileSync(r.log_path, `${now()} ${why}; the job is queued to resume after the restart (resume ${r.resumes}${crash ? `; crash resume ${r.crash_resumes} of ${MAX_RESUMES}` : ""})\n`); } catch { /* the log is gone */ }
+    const kind = kinds.get(r.id), crash = kind === "crash";
+    const next = kind === "handover" ? "the job is queued for a newer worker to go on with" : "the job is queued to resume after the restart";
+    try { appendFileSync(r.log_path, `${now()} ${why}; ${next} (resume ${r.resumes}${crash ? `; crash resume ${r.crash_resumes} of ${MAX_RESUMES}` : ""})\n`); } catch { /* the log is gone */ }
   }
   return new Set(resumed.map((r) => r.id));
 }
@@ -135,7 +137,8 @@ export async function resumeJob(db: Db, id: number, why: string, kind: ResumeKin
  * whose database connection broke (DB_LOST_EXIT), counted as a crash resume (MAX_RESUMES), so a database that stays away
  * ends it failed; its error then counts as AutoCraft's own (INFRA_ERROR), not its items'. A job whose run found saved state
  * newer than its build (NEWER_STATE_EXIT, src/runner/saved-state.ts) is handed over: back in the queue for a newer worker, counted
- * as neither a crash nor a failure. With `hold` (the lease the process ran the
+ * as neither a crash nor a failure. A handover the queue refuses (markResumed's limits) ends it failed with NEWER_STATE_FAILED, which
+ * the planner leaves out of its failure counts. With `hold` (the lease the process ran the
  * job under) nothing is recorded once another process holds the job: its lease ran out and it was taken back (a job with no lease,
  * a row from before leases, is recorded).
  */
@@ -161,6 +164,8 @@ export async function endJob(db: Db, id: number, code: number | null, signal: No
   else {
     state = "failed";
     if (stopped) error = RUNNER_STOPPED;
+    // A handover the queue refused (its resume limit, a command-line run, a deadline stop): the saved version is raised already, so the end is final; the error names why, in a text the planner leaves out of its failure counts.
+    else if (code === NEWER_STATE_EXIT) error = NEWER_STATE_FAILED;
     // Past its resume limit: the error says so in a text INFRA_ERROR matches, so it does not count against the job's items.
     else if (lost && !/database connection was lost/i.test(error ?? "")) error = `The database connection was lost${error ? `: ${error}` : "."}`;
     error ??= spawnError ?? (signal ? `The job's process ended on ${signal}.` : `The job's process exited with code ${code}.`);
