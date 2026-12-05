@@ -127,6 +127,11 @@ export type Car = {
   fixTask: number | null;
   /** The car CI fixes (car_fixes ids) it was built with, merged with their PRs' merges (build.ts). */
   carFixes: number[];
+  /**
+   * The PRs of red car `parentId` moved to the top of the train while its failure is diagnosed (failure.ts moveRed): it carries that
+   * car's triage, culprit call, reruns and first failed job. A moved car is never moved again.
+   */
+  moved: boolean;
   /** One public-safe line: why it waits, ended or failed. */
   summary: string | null;
   createdAt: string;
@@ -162,6 +167,15 @@ export type NewCar = {
   carFixes?: number[];
   buildState?: Car["buildState"];
   summary?: string | null;
+  /** Car.moved, with the diagnosis it carries over from the red car it moved. */
+  moved?: boolean;
+  fixAt?: string | null;
+  fixTask?: number | null;
+  culpritCall?: number | null;
+  ciReruns?: number;
+  ciRerunAt?: string | null;
+  firstFailedAt?: string | null;
+  failedJob?: string | null;
 };
 
 // ---- parameters and metrics -----------------------------------------------------
