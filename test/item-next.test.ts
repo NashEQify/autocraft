@@ -11,7 +11,7 @@ import { applyCommands } from "../src/commands/apply.ts";
 import { parse } from "../src/commands/parse.ts";
 import { commandsOf } from "../src/commands/request.ts";
 import { endsWithoutProgress } from "../src/data/task/index.ts";
-import type { Task, TaskKind } from "../src/task/contract.ts";
+import type { Task, TaskKind, TaskResult } from "../src/task/contract.ts";
 import type { Command } from "../src/commands/contract.ts";
 
 const NOW = "2026-11-29T10:00:00.000Z";
@@ -1017,6 +1017,35 @@ describe("next() on a pull request", () => {
     assert.ok(cancels(push(c), running.id), "no read: cancelled");
     const onlyQueued = at(r, a, { pushing: null, readOnly: [{ task: queued, claimed: false }] }, []);
     assert.ok(cancels(push(b, new Set([a]), onlyQueued), queued.id), "a queued review starts again at the new head");
+  });
+
+  test("a question or rejection from a kept review is asked at the head the PR has now, so it is not withdrawn at once", () => {
+    const [a, b] = ["a000000", "b111111"];
+    const r = row({ goal: "review", started: MIRA, acceptedHead: a });
+    const full = task("review", { id: 70, scope: "full", state: "running", headAtStart: a });
+    const delta = task("review", { id: 71, scope: "delta", state: "running", headAtStart: a, trigger: { from: "a999999" } });
+    const at = (t: Task) => pr({ row: r, live: { pushing: null, readOnly: [{ task: t, claimed: true }] }, review: { ...pr().review, headAccepted: false }, github: { ...pr().github, head: b }, ci: { ...pr().ci, head: b } });
+    const ends = (t: Task, result: TaskResult, outcome: "needs-decision" | "replied") =>
+      applyIntent(r, { item: r.item, at: NOW, kind: "run-ended", taskId: t.id, runId: 1 }, { facts: at(t), task: t, end: { end: "outcome", outcome, result } });
+    for (const [t, it] of [
+      [full, ends(full, { summary: "Is this in scope?", question: { kind: "decision", text: "Is this in scope?", recommendation: [], options: [] } }, "needs-decision")],
+      [delta, ends(delta, { summary: "Unrelated work", accepted: false }, "replied")],
+    ] as const) {
+      const ask = it.asks[0];
+      assert.ok(ask, `review ${t.id} asks`);
+      const q = { id: 4, item: r.item, kind: ask.kind, text: ask.text, recommendation: ask.recommendation, options: [], cause: ask.cause, taskId: t.id, askedAt: NOW, inbox: [], state: "open" } as Question;
+      assert.ok(causeHolds(q, at(t)), `the question of review ${t.id} holds at the head the PR is at`);
+    }
+  });
+
+  test("the history line of a kept review is added to the line of a branch that went back", () => {
+    const [a, h, p] = ["a000000", "b111111", "c222222"];
+    const r = row({ goal: "review", started: MIRA, acceptedHead: p });
+    const running = task("review", { id: 80, scope: "full", state: "running", headAtStart: a });
+    const f = pr({ row: r, live: { pushing: null, readOnly: [{ task: running, claimed: true }] }, github: { ...pr().github, head: h }, ci: { ...pr().ci, head: h } });
+    const moved = applyIntent(r, { item: r.item, at: NOW, kind: "head-moved", head: h, own: false, pusher: "lee" }, { facts: f, dropped: [p], kept: new Set([a]) });
+    assert.match(moved.line ?? "", /the branch went back/);
+    assert.match(moved.line ?? "", /review task 80 goes on/);
   });
 
   test("a mirror read after our push that still shows the head under it is the author's move: a delta review, and commands run", () => {

@@ -1746,13 +1746,21 @@ export async function droppedPushes(db: Db, row: ItemRow, head: string): Promise
 }
 
 /**
- * For someone else's push to `head`: which of the start heads `starts` of the PR's running reviews the new head holds, so those
- * reviews go on and a delta review covers the commits after them (src/item/reduce.ts). A start the read cannot place, and every
- * one when git fails, is left out: its review is cancelled as at a force-push.
+ * For someone else's push to `head`: which start heads of the PR's running reviews (not post-merge) the new head holds, so those
+ * reviews go on and a delta review covers the commits after them (src/item/reduce.ts). Git and GitHub are read, so the reducer
+ * calls this before its transaction. A start the read cannot place, and every one when git fails, is left out: its review is
+ * cancelled as at a force-push.
  */
-export async function reviewStartsUnder(row: ItemRow, starts: readonly string[], head: string): Promise<Set<string>> {
-  if (!starts.length) return new Set();
-  return await realDeps().startsUnder(row.item.repo, row.item.number, head, starts).catch(() => new Set<string>());
+export async function reviewStartsUnder(db: Db, item: ItemKey, head: string): Promise<Set<string>> {
+  const none = new Set<string>();
+  if (db.inTransaction()) return none;
+  const [rows, live] = await db.together(() => Promise.all([loadItemRows(db, [item]), liveTasksMany(db, [item])]));
+  if (rows.get(keyOf(item))?.kind !== "pr") return none;
+  const starts = [...new Set((live.get(keyOf(item)) ?? []).flatMap((t) => (
+    t.state === "running" && !t.pushes && t.kind === "review" && t.scope !== "post-merge" && t.headAtStart !== null && t.headAtStart !== head ? [t.headAtStart] : []
+  )))];
+  if (!starts.length) return none;
+  return await realDeps().startsUnder(item.repo, item.number, head, starts).catch(() => new Set<string>());
 }
 
 /** The heads of our own pushes on the way from `base` up to `top` (`top` included, `base` not), or null when `top` is not reached from `base` by them alone. */
