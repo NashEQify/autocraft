@@ -295,7 +295,12 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
     const rec = recommendationOf(raw.recommendation, repo, scope);
     // An issue review whose recommendation does not read would come back as a question nobody needs (`review and implement`
     // would stop at it); a fresh review is tried instead.
-    if (scope === "issue" && !rec && report.outcome !== "needs-decision") return failed(`an issue review gave no recommendation whose commands read${unreadCommands(raw.recommendation)}`, result);
+    if (scope === "issue" && !rec && report.outcome !== "needs-decision") {
+      const o = raw.recommendation as Record<string, unknown> | null;
+      const read = o && typeof o === "object" ? commandsFrom(o.commands ?? o.command, repo) : null;
+      if (read && issueDecision(read).length) return failed("an issue review's recommendation had no text", result);
+      return failed(`an issue review gave no recommendation whose commands read${unreadCommands(raw.recommendation)}`, result);
+    }
     const mixed = scope === "issue" && rec ? mixedIssueDecision(rec.commands) : null;
     if (mixed) return failed(`an issue review recommended both implementing and ${mixed}`, result);
     if (rec) result.recommendation = rec;
