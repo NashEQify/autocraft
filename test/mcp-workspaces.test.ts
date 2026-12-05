@@ -381,8 +381,9 @@ test("a runner restart during a build carries on with it and returns the real ex
   const build = Number(/call (\d+)/.exec(queued.text)![1]);
   await before.serve();
   const statusRunning = () => w.db.all(w.db.k.selectFrom("workspace_calls").select("id").where("parent_id", "=", build).where("tool", "=", "shell_status").where("state", "=", "running"));
-  await until("line 2's status wait", async () => (await statusRunning()).length > 0);
-  const held = (await statusRunning())[0]!.id;
+  // The row is kept from the read that found it: a second read can miss it once line 2's wait has moved on.
+  let held = 0;
+  await until("line 2's status wait", async () => { const r = await statusRunning(); if (r[0]) held = r[0].id; return r.length > 0; });
   assert.match((await call(maint, "workspace_result", { workspace: ws, call: build, wait_sec: 0 })).text, /running line 2 of 3/);
 
   // A new runner: the first one's build is still marked running, line 2's command still runs in the workspace and then exits 3.
