@@ -102,6 +102,11 @@ export const SETTINGS = {
    */
   runnerPark: reg("runner_park", "bool", false, { live: true, owner: "jobs", shown: false }, (r) => r === "1"),
   /**
+   * Whether a Claude Task Runner that can steer gets its calls in steering mode (stream-json input kept open for steer messages,
+   * src/remote/steer.ts). "1" turns it on; anything else runs every call with its prompt on stdin and nothing written later.
+   */
+  callSteering: reg("call_steering", "bool", false, { live: true, owner: "jobs" }, (r) => r === "1"),
+  /**
    * What admits a queued task job (src/runner/admission.ts): `jobs`, the job capacity's processes less the other-work share and a
    * Task Runner's room for its calls; `inflight`, the number of task runs in flight (task_admission_limit) and a cap on active
    * processes, with no room check. Read at every start pass.
