@@ -214,8 +214,8 @@ export function trainMerge(state: SimState, gh: SimGithub, o: { pass?: TrainPass
         }
         return { code: 1, stdout: "", stderr: "" };
       }
-      // The simulated trees hold no files (a name-only diff lists none), so no path history either.
-      case "rev-list": return ok("");
+      // The simulated trees hold no files (a name-only diff lists none), so no path history either: only that form is answered.
+      case "rev-list": return a[1] === "-1" && a[2]?.includes("..") && a[3] === "--" ? ok("") : miss("git rev-list");
       case "merge-tree": {
         const [x, y] = a.slice(-2) as [string, string];
         const cx = contentOf(x), cy = contentOf(y);

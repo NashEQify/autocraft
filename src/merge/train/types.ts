@@ -71,7 +71,7 @@ export type Waiting = {
 /**
  * One reason a queued PR is risky. `failed-in-car`: its head failed in a car, and no green car run of a new head cleared it since;
  * `ci-red`: its own CI is red at the head; `ci-stale`: the default branch changed files it touches after its CI's base; `fork`: a fork
- * branch AutoCraft cannot update; `review`: the model review called it a large or risky change. `text`: one public-safe line.
+ * branch AutoCraft cannot update; `review`: the newest code review at the head left changed files unread, or the newest stored review at the head has doubts it did not settle. `text`: one public-safe line.
  */
 export type AloneWhy = { kind: "failed-in-car" | "ci-red" | "ci-stale" | "fork" | "review"; text: string };
 

@@ -8,7 +8,8 @@
 // - `fork`: a fork branch AutoCraft cannot update (maintainer edits off, or a landing refusal recorded at the head);
 // - `review`: the newest code review at the head left files unread (a large change), or the newest stored review at the head named
 //   doubts it could not settle.
-// Nothing else changes: a risky car lands like any car when green, and as a car of one is ejected at once when red (failure.ts).
+// Nothing else changes: a risky car lands like any car when green, and fails like any car of one when red (failure.ts: an untraced
+// failure or a known flake is rerun first, a second failure ejects the PR).
 import { loadQueueRiskRows, type CarHistory } from "../../data/merge/index.ts";
 import { loadLanding } from "../../data/landing/index.ts";
 import { loadLatestReviews } from "../../data/review/index.ts";
@@ -63,7 +64,9 @@ export async function queueRisk(db: Db, repo: string, entries: readonly Waiting[
     if (c && c.head_oid === e.head && c.overall === "failure") why.push({ kind: "ci-red", text: `its CI is red at ${short(e.head)}` });
     const item = rows.heads.get(e.item.number);
     const refusal = landing.get(ref)?.refusal ?? null;
-    if (item?.headRepo && isFork({ repo, head_repo: item.headRepo }) && (item.maintainerCanModify === false || refusal)) {
+    // Maintainer edits as the item core reads them (facts.ts): the checks row when it is at this head, else the items row; unknown is off.
+    const mayModify = c && c.head_oid === e.head ? !!c.maintainer_can_modify : !!item?.maintainerCanModify;
+    if (isFork({ repo, head_repo: item?.headRepo ?? null }) && (!mayModify || refusal)) {
       why.push({ kind: "fork", text: refusal ? `its fork branch refused AutoCraft's update at ${short(e.head)}` : "its fork branch does not allow AutoCraft's updates" });
     }
     const task = tasks.get(ref);
@@ -86,34 +89,45 @@ export function forgetStale(): void {
 /**
  * The queue with `ci-stale` added to each PR whose files the default branch (at `mainHead`) changed after the PR's merge-base with it:
  * its CI ran without those changes. Reads the git cache, fetching the default branch and the PR heads it lacks; a PR whose read fails
- * is left as it is (logged), and the pass goes on. A red-main PR is skipped.
+ * is left as it is (logged, and not read again for the same head and default-branch head), and the pass goes on. When the git setup
+ * fails, no new read is made, and the answers already held still apply. A red-main PR is skipped.
  */
 export async function staleRisk(git: BatchGit, repo: string, branch: string, mainHead: string, queue: readonly Waiting[], log: (line: string) => void): Promise<Waiting[]> {
   const open = queue.filter((w) => w.redMain === null);
   if (!open.length) return [...queue];
-  const todo = open.filter((w) => !staleMemo.has(`${repo}#${w.item.number}@${w.head}@${mainHead}`));
+  const keyOf = (w: Waiting): string => `${repo}#${w.item.number}@${w.head}@${mainHead}`;
+  // This pass's answers: the memo's for the queue, and the ones read now (a memo that fills up is cleared without losing them).
+  const known = new Map<string, string | null>();
+  for (const w of open) if (staleMemo.has(keyOf(w))) known.set(keyOf(w), staleMemo.get(keyOf(w))!);
+  const todo = open.filter((w) => !known.has(keyOf(w)));
   if (todo.length) {
+    let ready = true;
     try {
       await git.init();
       if (!await git.hasCommit(mainHead)) await git.fetchMain(ownerOf(repo), repo, branch);
       if (!await git.hasCommit(mainHead)) throw new Error(`the default branch head ${short(mainHead)} is not in the cache`);
     } catch (e) {
       log(`merge ${repo}: the stale CI check is skipped in this pass: ${String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 160)}`);
-      return [...queue];
+      ready = false;
     }
-    for (const w of todo) {
-      try {
-        const text = await staleOf(git, repo, w.head, mainHead);
-        if (staleMemo.size >= STALE_MEMO_MAX) staleMemo.clear();
-        staleMemo.set(`${repo}#${w.item.number}@${w.head}@${mainHead}`, text);
-      } catch (e) {
-        log(`  ${repo}#${w.item.number}: its stale CI check failed: ${String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 160)}`);
+    if (ready) {
+      if (staleMemo.size + todo.length > STALE_MEMO_MAX) staleMemo.clear();
+      for (const w of todo) {
+        let text: string | null = null;
+        try {
+          text = await staleOf(git, repo, w.head, mainHead);
+        } catch (e) {
+          // Remembered as no answer for this head and default-branch head: a read that cannot work is not retried (and logged) every pass.
+          log(`  ${repo}#${w.item.number}: its stale CI check failed: ${String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 160)}`);
+        }
+        known.set(keyOf(w), text);
+        staleMemo.set(keyOf(w), text);
       }
     }
   }
   return queue.map((w) => {
     if (w.redMain !== null) return w;
-    const text = staleMemo.get(`${repo}#${w.item.number}@${w.head}@${mainHead}`);
+    const text = known.get(keyOf(w));
     if (!text) return w;
     return { ...w, alone: [...(w.alone ?? []).filter((x) => x.kind !== "ci-stale"), { kind: "ci-stale", text }] };
   });
@@ -124,9 +138,10 @@ async function staleOf(git: BatchGit, repo: string, head: string, mainHead: stri
   if (!await git.hasCommit(head) && !await git.fetchCommit(ownerOf(repo), repo, head)) throw new Error(`its head ${short(head)} could not be fetched`);
   const base = (await git.must(["merge-base", head, mainHead])).trim();
   if (!base || base === mainHead) return null;
-  const files = (await git.must(["diff", "--name-only", "--no-renames", base, head, "--"])).split("\n").map((l) => l.trim()).filter(Boolean);
+  // NUL-separated, so git does not quote names with non-ASCII bytes, quotes or backslashes; the names are literal paths, not globs.
+  const files = (await git.must(["diff", "--name-only", "-z", "--no-renames", base, head, "--"])).split("\0").filter(Boolean);
   if (!files.length) return null;
-  const hit = (await git.must(["rev-list", "-1", `${base}..${mainHead}`, "--", ...files])).trim();
+  const hit = (await git.must(["rev-list", "-1", `${base}..${mainHead}`, "--", ...files], { env: { GIT_LITERAL_PATHSPECS: "1" } })).trim();
   return hit ? `the default branch changed files it touches after its CI's base ${short(base)} (in ${short(hit)})` : null;
 }
 

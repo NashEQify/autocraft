@@ -473,7 +473,7 @@ export async function loadQueueRiskRows(db: Db, repo: string, numbers: readonly 
   if (!newest.size) return { history, heads };
   const since = [...newest.values()].reduce((a, e) => (e.at < a ? e.at : a), [...newest.values()][0]!.at);
   const cars = await q.all(q.k.selectFrom("merge_batch_prs as bp").innerJoin("merge_batches as b", "b.id", "bp.batch_id")
-    .select(["bp.number", "bp.head_oid", "b.id", "b.state", "b.build_state", "b.created_at"])
+    .select(["bp.number", "bp.head_oid", "b.id", "b.state", "b.build_state", "b.first_failed_at", "b.created_at"])
     .where("bp.repo", "=", repo).where(kx.inList(db, "bp.number", [...newest.keys()], "bigint")).where("b.created_at", ">=", since).orderBy("b.id"), { label: "merge.riskCars" });
   const ids = [...new Set(cars.map((c) => Number(c.id)))];
   const runs = new Map<number, CarRun[]>();
@@ -489,7 +489,9 @@ export async function loadQueueRiskRows(db: Db, repo: string, numbers: readonly 
   for (const c of cars) {
     const n = Number(c.number), e = newest.get(n);
     if (!e || c.created_at < e.at) continue;
-    const ok = c.state === "merged" || c.build_state === "passed" || c.build_state === "skipped" || green(runs.get(Number(c.id)) ?? []);
+    // As carPhase reads it: a car that failed (a CI failure recorded, or a failed build) is not green whatever its runs say.
+    const failed = c.first_failed_at !== null || c.build_state === "failed";
+    const ok = c.state === "merged" || (!failed && (c.build_state === "passed" || c.build_state === "skipped" || green(runs.get(Number(c.id)) ?? [])));
     history.get(n)!.cars.push({ car: Number(c.id), head: c.head_oid, createdAt: c.created_at, green: ok });
   }
   return { history, heads };

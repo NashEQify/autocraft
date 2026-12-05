@@ -161,7 +161,9 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     if (!built.merged.length) continue;
     // A risky PR packed alone names why; a one-for-one rebuild of a car of one keeps its parent's reason.
     const same = !o.pack && built.merged.length === 1 && l.parent.members.length === 1 && l.parent.members[0]!.number === built.merged[0]!.number;
-    const alone = aloneOf(ctx.queue, built.merged) ?? (same ? l.parent.alone : null);
+    // (the parent's reason stands only when the PR is not in the queue to ask: one in the queue and no longer risky has none)
+    const inQueue = same && ctx.queue.some((x) => x.item.number === built.merged[0]!.number && x.head === built.merged[0]!.head);
+    const alone = aloneOf(ctx.queue, built.merged) ?? (same && !inQueue ? l.parent.alone : null);
     cars.push({
       repo, base: tip, tip: built.tip, below: below?.id ?? null, root, parentId: l.parent.id, state: "checking", ...(o.silent ? { silentRebuilt: true } : {}),
       ...(built.held ? { summary: built.held } : {}),
