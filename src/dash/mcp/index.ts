@@ -239,7 +239,7 @@ export const TOOLS = [
   },
   {
     name: "list_merge_queue",
-    description: "The merge queue as on the dashboard's Queue page: each queued PR in merge order per repo, with its place, state and state line (why it does not merge yet), weight, its car in the merge train (car n of m), who approved it (staff only) and the reason a merge was refused, if any; and each repo's cars bottom first, with their integration PR, members, about how many minutes of CI they have left, what each waits on now, its checks (name, state, required or optional, link) and its timeline.",
+    description: "The merge queue as on the dashboard's Merge train page: each queued PR in merge order per repo, with its place, state and state line (why it does not merge yet), weight, its car in the merge train (car n of m), who approved it (staff only) and the reason a merge was refused, if any; and each repo's cars bottom first, with their integration PR, members, about how many minutes of CI they have left, what each waits on now, when each is expected to land (`lands`: the estimate, the late case, the check that ends last and the cars it comes from; null for a red car and the cars built on it), its checks (name, state, required or optional, link) and its timeline; and `nextCars`, for each repo the PRs in no car wait in, when the next car leaves and lands.",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
@@ -1237,9 +1237,12 @@ async function listMergeQueue(env: McpEnv, raw: unknown): Promise<ToolResult> {
   }));
   const cars = queue.repos.flatMap((r) => r.cars.map((c) => ({ repo: r.repo, car: c.index, state: c.state, pr: c.pr, members: c.members.map((n) => `${r.repo}#${n}`), minutesLeft: c.minutesLeft,
     waitsOn: c.waitText, checks: c.checks.map((k) => ({ name: k.name, state: k.state, role: k.role, url: k.url })), openedAt: c.openedAt, ciStartedAt: c.ciStartedAt, ciEndsAt: c.ciEndsAt,
-    feed: c.feed.map((f) => ({ at: f.at, event: f.kind, pr: f.number, detail: f.text })) })));
+    feed: c.feed.map((f) => ({ at: f.at, event: f.kind, pr: f.number, detail: f.text })),
+    lands: c.lands && { at: c.lands.at, latest: c.lands.late, lastCheck: c.lands.last, after: c.lands.via, fromCars: c.lands.cars } })));
+  // The next car of each repo's PRs in no car: when it leaves (null: no end time known) and lands.
+  const nextCars = queue.repos.flatMap((r) => (r.next ? [{ repo: r.repo, waits: r.next.waits, leaves: r.next.leaves, lands: r.next.at, latest: r.next.late, fromCars: r.next.cars }] : []));
   const header = `${all.length} PR${all.length === 1 ? "" : "s"} in the merge queue; showing ${prs.length}.${next !== null ? ` More: call again with cursor "${next}".` : ""}`;
-  return show(header, "merge queue", { total: all.length, prs, next, cars });
+  return show(header, "merge queue", { total: all.length, prs, next, cars, nextCars });
 }
 
 async function listModelCalls(env: McpEnv, raw: unknown): Promise<ToolResult> {
