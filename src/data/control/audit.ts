@@ -163,6 +163,32 @@ async function paceRows(db: Db, keys: readonly { identity: string; owner: string
 }
 
 /**
+ * The last hour's paced GitHub writes per identity and owner key, most used first, each with the hourly budget it counts against:
+ * the audited writes that booked a key and the paced writes without an audit row, as paceRows reads them. 2 statements.
+ */
+export async function loadPaceUse(db: Db, now: number): Promise<{ identity: string; owner: string; used: number; limit: number }[]> {
+  const q = queryDb(db);
+  const since = new Date(now - PACE_WINDOW_MS).toISOString();
+  const [audited, unaudited] = await db.together(() => Promise.all([
+    q.all(q.k.selectFrom((eb) => eb.selectFrom(AUDIT)
+      .select((e) => [kx.jsonText(db, valid(db, e), "$.identity").as("identity"), kx.jsonText(db, valid(db, e), "$.paceOwner").as("owner")])
+      .where("at", ">=", since).as("w"))
+      .select((eb) => ["w.identity", "w.owner", eb.fn.countAll<number>().as("n")])
+      .where("w.identity", "is not", null).where("w.owner", "is not", null).groupBy(["w.identity", "w.owner"])),
+    q.all(q.k.selectFrom("write_pace").select((eb) => ["identity", "owner", eb.fn.countAll<number>().as("n")]).where("at", ">=", since).groupBy(["identity", "owner"])),
+  ]));
+  const out = new Map<string, { identity: string; owner: string; used: number; limit: number }>();
+  for (const r of [...audited, ...unaudited]) {
+    if (r.identity === null || r.owner === null) continue;
+    const key = `${r.identity}\t${r.owner}`;
+    const row = out.get(key) ?? { identity: String(r.identity), owner: String(r.owner), used: 0, limit: PACE_PER_HOUR };
+    row.used += Number(r.n);
+    out.set(key, row);
+  }
+  return [...out.values()].sort((a, b) => b.used - a.used || a.identity.localeCompare(b.identity) || a.owner.localeCompare(b.owner));
+}
+
+/**
  * Inserts the `started` row after checking the pacing window under the key's domain (paceDomain), which every write that
  * reads and books the key's budget takes; `pace: null` inserts without the check. The caller sleeps for `wait` and retries.
  * Call it outside a transaction: the row must commit before the GitHub call.

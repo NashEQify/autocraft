@@ -95,3 +95,36 @@ test("a maintainer's edit of a review scope and the repo's guidance reach the re
   assert.equal(ours.system, plain.system, "the system prompt is item.session's, the same for every task");
   await db.close();
 });
+
+test("an issue review's recommendation is one decision: a close beside the implementation is dropped, a backlog beside it fails the try", () => {
+  const issueTask: Task = { ...task, scope: "issue", trigger: {}, headAtStart: null };
+  // The session's JSON as written: its commands are text, read by reviewEnd.
+  const report = (commands: string) => JSON.parse(JSON.stringify({ outcome: "replied", summary: "The bug is real.", recommendation: { text: "Implement a smaller fix.", commands } })) as SessionReport;
+  const implement = reviewKind.end(issueTask, report("close as completed, then implement: (1) read the lease, (2) store the cut"));
+  assert.ok(implement.end === "outcome" && implement.outcome === "replied");
+  assert.deepEqual(implement.result?.recommendation?.commands, [{ word: "implement", thenMerge: false, instructions: "(1) read the lease, (2) store the cut" }], "a yes runs only the implementation, with its instructions");
+  const closed = reviewKind.end(issueTask, report("close as not planned"));
+  assert.ok(closed.end === "outcome" && closed.result?.recommendation?.commands.some((c) => c.word === "close"), "a close alone stays a close");
+  const mixed = reviewKind.end(issueTask, report("implement, backlog"));
+  assert.ok(mixed.end === "outcome" && mixed.outcome === "failed", "work beside a backlog is no single decision: the review runs again");
+});
+
+test("an issue review whose recommendation does not read fails the try instead of coming back as a question", () => {
+  const issueTask: Task = { ...task, scope: "issue", trigger: {}, headAtStart: null };
+  const report = (recommendation?: unknown) => JSON.parse(JSON.stringify({ outcome: "replied", summary: "The bug is real.", ...(recommendation !== undefined && { recommendation }) })) as SessionReport;
+  const plain = reviewKind.end(issueTask, report({ text: "Implement it.", commands: "implement: store it per document" }));
+  assert.ok(plain.end === "outcome" && plain.outcome === "replied");
+  assert.deepEqual(plain.result?.recommendation?.commands.map((c) => c.word), ["implement"]);
+  const thenMerge = reviewKind.end(issueTask, report({ text: "Implement it.", commands: "implement: store it per document, then merge" }));
+  assert.ok(thenMerge.end === "outcome" && thenMerge.outcome === "failed", "an implement the parser cannot read runs the review again");
+  assert.match(thenMerge.end === "outcome" ? thenMerge.result?.summary ?? "" : "", /bug is real/, "the summary is kept");
+  assert.equal(thenMerge.end === "outcome" && thenMerge.outcome === "failed" ? thenMerge.why : "", "an issue review gave no recommendation whose commands read: `implement: store it per document, then merge`");
+  const noText = reviewKind.end(issueTask, report({ commands: "implement" }));
+  assert.ok(noText.end === "outcome" && noText.outcome === "failed", "a recommendation without text runs the review again");
+  assert.equal(noText.end === "outcome" && noText.outcome === "failed" ? noText.why : "", "an issue review's recommendation had no text", "the reason does not blame commands that read");
+  const none = reviewKind.end(issueTask, report());
+  assert.ok(none.end === "outcome" && none.outcome === "failed", "an issue review with no recommendation runs again");
+  // A pull request's full review without a recommendation still replies (it closes on the merge line).
+  const full = reviewKind.end({ ...task, scope: "full", trigger: {} }, report());
+  assert.ok(full.end === "outcome" && full.outcome === "replied");
+});

@@ -16,6 +16,9 @@ const waits: Wait[] = [
   { kind: "paused", ref: "surge", since, detail: { by: "surge" } },
   { kind: "backoff", ref: "task:1", since, until: "2026-11-23T14:05:00.000Z", detail: { taskId: 1, infraFailures: 1 } },
   { kind: "infra", ref: "github", since, detail: { layer: "github" } },
+  { kind: "infra", ref: "cluster", since, detail: { layer: "cluster", error: "4 infra failures at this head", ends: "check", until: "2026-11-23T14:17:00.000Z" } },
+  { kind: "infra", ref: "harness", since, detail: { layer: "harness", error: "AutoCraft's own fault; a deploy re-checks it", ends: "deploy" } },
+  { kind: "infra", ref: "runner", since, detail: { layer: "runner", error: "4 infra failures at this head", ends: "time", until: "2026-11-23T15:02:00.000Z" } },
 ];
 
 test("every wait line names what ends it; the runner line matches the design example", () => {
@@ -40,4 +43,29 @@ test("delayed: a runner wait past 30 minutes, a limit past its time, never a swi
   assert.equal(delayed(waits[1]!, "2026-11-23T14:40:00.000Z", null), true);
   assert.equal(delayed(waits[7]!, "2026-11-24T00:01:00.000Z", null), true);
   assert.equal(delayed(waits[8]!, "2027-01-01T00:00:00.000Z", null), false);
+});
+
+test("a runner wait held by slots that bound runs will take, or by a Task Runner too old for workspace sessions, says so and what ends it", () => {
+  const runnerWait = (detail: Extract<Wait, { kind: "runner" }>["detail"], ref: `login:${string}` | `repo:${string}` = "login:mira"): Wait => ({ kind: "runner", ref, since, detail });
+  const lines = [
+    waitLine(runnerWait({ task: "fix", login: "mira", why: "reserved" })),
+    waitLine(runnerWait({ task: "fix", why: "reserved" }, "repo:r")),
+    waitLine(runnerWait({ task: "fix", login: "mira", why: "offline", shared: true, sharedHeld: true })),
+    waitLine(runnerWait({ task: "fix", login: "mira", shared: true, sharedHeld: true })),
+  ];
+  for (const line of lines) {
+    assert.match(line, /held for tasks starting on/);
+    assert.match(line, /ends when a runner claims the fix task/);
+    assert.doesNotMatch(line, /all slots busy|no free slot/);
+  }
+  const old = waitLine(runnerWait({ task: "fix", login: "mira", why: "version" }));
+  assert.match(old, /too old for workspace sessions/);
+  assert.match(old, /ends when a runner claims the fix task/);
+});
+
+test("an infra wait names its layer and ends when that layer answers again; AutoCraft's own fault ends at a deploy", () => {
+  const line = (ref: string) => waitLine(waits.find((w) => w.kind === "infra" && w.ref === ref)!);
+  assert.match(line("cluster"), /cluster layer.*ends when it answers again/);
+  assert.match(line("harness"), /ends when new code is deployed/);
+  assert.doesNotMatch(line("harness"), /answers again/);
 });

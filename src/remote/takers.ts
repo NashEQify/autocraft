@@ -31,7 +31,7 @@ import { slotsOf } from "./interactive-slots.ts";
 /** How long a queued call may have no taker before it is withdrawn, and a pipeline-on repo before the health check warns. */
 export const NO_TAKER_MS = scaled(10 * 60_000);
 
-/** A call as the taker rule reads it: its prompt (role rules for discord.* calls) and the repos it names. */
+/** A call as the taker rule reads it: its prompt (the role rules let maintainers take a discord.* call that names no repo) and the repos it names. */
 /**
  * `step`: the call's step, for the takers' tasks (my-tasks.ts); left out, the question is about repos alone. `someTask`: with no
  * step, only a runner whose user takes at least one task counts (with none ticked a user takes only picks).

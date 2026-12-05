@@ -3,7 +3,7 @@
 import type { ItemRef, ModelQueueWhyCode } from "../../web/src/api/types.ts";
 import { orderedOf, releaseSkip, skipsRunner, type ReleaseSkip } from "./cands.ts";
 import { t } from "../i18n/index.ts";
-import { gating } from "./claim-class.ts";
+import { claimClass, gating } from "./claim-class.ts";
 import { pickCounts } from "./picks-rules.ts";
 import { hhmm, loginRenewalOf, loginWaitIn, runnerWaitText, waitingOnIn, type RunnerWait } from "./takers.ts";
 import { runnerTakes } from "./rules.ts";
@@ -107,6 +107,11 @@ export type QueuedCall = {
   id: number; step: string; promptId: string; tier: Tier; model: string; refs: ItemRef[]; repos: string[]; forLogin: string | null;
   waitedMs: number; followUp: boolean; gating: boolean; pickedBy: string | null; pickUntil: number | null; seenAt: number; lastError: string | null;
   why: { code: ModelQueueWhyCode; text: string };
+  /**
+   * Its place in its tier's line: `ahead` the calls before it that count (as whyWaiting's "N calls ahead"), `of` the calls of its tier
+   * that count, itself included when it does; `cls` the class it ranks with in the claim order (claim-class.ts claimClass).
+   */
+  ahead: number; of: number; cls: number;
 };
 
 /**
@@ -146,12 +151,14 @@ export function queueViewIn(v: RemoteView, queue: QueueSnapshot, showPicker: boo
     // A call of repos or a task no ready runner takes is passed over, so it is no call ahead of the next; nor is one bound to a user.
     if (!followUp && picked === null && r.forLogin === null && why.code !== "task-off" && why.code !== "items-off" && why.code !== "no-repo-access") ahead.set(r.tier, n + 1);
     if (!asked) continue;
+    const cls = claimClass(r, nowMs);
     calls.push({
       id: r.id, step: r.step, promptId: r.prompt_id, tier: r.tier, model: r.askedModel, refs: r.refs, repos: r.repos, forLogin: r.forLogin,
       waitedMs: r.queuedMs + (r.queuedSince === null ? 0 : Math.max(0, nowMs - r.queuedSince)), followUp, gating: gating(r),
-      pickedBy: picked, pickUntil: picked === null ? null : r.pickUntil, seenAt: r.seen_at, lastError: r.error, why,
+      pickedBy: picked, pickUntil: picked === null ? null : r.pickUntil, seenAt: r.seen_at, lastError: r.error, why, ahead: n, of: 0, cls,
     });
   }
+  for (const c of calls) c.of = Math.max(ahead.get(c.tier) ?? 0, c.ahead + 1);
   return { calls, runners };
 }
 

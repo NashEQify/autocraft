@@ -26,6 +26,7 @@ import { withdrawCall } from "../remote/calls.ts";
 import { takeReplies } from "../data/runners/index.ts";
 import { earlierCallOf, HarnessFault } from "../task/session.ts";
 import { ParkedError, parkAlso, wakeKey } from "./park.ts";
+import { NewerStateError } from "./saved-state.ts";
 import { codeVersion, loadCoreHealth, released, releaseFaults, storeLayerHealth } from "./core-health.ts";
 import { emitAutoEligible } from "../item/auto-rule.ts";
 import { probedLayers, probeLayers } from "../effects/infra.ts";
@@ -66,6 +67,11 @@ export type StepOptions = {
   /** A task job's task; without it the task step claims and runs every task it may (the simulator's one lane). */
   taskId?: number;
   log?: (line: string) => void;
+  /**
+   * True once the job used its slice of its deadline (src/runner/steps.ts StepContext.timeUp): the effects step then starts no
+   * further write or merge pass and leaves them to the next job.
+   */
+  timeUp?: () => Promise<boolean>;
 };
 
 const OFF: StepReport = { did: 0, note: "the core is off" };
@@ -102,8 +108,9 @@ export async function itemStep(db: Db, now: string, deps?: Partial<CoreDeps>, _o
 /**
  * `health-changed` for each layer whose health changed, as stored in the database (src/runner/core-health.ts), so a flip is
  * seen once whichever job finds it. The first item step under new code releases AutoCraft's own faults and re-checks every
- * item that waits on an infra layer or asks failed-twice or cannot; a restart of the same code does not. Then the checks due (layersToProbe) run, and an
- * infra wait on a layer whose result flipped is re-checked.
+ * item that waits on an infra layer or asks failed-twice or cannot; a restart of the same code does not. Then the checks due
+ * (layersToProbe) run, and the infra waits on a layer are re-checked when its check passed (whether or not that changed what was
+ * stored) or flipped to failing. Checks run at most every LAYER_PROBE_MS per layer, and only while something needs them.
  */
 async function healthFlips(db: Db, now: string, deps?: Partial<CoreDeps>): Promise<number> {
   let n = 0;
@@ -117,8 +124,14 @@ async function healthFlips(db: Db, now: string, deps?: Partial<CoreDeps>): Promi
   if (!probe) return n;
   const layers = await layersToProbe(db, Date.parse(now));
   if (!layers.length) return n;
-  for (const { layer, healthy } of await storeLayerHealth(db, await probe(db, layers), now)) {
-    await emit(db, { kind: "health-changed", layer, healthy, at: now, keys: [{ kind: "infra", ref: layer }] });
+  const found = await probe(db, layers);
+  const flips = await storeLayerHealth(db, found, now);
+  // A flip to failing re-checks the layer's waits; so does every pass, also one that changes nothing stored: a task past its
+  // infra retries waits for a pass after its last failure (next.ts queuedHold).
+  const sent = new Map<InfraLayer, boolean>([...flips.filter((x) => !x.healthy).map((x) => [x.layer, false] as const), ...[...found].filter(([, ok]) => ok)]);
+  const recovered = new Set(flips.filter((x) => x.healthy).map((x) => x.layer));
+  for (const [layer, healthy] of sent) {
+    await emit(db, { kind: "health-changed", layer, healthy, ...(recovered.has(layer) && { recovered: true as const }), at: now, keys: [{ kind: "infra", ref: layer }] });
     n++;
   }
   return n;
@@ -240,7 +253,9 @@ async function claimable(db: Db, now: string, only?: number): Promise<{ task: Ta
  * (the job that ran it ended): it ends as infra on the runner layer, and the retry rule backs it off.
  *
  * With `o.taskId` (a task job) only that task: claimed when it may be; its harness run run; or its open run ended as lost
- * when a job before this one left it (a runner-claimed run, or a harness run when this job resumed: `o.job.resumes > 0`).
+ * when a job before this one left it. A harness run goes on in any job, a resumed one too (a park on the gate's build task, or a
+ * restart): it makes its merge again from the task's starting head, its gate finds the build task it waited for
+ * (src/task/build-check.ts gateTaskOnce), and the push's head lease refuses a second push of a branch an earlier execution moved.
  * A task's jobs never overlap (src/runner/core-schedule.ts), so the Task Runner run a job finds open was begun by a job whose
  * process is gone: this job itself before the runner restarted, or an earlier job of the task that ended. It goes on from its
  * last model call (src/task/session.ts cutOff) instead of being lost: always in a resumed job, and in any other job when that
@@ -270,7 +285,7 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
     const task = await loadTask(db, run.taskId);
     if (!task) continue;
     const resumed = o.taskId !== undefined && (o.job?.resumes ?? 0) > 0;
-    const harness = run.runner === null && HARNESS_KINDS.includes(task.kind) && (o.job?.resumes ?? 0) === 0;
+    const harness = run.runner === null && HARNESS_KINDS.includes(task.kind);
     const goesOn = run.runner !== null && !HARNESS_KINDS.includes(task.kind) && task.state === "running" && (resumed
       || (run.callId !== null && await (deps?.session?.earlierCall ?? earlierCallOf)(db, run.callId) === "open" && await takeOverRun(db, run.id, RUN_TAKEOVERS_MAX)));
     if ((harness || goesOn) && task.state === "running") work.push({ task, run });
@@ -290,15 +305,19 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
   }
 
   // A run that parked (src/runner/park.ts) stays open: the job parks once every run here settled, and goes on from it when woken.
-  let parked: ParkedError | null = null;
+  // A run whose saved state is newer than this build (NewerStateError) stays open too, and the job is handed over to a newer
+  // worker: that wins over a park, since the resumed job parks again on its own wait.
+  let parked: ParkedError | null = null, newer: NewerStateError | null = null;
   await Promise.all(work.map(async ({ task, run }) => {
     try {
       await execute(db, task, run, deps, clock, log);
     } catch (e) {
       if (e instanceof ParkedError) parked ??= e;
+      else if (e instanceof NewerStateError) newer ??= e;
       else log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: ${e instanceof Error ? e.message : String(e)}`);
     }
   }));
+  if (newer) throw newer;
   if (parked) throw parked;
   return { did: work.length + lost };
 }
@@ -339,7 +358,7 @@ async function execute(db: Db, task: Task, run: TaskRun, deps: Partial<CoreDeps>
     const kind = deps?.kinds?.[task.kind] ?? KINDS[task.kind];
     end = kind.run ? await kind.run(db, task, run, { session, gate: g }) : await runTask(db, task, run, kind, session);
   } catch (e) {
-    if (e instanceof ParkedError) throw e;
+    if (e instanceof ParkedError || e instanceof NewerStateError) throw e;
     // runTask ends every failure itself, except a stop of its job (StoppedError), AutoCraft's own fault (HarnessFault) and a
     // fault before it ran. An own fault (FaultEnd) holds `harness` on health, and the task waits for a deploy of new code
     // (src/runner/core-health.ts releaseFaults), with no backoff and no try.
@@ -420,10 +439,12 @@ export async function taskWork(db: Db, now: string): Promise<Task[]> {
 
 /**
  * Sends due effects (src/effects/outbox.ts) through `send`, reads the CI of PRs with a goal that is due (src/item/ci-poll.ts)
- * through `querier`, then runs a merge pass for each repo whose queue a `request-merge` woke, or that has a queue or an active
- * batch (whose CI may have moved), through `merge`. What the merge mechanics did comes back as item events and batch
+ * through `querier`, then runs a merge pass for each repo whose queue a `request-merge` or `leave-merge` woke, or that has a queue
+ * or an active batch (whose CI may have moved), through `merge`. What the merge mechanics did comes back as item events and batch
  * re-checks. A repo whose CI read or merge pass fails is logged and listed on health until that pass succeeds there
- * (src/runner/core-pass-faults.ts); the other repos and the status comments go on.
+ * (src/runner/core-pass-faults.ts); the other repos and the status comments go on. Once `o.timeUp` is true no further write is
+ * sent, and each merge-pass worker starts no repo after its first (so up to MERGE_PASSES_AT_ONCE passes may still start):
+ * what is left stays due, so the next job carries on, and nothing is sent twice.
  */
 export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
   if (!(await coreOn(db))) return OFF;
@@ -436,10 +457,11 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
   // The items an effect or a merge pass touched: their status comments are brought up to date after the pass.
   const touched = new Map<string, ItemKey>();
   const touch = (item: ItemKey) => { if (item.number !== 0) touched.set(itemId(item), item); };
-  // A request-merge only wakes the repo's pass; its outcome never reports a refusal (design 3.6).
-  const wrapped: EffectSender = async (d, row) => {
+  // A request-merge or a leave-merge only wakes the repo's pass, which takes a PR that left the queue out of its car; its outcome
+  // never reports a refusal (design 3.6).
+  const wrapped: EffectSender = async (d, row, batch) => {
     if (row.effect.kind !== "status-comment" && row.effect.kind !== "merge-check") touch(row.effect.item);
-    if (row.effect.kind !== "request-merge") return await send(d, row);
+    if (row.effect.kind !== "request-merge" && row.effect.kind !== "leave-merge") return await send(d, row, batch);
     woken.add(row.effect.item.repo);
     return { ok: true, result: null };
   };
@@ -452,7 +474,9 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
     queued += await queueStatusEffects(db, now, since !== undefined ? { changedSince: since } : {});
     await saveLaneState(db, [{ kind: "mark", step: STATUS_MARK, value: now }]);
   }
-  const sent = await runOutbox(db, now, { send: wrapped });
+  const timeUp = o.timeUp;
+  const sent = await runOutbox(db, now, { send: wrapped, ...(timeUp && { timeUp }) });
+  if (sent.left) log(`effects: ${sent.left} due writes left for the next job (time is up)`);
   let did = queued + sent.sent + sent.failed + sent.retried;
   const faults = await loadPassFaults(db, marks);
   const passes: { pass: PassKind; repo: string; error: string }[] = [];
@@ -494,12 +518,19 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
       passes.push({ pass: "merge", repo, error });
     }
   };
+  // Once time is up a worker starts no repo past its first; the repos left keep the next job due (effectsWork).
   const mergePasses = async (): Promise<void> => {
     const repos = await queueRepos(db, woken);
     let nextRepo = 0;
+    let late = false;
     await Promise.all(Array.from({ length: Math.min(MERGE_PASSES_AT_ONCE, repos.length) }, async () => {
-      while (!stopped && nextRepo < repos.length) await passOf(repos[nextRepo++]!);
+      for (let first = true; ; first = false) {
+        if (!first && !late && timeUp && (await timeUp())) late = true;
+        if (stopped || late || nextRepo >= repos.length) break;
+        await passOf(repos[nextRepo++]!);
+      }
     }));
+    if (late && nextRepo < repos.length) log(`merge passes: ${repos.length - nextRepo} repos left for the next job (time is up)`);
   };
   // Both end before the job goes on, also when one fails: a merge pass never outlives its job.
   const [ci, merged] = await Promise.allSettled([ciRead(), mergePasses()]);

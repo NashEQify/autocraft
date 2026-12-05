@@ -5,7 +5,7 @@ import * as kx from "../../db/kx.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 import { itemsStartedSince, limitResets } from "./cross.ts";
 import { loadHeldLeaseKeys } from "./leases.ts";
-import { PACED_SUMMARY, RUNNER_STOPPED } from "./fragments.ts";
+import { NEWER_STATE_FAILED, PACED_SUMMARY, RUNNER_STOPPED } from "./fragments.ts";
 import { loadLiveJobs } from "./queue.ts";
 import { nowIso, numberOf, perItemOf } from "./sql.ts";
 import type { EndedJob, FpRecord, JobState, LaneInputs, LaneStateKind, LaneStatePut, LaneStateRow, StreakRow } from "./types.ts";
@@ -36,7 +36,7 @@ const laneNum = (n: unknown): number | null => (n === null || n === undefined ? 
 export async function loadLaneInputs(db: Db, nowMs: number): Promise<LaneInputs> {
   const q = queryDb(db);
   const day = dayStart(nowMs);
-  const notStopped = (eb: kx.AnyEb) => eb(eb.fn.coalesce("error", eb.val("")), "<>", RUNNER_STOPPED);
+  const notStopped = (eb: kx.AnyEb) => eb.and([eb(eb.fn.coalesce("error", eb.val("")), "<>", RUNNER_STOPPED), eb(eb.fn.coalesce("error", eb.val("")), "<>", NEWER_STATE_FAILED)]);
   // The PR of a job of a per-item lane, null for every other job: each PR's jobs keep their own ends and streaks.
   const laneNumber = (eb: kx.AnyEb) => eb.case().when(perItemOf(db, eb)).then(numberOf(db)).end().as("lane_number");
   const windowStart = (eb: kx.AnyEb) => eb(eb.selectFrom("jobs as mx").select((e) => e.fn.max<number>("mx.id").as("m")), "-", STREAK_WINDOW);
@@ -134,6 +134,22 @@ export function sweepMarkOf(value: string | null | undefined): SweepMark | null 
 
 export async function saveSweepMark(db: Db, mark: SweepMark): Promise<void> {
   await saveLaneState(db, [{ kind: "mark", step: CORE_SWEEP_MARK, value: JSON.stringify(mark) }]);
+}
+
+/**
+ * The code version (src/runner/core-health.ts codeVersion) that last queued a sweep: new code queues one at once, since a
+ * reducer change can change the wait of an item no event will touch (src/runner/core-schedule.ts).
+ */
+export const CORE_SWEEP_VERSION = "core_sweep_version";
+
+export async function loadSweepVersion(db: Db): Promise<string | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("lane_state").select(["value"]).where("kind", "=", "mark").where("step", "=", CORE_SWEEP_VERSION).where("repo", "=", ""));
+  return r?.value ?? null;
+}
+
+export async function saveSweepVersion(db: Db, version: string): Promise<void> {
+  await saveLaneState(db, [{ kind: "mark", step: CORE_SWEEP_VERSION, value: version }]);
 }
 
 /**

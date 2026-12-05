@@ -8,7 +8,7 @@ import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { patchRows } from "./row-patch.ts";
 import { loadSizings } from "./sizes.ts";
 import type { BoundCall, CallActivity, WarmNote, WorkspacePass, WorkspaceMove, WorkspaceRequest, WorkspaceRow, WorkspaceSource, WorkspaceStateName } from "./types.ts";
-import { LIVE_STATES } from "./types.ts";
+import { LIVE_STATES, POD_STATES } from "./types.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 
 /** A refusal with the HTTP status the dashboard and CLI answer it with. */
@@ -65,7 +65,7 @@ export async function loadWorkspacePass(db: Db, envId: string, nowMs: number): P
     q.all(k.selectFrom("main.workspace_calls as c").innerJoin("main.workspaces as w", "w.id", "c.workspace_id")
       .select((eb) => {
         const res = eb.case().when(kx.jsonValid(db, "c.result")).then(eb.ref("c.result")).end();
-        return ["c.workspace_id", "c.id", "c.tool", "c.started_at", kx.jsonNum(db, res, "$.acct.bg").as("bg"), kx.jsonNum(db, res, "$.acct.limit").as("lim"),
+        return ["c.workspace_id", "c.id", "c.tool", "c.started_at", "c.finished_at", kx.jsonNum(db, res, "$.acct.bg").as("bg"), kx.jsonNum(db, res, "$.acct.limit").as("lim"),
           kx.jsonNum(db, res, "$.acct.ref").as("ref"), kx.jsonNum(db, res, "$.acct.ended").as("ended")] as const;
       })
       .where("w.env_id", "=", envId).where("w.state", "=", "ready").where("c.tool", "in", BG_TOOLS).where("c.state", "=", "done")
@@ -75,7 +75,7 @@ export async function loadWorkspacePass(db: Db, envId: string, nowMs: number): P
   const slot = (id: number): CallActivity => calls.get(id) ?? calls.set(id, { running: [], background: [] }).get(id)!;
   for (const r of running) slot(Number(r.workspace_id)).running.push({ id: Number(r.id), tool: r.tool, deadlineAt: r.deadline_at! });
   for (const r of background) {
-    slot(Number(r.workspace_id)).background.push({ id: Number(r.id), tool: r.tool, startedAt: r.started_at, bg: r.bg === null ? null : Number(r.bg), limit: r.lim === null ? null : Number(r.lim),
+    slot(Number(r.workspace_id)).background.push({ id: Number(r.id), tool: r.tool, startedAt: r.started_at, finishedAt: r.finished_at, bg: r.bg === null ? null : Number(r.bg), limit: r.lim === null ? null : Number(r.lim),
       ref: r.ref === null ? null : Number(r.ref), ended: r.ended === null ? null : Number(r.ended) });
   }
   const bound = new Map<number, "queued" | "leased">();
@@ -173,6 +173,17 @@ export async function startingWorkspacesOf(db: Db, ids: number[]): Promise<numbe
   const sel = q.k.selectFrom("main.workspaces").select(["id", "state"]).where(kx.inList(db, "id", ids, "bigint")).orderBy("id");
   const rows = await q.all(db.dialect === "postgres" && db.inTransaction("write") ? sel.forShare() : sel);
   return rows.filter((r) => (STARTING as readonly string[]).includes(r.state)).map((r) => Number(r.id));
+}
+
+/**
+ * Every environment's workspaces that hold a pod (starting, seeding or ready): their environment, the node the row records (null
+ * until the pod runs and is ready), the row's warm record (which names the node a warm copy pins the pod to) and the pod's name.
+ * 1 statement.
+ */
+export async function loadWorkspacePlacements(db: Db): Promise<{ envId: string; node: string | null; warm: string | null; pod: string | null }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.workspaces").select(["env_id", "node", "warm", "pod"]).where("state", "in", POD_STATES).orderBy("id"), { label: "build.loadWorkspacePlacements" });
+  return rows.map((r) => ({ envId: r.env_id, node: r.node, warm: r.warm, pod: r.pod }));
 }
 
 /**
