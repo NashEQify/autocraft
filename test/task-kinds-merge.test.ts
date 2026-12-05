@@ -101,8 +101,8 @@ test("a clean update needs no model and pushes a merge commit; a conflict fails 
     assert.equal(await r.git.must(["cat-file", "blob", `${sha}:a.txt`]), "ONE\ntwo\nthree\n");
 
     const conflict = await runUpdate(db, task("update", r.conflicting), run, { ...deps, source: async () => r.side(r.conflicting) });
-    assert.equal(conflict.end === "outcome" && conflict.outcome, "failed");
-    assert.match(conflict.end === "outcome" && conflict.outcome === "failed" ? conflict.why : "", /a\.txt/);
+    assert.ok(conflict.end === "outcome" && conflict.outcome === "nothing-to-do", "a conflict is no failed try of the update");
+    assert.deepEqual(conflict.result?.unclean, { base: r.main, files: ["a.txt"] }, "it names the default branch head and the files for the conflict task");
     assert.equal(pushed.length, 1, "a conflicting update pushes nothing");
 
     // GitHub denies the push for good. On a branch in the repo itself (a missing permission of the app) a person is asked; a fork's
@@ -521,8 +521,8 @@ test("a car's CI fix goes to AutoCraft's own branch with production-shaped deps:
   }
 });
 
-test("a conflicting PR whose update fails starts a conflict task and asks nothing", async () => {
-  const db = await connectDb(":memory:");
+/** An approved PR at h1 over the real item and task tables, with GitHub's mergeability `mergeable` and green CI. */
+function conflictWorld(mergeable: "conflicting" | "unknown") {
   const T0 = "2026-11-29T10:00:00.000Z";
   const at = (min: number) => new Date(Date.parse(T0) + min * 60_000).toISOString();
   const pr: ItemKey = { repo: "org/app", number: 1 };
@@ -552,10 +552,16 @@ test("a conflicting PR whose update fails starts a conflict task and asks nothin
         redMain: null,
         ci: { head, state: "green", total: 1, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
         review: reviewFacts(row, head, tasks, ownEdges([], tasks)),
-        merge: { batch: null, place: null, mergeable: "conflicting", inFlight: null, refused: null, approverCanWrite: true, humanRule: null, ejected: null },
+        merge: { batch: null, place: null, mergeable, inFlight: null, refused: null, approverCanWrite: true, humanRule: null, ejected: null },
       } satisfies Facts;
     },
   };
+  return { T0, at, pr, runs, deps };
+}
+
+test("a conflicting PR whose update fails starts a conflict task and asks nothing", async () => {
+  const db = await connectDb(":memory:");
+  const { T0, at, pr, runs, deps } = conflictWorld("conflicting");
   try {
     // Approved for merge at h1 and a final review covers it: the conflict is all that stands before the merge.
     await reduceItem(db, { item: pr, at: T0, key: "comment:m1", kind: "command", by: { login: "mira", at: T0, via: "github" }, commands: [{ word: "merge", fullReview: false }], text: "merge" }, deps);
@@ -573,6 +579,37 @@ test("a conflicting PR whose update fails starts a conflict task and asks nothin
     assert.equal(await openQuestion(db, pr), null, "a conflict is no question for a person");
     assert.equal(tasks.filter((t) => t.kind === "update").length, 1, "the update is not tried again");
     assert.ok(tasks.some((t) => t.kind === "conflict" && (t.state === "queued" || t.state === "running")), "a conflict task starts");
+  } finally {
+    await db.close();
+  }
+});
+
+test("an update that finds the default branch not merging cleanly starts a conflict task while GitHub does not call the PR conflicting", async () => {
+  const db = await connectDb(":memory:");
+  const { T0, at, pr, runs, deps } = conflictWorld("unknown");
+  try {
+    await reduceItem(db, { item: pr, at: T0, key: "comment:m1", kind: "command", by: { login: "mira", at: T0, via: "github" }, commands: [{ word: "merge", fullReview: false }], text: "merge" }, deps);
+    const review = await insertTask(db, { item: pr, kind: "review", scope: "final", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "h1" }, at(1));
+    for (const t of await tasksOf(db, pr)) if (t.id !== review.id) await moveTask(db, t.id, ["queued", "running"], { state: "cancelled", at: at(1) });
+    await moveTask(db, review.id, ["queued"], { state: "done", at: at(1), outcome: "replied", result: { summary: "fine" } });
+    // The update a CI fix that found the failure not the PR's asked for, ending on an unclean merge of the default branch.
+    const update = await insertTask(db, { item: pr, kind: "update", scope: null, pushes: true, instruction: null, trigger: { notOurs: { main: "m1" } }, requestedBy: null, headAtStart: "h1" }, at(2));
+    await moveTask(db, update.id, ["queued"], { state: "running", at: at(2) });
+    const unclean = { summary: "main at m1 does not merge cleanly: conflicts in a.txt. A conflict fix merges it.", unclean: { base: "m1", files: ["a.txt"] } };
+    runs.set(901, { ...run, id: 901, taskId: update.id, runner: null, endedAt: at(3), end: { end: "outcome", outcome: "nothing-to-do", result: unclean } });
+    const r = await reduceItem(db, { item: pr, at: at(3), kind: "run-ended", taskId: update.id, runId: 901 }, deps);
+    assert.notEqual(r.after, "asking");
+    assert.equal(await openQuestion(db, pr), null, "no failed-twice question");
+    const conflict = (await tasksOf(db, pr)).find((t) => t.kind === "conflict" && (t.state === "queued" || t.state === "running"));
+    assert.ok(conflict, "a conflict task starts");
+
+    // The default branch moved on and the conflict task finds the branch holding it: the item goes on, with no second conflict task.
+    await moveTask(db, conflict.id, ["queued"], { state: "running", at: at(4) });
+    runs.set(902, { ...run, id: 902, taskId: conflict.id, endedAt: at(5), end: { end: "outcome", outcome: "nothing-to-do", result: { summary: "The branch already holds main at m2.", mergedDefault: "m2" } } });
+    const after = await reduceItem(db, { item: pr, at: at(5), kind: "run-ended", taskId: conflict.id, runId: 902 }, deps);
+    assert.notEqual(after.after, "asking");
+    assert.equal(await openQuestion(db, pr), null);
+    assert.equal((await tasksOf(db, pr)).filter((t) => t.kind === "conflict").length, 1, "no second conflict task");
   } finally {
     await db.close();
   }
