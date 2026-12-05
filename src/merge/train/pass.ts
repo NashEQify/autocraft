@@ -21,7 +21,7 @@ import { buildBurst, fixesOf, type BurstCar } from "./build.ts";
 import { CAR_FIX_NOTE, githubCarCi, MEMBER_LEFT, NOT_GRANTED, PAUSED_NOTE, silentCar, TIP_MISSING, UNREPORTED_NOTE } from "./ci.ts";
 import { closeRule } from "./close.ts";
 import type { CarChange, CarPlace, MergeEvent, TrainPassResult } from "./events.ts";
-import { handleFailures, type FailureOptions } from "./failure.ts";
+import { handleFailures, rebuildWithTriageFix, waitsForTriage, type FailureOptions } from "./failure.ts";
 import { land, landedAlready, planLanding, singleLanding, SINGLE_NOTE } from "./land.ts";
 import { handleOutside, isOutsidePush, rebuildFrom, stackOf, stranded, type RebuildOptions } from "./outside.ts";
 import { loadParams } from "./params.ts";
@@ -227,7 +227,7 @@ const START_TRY = /\(start try (\d+)\)/;
 const fixedWhy = (error: string): string => (error === MEMBER_LEFT || error === NOT_GRANTED || error === TIP_MISSING ? error : oneLine(error));
 
 /** Whether the car waits for its model triage or is paused for one: the triaged PR is out of the queue while its CI fix task runs. */
-const waitsForTriage = (car: Car): boolean => !!car.summary?.startsWith(PAUSED_NOTE) || (car.fixAt !== null && !!car.summary?.startsWith(CAR_FIX_NOTE));
+const heldForTriage = (car: Car): boolean => !!car.summary?.startsWith(PAUSED_NOTE) || (car.fixAt !== null && !!car.summary?.startsWith(CAR_FIX_NOTE));
 
 /**
  * Members that left the merge queue (held, released, closed, pushed to, or anything else that ends their `merge`): the lowest car
@@ -241,12 +241,14 @@ const waitsForTriage = (car: Car): boolean => !!car.summary?.startsWith(PAUSED_N
 export async function leftQueue(ctx: PassCtx, train: Train, rebuild: RebuildOptions): Promise<Train> {
   const queued = new Map(ctx.queue.map((w) => [w.item.number, w.head]));
   const stack = stackOf(train);
-  const stop = stack.findIndex(waitsForTriage);
+  const stop = stack.findIndex(heldForTriage);
   for (const [idx, car] of stack.entries()) {
     if (idx === stop) break;
     if (car.summary === SINGLE_NOTE) continue;
     const gone = car.members.filter((m) => queued.get(m.number) !== m.head);
     if (!gone.length) continue;
+    // An unstarted moved car with a triage task that lost one PR is the start step's: its triage may have taken the PR out of the queue.
+    if (car.moved && car.fixTask !== null && car.state === "checking" && !car.pr && gone.length === 1) continue;
     const text = `${gone.map((m) => `#${m.number}`).join(", ")} left the merge queue`;
     if (stop >= 0) {
       ctx.log(`  ${car.branch}: ${text}; left in its car until the triage of ${stack[stop]!.branch} ends`);
@@ -261,22 +263,29 @@ export async function leftQueue(ctx: PassCtx, train: Train, rebuild: RebuildOpti
 /**
  * Cars whose CI did not start (a push or PR creation that failed, or a pass that stopped between building and starting); a member
  * that left the queue was taken out by `leftQueue` before, except above a car waiting for its triage, which `leftQueue` leaves alone:
- * there the car is rebuilt here without it, and the cars above it. A car whose tip is not in the git cache is rebuilt at once on its base
+ * there the car is rebuilt here without it, and the cars above it. Likewise a moved car that lost a PR: a PR a moved red car's running
+ * triage took out of the queue (failure.ts waitsForTriage) keeps the car waiting, and a moved car whose triage made a fix is rebuilt
+ * with it before it starts (failure.ts rebuildWithTriageFix). A car whose tip is not in the git cache is rebuilt at once on its base
  * (the same members on the same base give the same tip), without counting a start try, once the base is in the cache; a base that
  * cannot be had counts as a try. Otherwise the start is tried again after each CAR_PUBLISH_RETRY_MIN period, and after
  * CAR_PUBLISH_TRIES the car ends, its PRs go back to the queue and the cars above are rebuilt.
  */
 async function startPending(ctx: PassCtx, train: Train, rebuild: RebuildOptions): Promise<Train> {
   const queued = new Map(ctx.queue.map((w) => [w.item.number, w.head]));
-  const stop = stackOf(train).findIndex(waitsForTriage);
+  const stop = stackOf(train).findIndex(heldForTriage);
   for (const [idx, stacked] of stackOf(train).entries()) {
     let car = stacked;
     if (car.state !== "checking" || car.pr || car.summary === SINGLE_NOTE || car.tip === car.base) continue;
-    if (stop >= 0 && idx > stop) {
-      const gone = car.members.filter((m) => queued.get(m.number) !== m.head);
-      if (gone.length) {
-        return await rebuildFrom(ctx, train, idx, car.base, { text: `${gone.map((m) => `#${m.number}`).join(", ")} left the merge queue before the car's CI started`, cause: "left" }, { ...rebuild, drop: new Set(gone.map((m) => m.number)) });
-      }
+    const gone = car.members.filter((m) => queued.get(m.number) !== m.head);
+    if (gone.length && ((stop >= 0 && idx > stop) || car.moved)) {
+      // A moved red car whose PR is out of the queue while the car's triage runs starts once the session ended.
+      if (await waitsForTriage(ctx, car, gone)) continue;
+      return await rebuildFrom(ctx, train, idx, car.base, { text: `${gone.map((m) => `#${m.number}`).join(", ")} left the merge queue before the car's CI started`, cause: "left" }, { ...rebuild, drop: new Set(gone.map((m) => m.number)) });
+    }
+    // A moved red car whose triage made a fix starts in a rebuild with it, not on the tip that lacks it.
+    if (car.moved && car.fixTask !== null) {
+      const fixed = await rebuildWithTriageFix(ctx, train, idx, car, rebuild);
+      if (fixed) return fixed;
     }
     // A car built with a repin waiting starts once the repin commit is its tip.
     const p = await loadCarRepin(ctx.db, ctx.repo, car.tip) ? await advanceRepin(await repinEnvFor(ctx, car.root, rebuild.who), car.tip) : { kind: "none" as const };
