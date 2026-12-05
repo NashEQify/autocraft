@@ -691,6 +691,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["workspaces", "sched_score", "REAL"],
   // whether the latest lease could be steered (Claim.steer of a protocol 6 claude claim, on a call with stream-json output; lease ends leave it as it was, so read it only while state is leased): its heartbeats carry steer messages (remote_steers).
   ["remote_calls", "steer", "INTEGER NOT NULL DEFAULT 0"],
+  // The workspace pool size the launcher last derived from cluster capacity (src/build/workspace-launch.ts); NULL: workspaceSlots.
+  ["build_envs", "reported_workspace_slots", "INTEGER"],
 ];
 
 const STATE_INDEXES = [

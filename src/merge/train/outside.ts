@@ -1,6 +1,6 @@
 // A default branch head the train did not put there invalidates every car built on the old one: cancel the runs, close the
 // integration PRs and rebuild the whole train on the new head as one layered batch, started at once. `rebuildFrom` is that rebuild
-// from any car of the stack upward (land.ts uses it when a member left the queue).
+// from any car of the stack upward (pass.ts uses it when a member left the queue, and for the ejections of a red car).
 import { ACTIVE_BATCH, type RebuildReason } from "../../data/merge/types.ts";
 import { openBurst, saveMainMark, updateCars } from "../../data/merge/index.ts";
 import { branchOf } from "../../github/fork.ts";
@@ -81,9 +81,10 @@ export type RebuildOptions = {
   /** The rebuild is the one rebuild of a car no check reported on (ci.ts silentCar): the rebuilt cars carry `silentRebuilt`. */
   silent?: boolean;
   /**
-   * The rebuild after a red car: the old cars' boundaries are not kept. Their PRs left in the queue and every other queued PR in no
-   * car are packed as waiting PRs (order.ts orderLayers as on a quiet close: layers of the car size within the runs left), and
-   * every rebuilt car names the first old car as its parent, so the ejections made from it are settled by the rebuilt cars.
+   * The rebuild after a red car, or after a member left a car (pass.ts leftQueue, whether its CI started or not): the old cars'
+   * boundaries are not kept. Their PRs left in the queue and every other queued PR in no car are packed as waiting PRs
+   * (order.ts orderLayers as on a quiet close: layers of the car size within the runs left),
+   * and every rebuilt car names the first old car as its parent, so the ejections made from it are settled by the rebuilt cars.
    */
   pack?: boolean;
 };
