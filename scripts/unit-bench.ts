@@ -56,7 +56,7 @@ async function insertAll(db: Db, table: string, rows: Record<string, unknown>[])
 
 async function seed(db: Db): Promise<{ callers: Caller[]; calls: number[]; running: number[] }> {
   const q = queryDb(db);
-  // The repos a new database tracks by default.
+  // Start from no repos, whatever the database held before.
   await q.run(q.k.deleteFrom("tracked_repos"));
   await q.run(q.k.deleteFrom("repos"));
   await insertAll(db, "repos", repos.map((name) => ({ name, visibility: "public", synced_at: iso(5), high_water: iso(10) })));
