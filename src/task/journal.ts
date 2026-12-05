@@ -7,10 +7,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { StageRow } from "../data/task/index.ts";
 import { SAVED_STATE_VERSION } from "../runner/saved-state.ts";
-import type { GateInput, GateResult, SessionReport } from "./contract.ts";
+import { GATE_STAGE_PREFIX, type GateInput, type GateResult, type SessionReport } from "./contract.ts";
 
 /** The gate stage of the report call `callId` returned. */
-export const gateStage = (callId: string): string => `gate:${callId}`;
+export const gateStage = (callId: string): string => `${GATE_STAGE_PREFIX}${callId}`;
 
 /** What a gate stage began with: the call that returned the report, the turn it was, the try's counts then, the report and the change. */
 export type GateStageData = {

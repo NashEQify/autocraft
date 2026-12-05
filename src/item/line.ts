@@ -400,6 +400,7 @@ function cannotWhy(rule: string | null): string {
     case "ci-stuck": return t("A check at this head stays pending");
     case "ci-unrun": return t("AutoCraft CI could not run at this head");
     case "diff-unread": return t("The diff at this head could not be read");
+    case "infra-repeats": return t("Its runs at this head keep ending on infrastructure failures");
     case "package-sources": return t("The repository's packages come from sources AutoCraft does not fetch from");
     default: return t("Only a person can do the next step");
   }

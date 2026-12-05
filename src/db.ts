@@ -701,6 +701,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // changed, a check turned pending or started to run, the set of checks changed, or waiting runs were approved. NULL: no read
   // showed it since the column was added. The settle bound of the item's CI wait counts from it (CiFacts.held).
   ["pr_checks", "ci_started_at", "TEXT"],
+  // The default-branch head an update run pinned, which later executions of the open run merge again while the branch holds it (src/task/kinds/update.ts).
+  ["task_runs", "merged_default", "TEXT"],
   // The saved-state version (src/runner/saved-state.ts) of the build that last parked the job or handed it over because its saved
   // state was newer than that build: a build older than it does not claim the job. NULL: written before versioning.
   ["jobs", "saved_version", "INTEGER"],

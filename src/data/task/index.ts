@@ -2,9 +2,10 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { triesKey, type By, type ItemKey, type RouteRow, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
-import { GIVEN_BACK, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type RunEnd, type SessionLimit, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
+import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type RunEnd, type SessionLimit, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
 import { isStopLayer, STOP_LAYERS, STOPPED_LAYERS, stopsOfRuns, wentOnOfLayer, type TaskStops } from "./stops.ts";
 
 const parse = <T>(text: string | null | undefined, fallback: T): T => {
@@ -236,7 +237,9 @@ export function notOursEnd(task: { kind: TaskKind; scope: Task["scope"]; pushes:
  * created at or after it, still live, or with a run that ended at or after it. A task queued before the reset keeps
  * counting, so its tries reach failed-twice, and so does the task a failed-twice question names after its last run. Infra
  * failures are the infra ends since `since` of those tasks and of every live task, whatever head it started at: a task
- * queued before an author's push keeps retrying, and its backoff series must still rise to the `infra` wait. Not counted:
+ * queued before an author's push keeps retrying, and its backoff series must still rise to the `infra` wait. The retry rule's
+ * bound counts those ends since the newest outcome or stop (`infraBound`) and the newest same-error streak of one task
+ * (`sameInfra`), without the ends that found no room (NO_ROOM). Not counted:
  * AutoCraft's own faults (FaultEnd), progress stops, and the newest run of a running task, whose end the reducer is applying
  * now. A progress stop the retry rule did not let go on (its task had a stop that went on already) was a failed work try.
  * A failed work try that was AutoCraft's own fault (`FailedEnd.own`, kept as task_runs.fault `own`) counts under the code it
@@ -271,10 +274,13 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
   // The `tries` of each counted task that runs may still take off `work`: a failed run whose end the reducer never applied raised none.
   const triesLeft = new Map<number, number>();
   const stalledTasks = new Set<number>();
+  // Tasks that ended at the infra bound: the next task of their key goes on with their same-error streak.
+  const atBound = new Set<number>();
   for (const t of taskRows) {
     const trigger = parse<TaskTrigger>(t.trigger as string | null, {});
     const key = triesKey({ kind: t.kind as TaskKind, id: Number(t.id), trigger }) as TriesKey;
     keyOfTask.set(Number(t.id), key);
+    if (t.state === "done" && parse<TaskResult | null>(t.result as string | null, null)?.cannot?.rule === "infra-repeats") atBound.add(Number(t.id));
     if (t.state === "running") running.add(Number(t.id));
     const e = (out[key] ??= { head, since, work: 0, infra: 0 });
     if (!counted(t as { id: number; state: string; head_at_start: string | null; created_at: string })) continue;
@@ -324,9 +330,21 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     // A call its bound Task Runner gave back, or a report lost with its session, says nothing about the task or a layer
     // (retry.ts): it never counts, also for runs before this rule.
     const givenBack = r.end_kind === "infra" && r.layer === "runner" && (String(r.error ?? "").startsWith(GIVEN_BACK) || String(r.error ?? "").startsWith(REPORT_LOST));
-    if (r.end_kind === "infra" && !stopped && !own && !givenBack && (since === null || ended >= since) && !applying) {
+    const inWindow = (since === null || ended >= since) && !applying;
+    if (r.end_kind === "infra" && !stopped && !own && !givenBack && inWindow) {
       if (unread) e.unread = (e.unread ?? 0) + 1;
-      else e.infra += 1;
+      else {
+        e.infra += 1;
+        if (!String(r.error ?? "").startsWith(NO_ROOM)) {
+          e.infraBound = (e.infraBound ?? 0) + 1;
+          const k = infraErrorKey(String(r.error ?? "")), s = e.sameInfra;
+          const goesOn = s !== undefined && s.key === k && (s.taskId === taskId || s.carries === true);
+          e.sameInfra = { key: k, n: goesOn ? s.n + 1 : 1, taskId, ...(atBound.has(taskId) && { carries: true as const }) };
+        }
+      }
+    } else if ((r.end_kind === "outcome" || stopped) && inWindow) {
+      delete e.sameInfra;
+      delete e.infraBound;
     }
     // Each failed run raised its task's `tries` by one, so a released own fault can come off `work` again.
     const left = triesLeft.get(taskId) ?? 0;
@@ -360,6 +378,7 @@ type RunDbRow = {
   id: number | string; task_id: number | string; try: number | string; runner_login: string | null; runner_helper: string | null; call_id: string | null;
   workspace_id: string | null; requested_workspace_id: string | null; claimed_at: string; ended_at: string | null; end_kind: string | null; outcome: string | null; layer: string | null;
   fault: string | null; error: string | null; end_data: string | null; gate: string | null; turns: number | string; cost: number | string; cost_unreported: number | string; transcript: string | null;
+  merged_default: string | null;
 };
 /** Every column but pass_record, which only a resumed try reads (loadPassRecord). */
 const RUN_COLS = kx.cols("task_runs").filter((c) => c !== "pass_record");
@@ -404,6 +423,7 @@ const runOf = (r: RunDbRow): TaskRun => ({
   ...(r.requested_workspace_id !== null && { requestedWorkspaceId: r.requested_workspace_id }),
   claimedAt: r.claimed_at, endedAt: r.ended_at, end: endOf(r), gate: parse<GateRecord[]>(r.gate, []), turns: Number(r.turns), cost: Number(r.cost),
   ...(Number(r.cost_unreported) > 0 && { costUnreported: Number(r.cost_unreported) }), transcript: r.transcript,
+  ...(r.merged_default !== null && { mergedDefault: r.merged_default }),
 });
 
 export async function insertRun(db: Db, run: Omit<TaskRun, "id" | "endedAt" | "end" | "gate" | "turns" | "cost" | "transcript">): Promise<TaskRun> {
@@ -447,8 +467,13 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
     // A run the task goes on from (a stop, an infra end) keeps its passes record for the next try; any other end drops it.
     ...(end.end !== "stopped" && end.end !== "infra" && { pass_record: null }),
     }).where("id", "=", id).where("ended_at", "is", null))).changes === 1;
-    // The run's journal serves only its own next job; a later try starts its stages afresh.
-    if (ended) await q.run(q.k.deleteFrom("main.task_run_stages").where("run_id", "=", id));
+    // The run's journal serves only its own next job; a later try starts its stages afresh. A gate stage still open at an infra
+    // end stays (pruneStages takes it later): its push may have landed before the cut, and the task's next run finds it there
+    // (src/task/session.ts headMovedEnd).
+    if (ended) {
+      const rows = q.k.deleteFrom("main.task_run_stages").where("run_id", "=", id);
+      await q.run(end.end !== "infra" ? rows : rows.where((eb) => eb.not(eb.and([eb("stage", "like", `${GATE_STAGE_PREFIX}%`), eb("result", "is", null)]))));
+    }
     return ended;
   });
 }
@@ -493,6 +518,12 @@ export async function loadRun(db: Db, id: number): Promise<TaskRun | null> {
   const q = queryDb(db);
   const r = await q.get(q.k.selectFrom("task_runs").select(RUN_COLS).where("id", "=", id));
   return r ? runOf(r as RunDbRow) : null;
+}
+
+/** Records the default-branch head an open update run merged (TaskRun.mergedDefault). 1 statement. */
+export async function pinMergedDefault(db: Db, runId: number, sha: string): Promise<void> {
+  const q = queryDb(db);
+  await retryRows(db, () => atomically(db, 1, async () => await q.run(q.k.updateTable("main.task_runs").set({ merged_default: sha }).where("id", "=", runId).where("ended_at", "is", null))));
 }
 
 /** The runs of each task, oldest first; one statement. */
