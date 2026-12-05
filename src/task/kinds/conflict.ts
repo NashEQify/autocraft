@@ -105,10 +105,15 @@ async function carBase(db: Db, side: MergeSide, repo: string, base: string, onGi
   if (!await have()) {
     return await side.git.fetchCommit(ownerOf(repo), repo, base) ? { ...side, defaultHead: base } : { gone: "is no longer in AutoCraft's clone or on GitHub" };
   }
-  if (await onGitHub(repo, base) === false && !(await loadTrain(db, repo)).cars.some((c) => c.tip === base)) {
-    return { gone: "is only in AutoCraft's clone, not on GitHub, where the build pods download it from" };
-  }
+  if (await goneFromGitHub(db, repo, base, onGitHub)) return { gone: GONE };
   return { ...side, defaultHead: base };
+}
+
+const GONE = "is only in AutoCraft's clone, not on GitHub, where the build pods download it from";
+
+/** Whether GitHub says it has no commit `base` and no car the train still runs has it as its tip (that car's CI start pushes it). */
+async function goneFromGitHub(db: Db, repo: string, base: string, onGitHub: CommitRead): Promise<boolean> {
+  return await onGitHub(repo, base) === false && !(await loadTrain(db, repo)).cars.some((c) => c.tip === base);
 }
 
 /** A conflict onto a merge train car's base that cannot take a resolution (`TaskResult.carBase`): nothing to do onto it. */
@@ -216,17 +221,20 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
       return { ok: true, head: r.head };
     },
   } : {};
-  /** Why the build layer refused the car base's source for good, once the gate's build found it. */
-  let unbuildable: string | null = null;
+  /** Why the car base takes no resolution, once the gate's build found it. */
+  let unbuildable: { why: "gone" | "unbuildable"; detail: string } | null = null;
   // The gate's own seams when the caller gave them (the task step does), so the steps this kind drops are dropped; a session's
   // gate alone is a test's whole gate. A gate build of the resolution is the car base with the resolution as its patch, so a
   // source the build layer refused for good is the car base's (the PR's own change is in the patch, refused apart): a base no
-  // build can start from takes no resolution, and the try ends with nothing to do at the lease, which no retry changes.
+  // build can start from takes no resolution, and the try ends with nothing to do at the lease, which no retry changes. A download
+  // that found no commit means that only when GitHub itself says so and no live car will push it: the anonymous download also
+  // misses a car tip not pushed yet and every commit of a private repository, which stay the layer's failure and are retried.
   const judge = async (d: Db, input: GateInput, over: Partial<GateDeps>): Promise<GateResult> => {
     const r = deps.gate || !deps.session.gate ? await gate(d, input, { ...gd, ...push, ...over }) : await deps.session.gate(d, input);
     const source = !r.pass && car ? r.infra?.source : undefined;
     if (!source || source.commit !== s.defaultHead) return r;
-    unbuildable = source.detail;
+    if (source.missing && !await goneFromGitHub(d, task.item.repo, source.commit, deps.onGitHub ?? commitOnGitHub)) return r;
+    unbuildable = source.missing ? { why: "gone", detail: GONE } : { why: "unbuildable", detail: source.detail };
     return { pass: false, step: "lease", problems: [{ step: "lease", code: "base-unbuildable", detail: `the merge queue's car base ${short(source.commit)} cannot be built in AutoCraft: ${source.detail}` }] };
   };
   const gateOf = async (d: Db, input: GateInput): Promise<GateResult> => {
@@ -247,8 +255,8 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
     return await judge(d, judged, {});
   };
   const end = await runTask(db, task, run, kind, { ...deps.session, workspace, gate: gateOf });
-  const refusedBase = unbuildable as string | null;
-  if (car && refusedBase !== null && end.end === "outcome" && end.outcome === "nothing-to-do") return carBaseEnd(car, "unbuildable", refusedBase);
+  const refusedBase = unbuildable as { why: "gone" | "unbuildable"; detail: string } | null;
+  if (car && refusedBase !== null && end.end === "outcome" && end.outcome === "nothing-to-do") return carBaseEnd(car, refusedBase.why, refusedBase.detail);
   const refusedOwn = ownDenied as string | null;
   if (refusedOwn !== null && !(end.end === "outcome" && end.outcome === "pushed")) {
     const why = `GitHub refused the resolution on AutoCraft's own branch: ${refusedOwn}`;

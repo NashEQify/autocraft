@@ -537,6 +537,16 @@ test("a car's conflict onto a base the build pods cannot have or unpack ends wit
     assert.match(unbuildable.result.carBase.detail, /symlink to an absolute path/);
     assert.equal(kept.length, 0, "no resolution is kept onto that base");
 
+    // A download that found no commit: the base is given up only when GitHub itself has no such commit (and no live car will
+    // push it); GitHub having it (a private repository's anonymous download, a car tip not pushed yet) is the layer's failure.
+    const notFound = sourceFailure(await downloadAndExtract("https://example.invalid/x.tar.gz", join(root, "dl-missing"), 1 << 20, undefined,
+      (async () => new Response(null, { status: 404 })) as unknown as typeof fetch).then(() => null, (e: unknown) => e));
+    const unseen = await runConflict(db, onCar, run, { ...deps, gate: lintEndingWith(notFound), onGitHub: async () => true });
+    assert.equal(unseen.end, "infra", JSON.stringify(unseen));
+    let asks = 0;
+    const goneSince = await runConflict(db, onCar, run, { ...deps, gate: lintEndingWith(notFound), onGitHub: async () => asks++ === 0 });
+    assert.ok(goneSince.end === "outcome" && goneSince.outcome === "nothing-to-do" && goneSince.result.carBase?.why === "gone", JSON.stringify(goneSince));
+
     // The PR's own change refused by the build (its symlink is in the patch, not the source), or a download cut short, is the
     // layer's failure as before: the try is retried, and the base is not given up.
     for (const summary of ["patch refused: patch touches a symlink or special file", sourceFailure(new TarError("source download failed: HTTP 502"))]) {
@@ -722,20 +732,27 @@ test("a queued PR the train finds not merging onto a car's base gets one conflic
 
     // A later car's base cannot take a resolution (a dissolved car, or a tree the build pods refuse): its conflict task ends with
     // nothing to do, the refusal onto that base ends, and the PR is back in the queue with no conflict started onto it again.
-    const later = "d".repeat(40);
-    const asked = await reduceItem(db, { ...needs, at: at(8), event: { ...needs.event, base: later } }, deps);
-    assert.ok(asked.next.type === "start-task" && asked.next.task.trigger.base === later, asked.next.why);
-    const onLater = (await tasksOf(db, pr)).find((t) => t.kind === "conflict" && t.trigger.base === later)!;
-    assert.ok(await moveTask(db, onLater.id, ["queued"], { state: "running", at: at(9) }));
-    const tried = await insertRun(db, { taskId: onLater.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: at(9) });
+    // Such ends are no stalled tries of the PR's: another base after two of them still gets a conflict task, not a question
+    // to the author.
     const detail = "symlink to an absolute path: /srv/app/node_modules";
-    assert.ok(await endRun(db, tried.id, { end: "outcome", outcome: "nothing-to-do", result: { summary: "base unbuildable", carBase: { base: later, why: "unbuildable", detail } } }, { at: at(10) }));
-    const ended = await reduceItem(db, { item: pr, at: at(10), kind: "run-ended", taskId: onLater.id, runId: tried.id }, deps);
-    assert.equal((await loadTask(db, onLater.id))?.state, "done", "the try is not retried");
-    assert.equal((await loadItemRow(db, pr))?.mergeRefused, null, "the refusal onto that base ends");
-    assert.equal(ended.next.type, "merge", ended.next.why);
-    await recheckItem(db, pr, at(11), "recheck", { deps });
-    assert.equal((await tasksOf(db, pr)).filter((t) => t.kind === "conflict").length, 2, "no conflict starts onto that base again");
+    for (const [i, later] of ["d".repeat(40), "e".repeat(40)].entries()) {
+      const t0 = 8 + i * 4;
+      const asked = await reduceItem(db, { ...needs, at: at(t0), event: { ...needs.event, base: later } }, deps);
+      assert.ok(asked.next.type === "start-task" && asked.next.task.trigger.base === later, asked.next.why);
+      const onLater = (await tasksOf(db, pr)).find((t) => t.kind === "conflict" && t.trigger.base === later)!;
+      assert.ok(await moveTask(db, onLater.id, ["queued"], { state: "running", at: at(t0 + 1) }));
+      const tried = await insertRun(db, { taskId: onLater.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: at(t0 + 1) });
+      assert.ok(await endRun(db, tried.id, { end: "outcome", outcome: "nothing-to-do", result: { summary: "base unbuildable", carBase: { base: later, why: "unbuildable", detail } } }, { at: at(t0 + 2) }));
+      const ended = await reduceItem(db, { item: pr, at: at(t0 + 2), kind: "run-ended", taskId: onLater.id, runId: tried.id }, deps);
+      assert.equal((await loadTask(db, onLater.id))?.state, "done", "the try is not retried");
+      assert.equal((await loadItemRow(db, pr))?.mergeRefused, null, "the refusal onto that base ends");
+      assert.equal(ended.next.type, "merge", ended.next.why);
+      await recheckItem(db, pr, at(t0 + 3), "recheck", { deps });
+      assert.equal((await tasksOf(db, pr)).filter((t) => t.kind === "conflict").length, 2 + i, "no conflict starts onto that base again");
+    }
+    const third = await reduceItem(db, { ...needs, at: at(20), event: { ...needs.event, base: "f".repeat(40) } }, deps);
+    assert.ok(third.next.type === "start-task" && third.next.task.kind === "conflict", `no question to the author: ${third.next.type} ${third.next.why}`);
+    assert.equal(await openQuestion(db, pr), null);
   } finally {
     await db.close();
   }

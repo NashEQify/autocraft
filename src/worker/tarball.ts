@@ -18,6 +18,11 @@ export class TarError extends Error {}
  */
 export class SourceRefused extends TarError {}
 
+/**
+ * How a SourceRefused message begins when GitHub served no such commit. Anonymous downloads get the same answer for every commit
+ * of a private repository, so only a caller that has asked GitHub itself may read it as the commit being gone.
+ */
+export const SOURCE_MISSING = "source not found";
 /** How a build task's summary begins when its source was refused for good (SourceRefused); any other source failure is "source failed:". */
 export const SOURCE_REFUSED = "source refused:";
 /** A build task's summary for a source that could not be fetched or unpacked. */
@@ -264,7 +269,7 @@ export async function downloadAndExtract(url: string, dest: string, maxBytes: nu
   const u = new URL(url);
   if (u.protocol !== "https:" && u.protocol !== "http:") throw new TarError("source URL must be http(s)");
   const res = await fetchImpl(u, { redirect: "follow", headers: {}, signal: AbortSignal.timeout(10 * 60_000) });
-  if (res.status === 404 || res.status === 410) throw new SourceRefused(`source download failed: HTTP ${res.status}`);
+  if (res.status === 404 || res.status === 410) throw new SourceRefused(`${SOURCE_MISSING} (HTTP ${res.status})`);
   if (!res.ok || !res.body) throw new TarError(`source download failed: HTTP ${res.status}`);
   const declared = Number(res.headers.get("content-length") ?? 0);
   if (declared > maxBytes) throw new SourceRefused("source tarball too large");
