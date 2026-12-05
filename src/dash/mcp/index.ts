@@ -867,6 +867,8 @@ async function listRepos(env: McpEnv): Promise<ToolResult> {
 
 const NO_ANSWER = "this credential cannot send commands: on the dashboard's Connect page, make a token that sends commands, or allow commands for this Task Runner";
 const PERMISSION_HINT = " (your GitHub permission is read with your newest dashboard session, or through the GitHub App when you have none; sign in to the dashboard if neither can read it)";
+/** A write refusal in a command's reply, request()'s line for no write access or for a permission it could not read: it gets the hint. */
+const WRITE_REFUSAL = /has no write access to|could not read \S+'s write access to/;
 
 /** The one place that refuses the command tool to a credential made without it. */
 function requireCommands(env: McpEnv): void {
@@ -1181,7 +1183,7 @@ async function sendCommand(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const q = a.asked === undefined ? undefined : Number(a.asked);
   if (q !== undefined && !Number.isInteger(q)) throw new BadArgs(`"asked" must be the question id get_item gave`);
   const text = await sendCommandV2(env.db, user, { items, text: a.text as string, ...(q !== undefined ? { question: q } : {}), ...(a.dry_run === true ? { dryRun: true } : {}) });
-  return { text: /has no write access to/.test(text) ? text + PERMISSION_HINT : text };
+  return { text: WRITE_REFUSAL.test(text) ? text + PERMISSION_HINT : text };
 }
 
 /**
@@ -1235,7 +1237,7 @@ async function runSkill(env: McpEnv, raw: unknown): Promise<ToolResult> {
     ...(a.dry_run === true ? { dryRun: true } : {}),
   });
   if (!res.ok) throw new BadArgs(res.line);
-  return { text: /has no write access to/.test(res.text) ? res.text + PERMISSION_HINT : res.text };
+  return { text: WRITE_REFUSAL.test(res.text) ? res.text + PERMISSION_HINT : res.text };
 }
 
 async function listMergeQueue(env: McpEnv, raw: unknown): Promise<ToolResult> {

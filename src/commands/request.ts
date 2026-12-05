@@ -517,7 +517,7 @@ async function refusalOf(db: Db, s: RequestStore, o: RequestOptions, login: stri
   const why = r.noWrite && o.permissionError ? await o.permissionError(repo).catch(() => null) : null;
   return {
     code: r.code,
-    line: why ? t("AutoCraft could not read {login}'s write access to {repo} from GitHub ({why}), so nothing runs; send it again shortly.", { login, repo, why }) : r.line,
+    line: why ? t("AutoCraft could not read {login}'s write access to {repo} ({why}), so nothing runs.", { login, repo, why }) : r.line,
   };
 }
 

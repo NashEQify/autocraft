@@ -74,7 +74,7 @@ export async function discordRequest(db: Db, o: {
     replyTo: replyRef({ guildId: o.guildId ?? "", channelId: o.channelId ?? "", messageId: o.messageId }),
     ...(o.author ? { replyAuthor: o.author } : {}),
   // Its sender waits for the outcome.
-  }, { canWrite: access.canWrite, replyLater: o.replyLater, refuseWithoutRunner: true, ...(o.read ? { readers: o.read } : {}) });
+  }, { canWrite: access.canWrite, permissionError: access.writeError, replyLater: o.replyLater, refuseWithoutRunner: true, ...(o.read ? { readers: o.read } : {}) });
   return shownOf(result);
 }
 

@@ -8,7 +8,10 @@ import type { Facts, ItemEvent, ItemRow, Reduced, View } from "../src/item/contr
 import { runSkillV2, sendCommandV2 } from "../src/dash/mcp/v2.ts";
 import { skillCommands, skillsFor } from "../src/commands/skill.ts";
 import { commandText } from "../src/item/line.ts";
-import type { User } from "../src/dash/types.ts";
+import { send } from "../src/dash/api/v2/request.ts";
+import type { Role, User } from "../src/dash/types.ts";
+import { coreOn, coreRows } from "./helpers/core.ts";
+import { world as dbWorld } from "./world-db.ts";
 
 const ITEM = { repo: "photocraft", number: 12 };
 const AT = "2026-12-01T10:00:00.000Z";
@@ -183,7 +186,7 @@ test("a write maintainer's investigate, implement and merge on an issue is accep
   }
 });
 
-test("a write refusal whose permission read failed gives that reason, on the agent's send, its dry run and the dashboard's options", async () => {
+test("a write refusal whose permission read failed gives that reason, on the agent's send and its dry run", async () => {
   const why = "mira's GitHub token could not be refreshed (GitHub did not answer)";
   const text = "investigate, implement and merge high";
   for (const dryRun of [false, true]) {
@@ -197,12 +200,23 @@ test("a write refusal whose permission read failed gives that reason, on the age
     assert.ok(plain.includes("mira has no write access to photocraft"), plain);
     assert.deepEqual(none.events, []);
   }
-  // The dashboard's send passes the user's write check and its reason the same way.
-  const user = userOf(false, why);
-  const dash = world("issue");
-  const r = await request(null as never, { actor: { login: "mira", githubId: null }, on: ITEM, items: [], text, via: "dashboard" }, {
-    ...opts(dash), canWrite: (repo) => user.canWrite(repo), permissionError: async (repo) => (await user.permissionError?.(repo)) ?? null, refuseWithoutRunner: true,
-  });
-  assert.ok(r.kind === "refused" && r.code === "no-write-access" && r.line.includes(why), JSON.stringify(r));
-  assert.deepEqual(dash.events, []);
+});
+
+test("the dashboard's send gives the permission-read reason only when the write check itself refused, not the role or the identity", async () => {
+  const why = "mira's GitHub token could not be refreshed (GitHub did not answer)";
+  const w = await (await dbWorld()).repo();
+  await w.issue(1);
+  await coreOn(w.db);
+  await coreRows(w.db);
+  await w.db.prepare("INSERT INTO access (login, role) VALUES ('mira', 'maintainer'), ('vic', 'viewer')").run();
+  // The identity stays "box", so a sender the write check passes is still refused.
+  const refused = async (login: string, role: Role, write: boolean) => {
+    const user: User = { login, role, canWrite: async () => write, canRead: async () => true, permissionError: async () => why };
+    const { result } = await send(w.db, { method: "POST", path: "", params: {}, query: new URLSearchParams(), form: new URLSearchParams(), json: { text: "implement", items: [{ repo: "app", number: 1 }] }, user, csrf: "", nonce: "" });
+    assert.ok(result.kind === "refused" && result.code === "no-write-access", JSON.stringify(result));
+    return result.line;
+  };
+  const unread = await refused("mira", "maintainer", false);
+  assert.ok(unread.includes(why), unread);
+  for (const line of [await refused("vic", "viewer", false), await refused("mira", "maintainer", true)]) assert.ok(!line.includes(why), line);
 });
