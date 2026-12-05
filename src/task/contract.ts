@@ -344,6 +344,12 @@ export type TaskResult = {
    */
   resolution?: { commit: string | null; base: string; remote?: string; branch?: string };
   /**
+   * `conflict` onto a merge train car's base, outcome `nothing-to-do`: that base cannot take a resolution, because GitHub no longer
+   * has it (`gone`: the car was dissolved and its branch deleted) or the build layer refuses its source (`unbuildable`). The item's
+   * merge refusal onto that base ends, and the merge queue asks again onto its current base when it still needs a resolution.
+   */
+  carBase?: { base: string; why: "gone" | "unbuildable"; detail: string };
+  /**
    * `ci-fix` of a merge train car (TaskTrigger.carFix), outcome `pushed` with no pushed head of the PR: the fix commit on the car's
    * `tip`, on AutoCraft's branch `branch` of `remote` (owner/name) and recorded in car_fixes.
    */
@@ -369,6 +375,11 @@ export type TaskResult = {
    * (`nothing-to-do`, at the start head) or the pushed merge commit holds (`pushed`).
    */
   mergedDefault?: string;
+  /**
+   * Review kept through someone else's push (src/task/review/steer.ts): the newer head its calls were steered to and took, so the
+   * review covers that head in place of its start head and no delta review of the commits between them follows.
+   */
+  steeredTo?: string;
   /** `fix` (pushed, nothing-to-do): the change to the pull request's title or description its description-only parts ask for. */
   description?: DescriptionChange;
 };
@@ -570,7 +581,7 @@ export type GateStep = (typeof GATE_STEPS)[number];
 export type GateProblemCode =
   | "head-moved" | "protected-path" | "symlink" | "binary" | "mode-change" | "allow-attribute" | "test-deleted" | "test-ignored"
   | "giveaway-wording" | "dependency-kind" | "dependency-licence" | "fmt" | "clippy" | "lint-script" | "package-source" | "build-test" | "too-large" | "out-of-scope" | "blocking" | "push-refused" | "push-denied" | "push-workflows"
-  | "task-ended" | "item-parked" | "item-closed" | "question-open" | "no-goal" | "head-not-accepted";
+  | "task-ended" | "item-parked" | "item-closed" | "question-open" | "no-goal" | "head-not-accepted" | "base-unbuildable";
 export type GateProblem = { step: GateStep; code: GateProblemCode; path?: string; line?: number; detail: string };
 
 /**
@@ -584,7 +595,10 @@ export type GateResult =
   /** `pr`: the pull request the push opened (an `implement` task's own branch). */
   | { pass: true; head: string; pr?: number; steps: { step: GateStep; ok: true }[] }
   /** `cannot`: a step found what only a person can change (the repository's own package sources); the try ends asking. */
-  | { pass: false; step: GateStep; problems: GateProblem[]; infra?: { layer: InfraLayer; error: string }; cannot?: CannotBlock };
+  | { pass: false; step: GateStep; problems: GateProblem[]; infra?: GateInfra; cannot?: CannotBlock };
+
+/** A layer's failure that ended a gate pass. `source`: a build task's source commit was refused for good (SourceRefusedError). */
+export type GateInfra = { layer: InfraLayer; error: string; source?: { commit: string; detail: string; missing: boolean } };
 
 /**
  * GitHub refusing a gate's push for good (`push-denied`; `push-workflows`: a workflow change on a fork, which GitHub lets no app
@@ -789,6 +803,16 @@ export type PassPlan = { prompt: string; kind: KindModule; as?: TurnAs; onTurn?(
  * (`restored`), and found changed.
  */
 export type PassRecord = { plan: unknown; calls: Record<string, { call: string; login?: string; model?: string }>; restored?: true; treeChanged?: true };
+
+/**
+ * How a review run kept through someone else's push was steered to the new head (task_runs.steer_record, src/task/review/steer.ts):
+ * the reviewed head `from`, the new head `to`, when (`at`, epoch ms), each live call that took the message with its seq, and the
+ * live calls that could not take it (`missed`). `done`: every live call was tried. `unchanged`: the new commits leave the pull
+ * request's own diff as it was, so the review covers `to` with no message. The run's executor marks what its own calls did (the
+ * record is the one place that survives a park or restart): `informed`, a call took the record's note in its prompt; `untaken`, a
+ * call ran past the record with no note and was not steered.
+ */
+export type ReviewSteer = { from: string; to: string; at: number; calls: { id: number; seq: number }[]; missed: number[]; done?: true; unchanged?: true; untaken?: true; informed?: true };
 
 /** The report a session returns (design 3.1). */
 /** A car triage session's verdict (TaskResult.carTriage). */

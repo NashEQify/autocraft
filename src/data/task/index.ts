@@ -205,8 +205,8 @@ export async function runningTasksOf(db: Db, ids: number[]): Promise<number[]> {
 /**
  * Whether a task's end leaves what started it in place: a nothing-to-do, a pushing kind that only replied, or a delta review
  * with no accepted verdict. A nothing-to-do moved the item on when it marked parts fixed (a fix that found them made), found
- * that the branch cannot take the default branch's merge (`landing`: the PR goes to a merge batch), or kept the head as it is
- * for a batch (`resolution`).
+ * that the branch cannot take the default branch's merge (`landing`: the PR goes to a merge batch), kept the head as it is
+ * for a batch (`resolution`), or found that a car's base takes no resolution (`carBase`: the PR goes back to the merge queue).
  */
 /** The landing an older release kept in a task's result (`forkWorkflows`, `pushDenied`), which its tries still read as progress. */
 const legacyLanding = (result: TaskResult | null): boolean => {
@@ -215,7 +215,7 @@ const legacyLanding = (result: TaskResult | null): boolean => {
 };
 
 export function endsWithoutProgress(task: { kind: TaskKind; scope: Task["scope"]; pushes: boolean }, outcome: Task["outcome"], result: TaskResult | null): boolean {
-  if (outcome === "nothing-to-do") return !result?.fixedParts?.length && !result?.landing && !result?.resolution && !result?.unclean && !legacyLanding(result);
+  if (outcome === "nothing-to-do") return !result?.fixedParts?.length && !result?.landing && !result?.resolution && !result?.carBase && !result?.unclean && !legacyLanding(result);
   if (outcome !== "replied") return false;
   if (task.pushes) return true;
   return task.kind === "review" && task.scope === "delta" && result?.accepted === undefined;
@@ -380,8 +380,8 @@ type RunDbRow = {
   fault: string | null; error: string | null; end_data: string | null; gate: string | null; turns: number | string; cost: number | string; cost_unreported: number | string; transcript: string | null;
   merged_default: string | null;
 };
-/** Every column but pass_record, which only a resumed try reads (loadPassRecord). */
-const RUN_COLS = kx.cols("task_runs").filter((c) => c !== "pass_record");
+/** Every column but pass_record, which only a resumed try reads (loadPassRecord), and steer_record, which only a review run's steering reads, before and after each of its turns and at its end (loadSteerRecord). */
+const RUN_COLS = kx.cols("task_runs").filter((c) => c !== "pass_record" && c !== "steer_record");
 
 /** What `end_data` holds for an outcome end: the parts of a RunEnd the table has no column for. `error` holds a failed end's `why`. */
 type OutcomeData = { why?: string; result?: TaskResult; cannot?: CannotBlock; pushedHead?: string };

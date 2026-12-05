@@ -137,6 +137,18 @@ CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 -- since 1970) lies ahead and renews it every few seconds; a standby takes an expired lease and moves `epoch`, which fences
 -- the writes of every earlier holder (src/db/fence.ts). Unused on SQLite.
 CREATE TABLE IF NOT EXISTS leader_leases (role TEXT PRIMARY KEY, holder TEXT NOT NULL, epoch INTEGER NOT NULL, expires_ms INTEGER NOT NULL);
+-- The job worker processes (src/jobworker/main.ts), one row each, written by the worker at every beat and removed at its stop:
+-- `id` its lease holder (src/build/holder.ts), its release `version` and the saved-state version it reads (saved_version), when
+-- it started and last beat, its running jobs (`active`) of `room`, its resident memory and event-loop delay, and whether it
+-- drains (claims nothing new). A row whose beat is old belongs to a worker that is gone; the next beat of any worker removes it.
+CREATE TABLE IF NOT EXISTS job_workers (
+  id TEXT PRIMARY KEY,
+  version TEXT, saved_version INTEGER,
+  started_at TEXT, beat_at TEXT,
+  active INTEGER, room INTEGER,
+  rss_mb INTEGER, lag_ms INTEGER,
+  draining INTEGER NOT NULL DEFAULT 0
+);
 -- Never holds a row: on Postgres every write transaction of `pg_write_mode` serializable takes it ROW EXCLUSIVE before its
 -- snapshot, and lock-mode and truly global writes take it SHARE or EXCLUSIVE, so the two kinds never run at once and a
 -- serializable write that waited for a global one reads what it committed (src/db/write-mode.ts). Unused on SQLite.

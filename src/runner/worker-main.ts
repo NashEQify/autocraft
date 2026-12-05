@@ -6,12 +6,14 @@
 // `ended` carries the exit code the job's own process would have exited with (src/runner/exec.ts), so the runner records
 // every end the same way (endJob). `holder` and `epoch` are the lease of the runner's claim, which the job's writes are fenced
 // to (src/db/fence.ts).
-import { appendFileSync, createWriteStream, type WriteStream } from "node:fs";
+import { appendFileSync } from "node:fs";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { startWorkspaceHost, toolHostMode, type WorkspaceHost } from "../build/workspace-host.ts";
 import { openDb } from "../db/open.ts";
-import { runJobScoped, type ScopedJob } from "./exec.ts";
-import { JobScope, routeConsoleToJobs } from "./job-scope.ts";
+import { routeConsoleToJobs } from "./job-scope.ts";
+import { runScopedJob, SETTLE_MS, stallName, watchJobStalls, type JobRun } from "./job-run.ts";
+
+export { SETTLE_MS, STALL_LOG_MS } from "./job-run.ts";
 
 export const POOL_KIND = "pool";
 export type ToWorker =
@@ -39,14 +41,7 @@ export const WORKER_LAG_MAX_MS = 500;
 export const HOST_YIELD_MS = 100;
 export const HOST_YIELD_MAX_MS = 1_000;
 /** Longest wait at a stop for the workspace host to give its serve leases up. */
-const HOST_CLOSE_MS = 5_000;
-/** How long an ended job's leftover work may run on before the worker reports it stuck, and the runner retires the worker. */
-export const SETTLE_MS = 30_000;
-
-type Running = { scope: JobScope; job: ScopedJob; log: WriteStream; step: string | null };
-
-/** An event-loop stall this long is logged with the jobs the worker runs. */
-export const STALL_LOG_MS = 1000;
+export const HOST_CLOSE_MS = 5_000;
 
 export async function workerMain(o: { settleMs?: number } = {}): Promise<void> {
   const settleMs = o.settleMs ?? SETTLE_MS;
@@ -54,7 +49,7 @@ export async function workerMain(o: { settleMs?: number } = {}): Promise<void> {
     if (process.connected) process.send!(m, undefined, undefined, () => undefined);
   };
   routeConsoleToJobs();
-  const jobs = new Map<number, Running>();
+  const jobs = new Map<number, JobRun>();
   const waiting: ToWorker[] = [];
   let db: Awaited<ReturnType<typeof openDb>> | null = null;
   /** The runner's last `hosts` message: the fewest workspaces another hosting worker holds. */
@@ -70,29 +65,13 @@ export async function workerMain(o: { settleMs?: number } = {}): Promise<void> {
       send({ k: POOL_KIND, op: "ended", id: m.id, code: 1 });
       return;
     }
-    const log = createWriteStream(m.logPath, { flags: "a" });
-    log.on("error", (e) => console.error(`job ${m.id}: log not written: ${e.message}`));
     const lease = m.holder !== undefined && m.epoch !== undefined ? { holder: m.holder, epoch: m.epoch } : null;
-    const scope = new JobScope(m.id, (t) => void log.write(t), lease);
-    const job = runJobScoped(m.id, { db, scope, deadlineMin: m.deadlineMin > 0 ? m.deadlineMin : null });
-    jobs.set(m.id, { scope, job, log, step: m.step ?? null });
-    void job.done.then(async (code) => {
-      // A job stopped mid-step ends as its process's exit ended it; one whose step returned leaves shared work running.
-      const cut = !job.isSettled();
-      scope.end({ cut });
-      await new Promise<void>((r) => log.end(r));
+    // A job whose ended work still runs SETTLE_MS later is reported, and the runner retires the worker once its other jobs ended.
+    const run = runScopedJob({ db, id: m.id, lease, logPath: m.logPath, deadlineMin: m.deadlineMin, step: m.step ?? null, settleMs, onStuck: (id) => send({ k: POOL_KIND, op: "stuck", id }) });
+    jobs.set(m.id, run);
+    void run.done.then((code) => {
       jobs.delete(m.id);
       send({ k: POOL_KIND, op: "ended", id: m.id, code });
-      // The job's leftover work unwinds at its next database or GitHub access (JobEndedError); work that does not keeps memory
-      // and timers in this process, which the runner then replaces once its other jobs have ended.
-      if (!cut) return;
-      let timer: NodeJS.Timeout | undefined;
-      const over = await Promise.race([job.settled.then(() => true), new Promise<boolean>((r) => { timer = setTimeout(() => r(false), settleMs).unref(); })]);
-      clearTimeout(timer);
-      if (!over) {
-        console.error(`job ${m.id}: its work still runs ${Math.round(settleMs / 1000)} s after its end`);
-        send({ k: POOL_KIND, op: "stuck", id: m.id });
-      }
     });
   };
   const handle = (m: ToWorker): void => {
@@ -151,11 +130,6 @@ export async function workerMain(o: { settleMs?: number } = {}): Promise<void> {
     lag.reset();
   }, BEAT_MS);
   // A timer that fires late means something held the event loop; the jobs running then are the suspects. Only logs.
-  let expected = Date.now() + 100;
-  setInterval(() => {
-    const late = Date.now() - expected;
-    expected = Date.now() + 100;
-    if (late >= STALL_LOG_MS) console.error(`event loop stalled ${Math.round(late)} ms; running: ${[...jobs].map(([id, r]) => `${id}${r.step ? ` ${r.step}` : ""}`).join(", ") || "none"}`);
-  }, 100).unref();
+  watchJobStalls(() => [...jobs].map(([id, r]) => stallName(id, r)));
   send({ k: POOL_KIND, op: "ready" });
 }

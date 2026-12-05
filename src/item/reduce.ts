@@ -24,6 +24,7 @@ import { dismissMessage, reviewersOf } from "../task/takeover-text.ts";
 import { ruleTakesUp } from "../runner/core-route.ts";
 import { followUpEffects, postMergeEffects, postMergeReviewDue } from "../effects/followups.ts";
 import { endItemSessions, stopTasks } from "../task/stop.ts";
+import { steerKeptReviews } from "../task/review/steer.ts";
 import { noteStep } from "./step-stats.ts";
 import { actorOf, emit, eventKeyOf, eventLine, isItemEvent, LINE_KINDS, recheckLine } from "./events.ts";
 import { itemDomain } from "../db/domains.ts";
@@ -87,6 +88,8 @@ export type ReduceDeps = {
   stopTasks: typeof stopTasks;
   /** Ends the sessions and workspaces of an item that stopped (parked, merged, closed). */
   endItemSessions: typeof endItemSessions;
+  /** For someone else's push that kept running reviews (Intent.steer): steers their live calls to the new head; called after the commit. */
+  steerReviews: typeof steerKeptReviews;
   /** An item's autorepin pins from GitHub, for the registered poll; called outside the transaction. */
   readPins: typeof readPins;
   /** A rule-approved PR head's sensitive-content reasons from GitHub into the loader's cache, before the transaction. */
@@ -123,6 +126,7 @@ export const REDUCE_DEPS: ReduceDeps = {
   // Through wrappers: src/task/stop.ts sits in an import cycle with this module's importers.
   stopTasks: (db, ids, at) => stopTasks(db, ids, at),
   endItemSessions: (db, item, at, why) => endItemSessions(db, item, at, why),
+  steerReviews: (db, item, taskIds, head) => steerKeptReviews(db, item, taskIds, head),
 };
 
 const depsOf = (d?: Partial<ReduceDeps>): ReduceDeps => (d ? { ...REDUCE_DEPS, ...d } : REDUCE_DEPS);
@@ -228,6 +232,8 @@ export type Intent = {
   release: { batch: number; head: string; by: string; why: string } | null;
   /** Why the requests this intent takes out did not run, when the event alone does not say (a refused update). */
   dropWhy?: string;
+  /** Someone else's push to `head` kept these running reviews: after the commit their calls are steered to it (ReduceDeps.steerReviews). */
+  steer?: { taskIds: number[]; head: string };
 };
 
 /** What applyIntent reads beside the row: the facts before the event, and for a run's end its task and how the run ended. */
@@ -337,8 +343,12 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
           it.line = `${event.pusher ?? "Someone"} pushed ${short(event.head)}, under our push ${short(from)}: the branch went back${again.length ? `; part${again.length > 1 ? "s" : ""} ${again.join(", ")} planned again` : ""}`;
         }
         if (goesOn.length) {
+          // Its live calls are sent the new commits after the commit when steering can reach them (steerKeptReviews); otherwise, or
+          // when the review ends with a finding or a question, the delta review of the commits follows it.
+          it.steer = { taskIds: goesOn.map((t) => t.id), head: event.head };
           const which = goesOn.map((t) => `review task ${t.id} goes on at ${short(t.headAtStart)}`).join(", ");
-          const after = `${which}, and the commits after ${goesOn.length > 1 ? "them are reviewed when they end" : "it are reviewed when it ends"}`;
+          const many = goesOn.length > 1;
+          const after = `${which}; its calls are sent the new commits where they can take them, and the commits are reviewed after ${many ? "them" : "it"} where ${many ? "they" : "it"} cannot`;
           // The branch going back sets a line of its own: the review's goes after it.
           it.line = it.line === null ? `${event.pusher ?? "Someone"} pushed ${short(event.head)}; ${after}` : `${it.line}; ${after}`;
         }
@@ -734,8 +744,10 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
       // A post-merge review's findings are filed as issues (postMergeEffects), not added as parts of the merged row.
       if (!(task.kind === "review" && task.scope === "post-merge")) addFindings(row, task, result, result.recommendation);
       reviewEnds(row, task, result, false);
+      steeredOn(row, task, result);
       if (task.kind === "review" && task.scope === "delta") {
-        if (result.accepted === true) row.acceptedHead = task.headAtStart;
+        // A delta review steered to a newer head (TaskResult.steeredTo) accepted the commits up to that head.
+        if (result.accepted === true) row.acceptedHead = result.steeredTo ?? task.headAtStart;
         else if (result.accepted === false && !result.question) {
           it.asks.push({
             kind: "author-work",
@@ -750,6 +762,9 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
     }
     case "nothing-to-do": {
       done("nothing-to-do", result);
+      // A car base that takes no resolution (gone from GitHub, or its source refused): the refusal onto it ends, so the same
+      // conflict does not start again, and the PR goes back to the merge queue, which asks again onto its current base.
+      if (task.kind === "conflict" && result.carBase && row.mergeRefused?.conflict?.main === result.carBase.base) row.mergeRefused = null;
       // A fix that found its parts already made at this head marks them fixed there, as a push would.
       const fixed = result.fixedParts?.length ? fixedBy(task, result) : new Set<number>();
       if (fixed.size) row.parts = row.parts.map((p) => (fixed.has(p.n) && p.state !== "dropped" ? { ...p, state: "fixed", fixedAt: task.headAtStart ?? undefined } : p));
@@ -787,6 +802,19 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
   }
   // A fix that made no progress while its parts stay planned counts as a failed try, and step() asks at the second.
   if (task.kind === "fix" && taskData.endsWithoutProgress(task, end.outcome, result) && fns.retryRule(tries, { end: "trigger-holds" }, at).type === "failed-twice") fixStops(row, task, { kind: "stalled" });
+}
+
+/**
+ * A review of a pull request other than a delta review, kept through someone else's push and steered to its newer head
+ * (TaskResult.steeredTo), that started at the accepted head: it read the commits up to that head, so they are accepted as a delta
+ * review's acceptance would, and no delta review of them follows (check 8). A full review has no accept/reject verdict, so only one
+ * that ended with no finding and no question moves the accepted head; one that flags something leaves it, and the delta review of
+ * the commits (and its verdict) follows. A review that started elsewhere leaves the accepted head too.
+ */
+function steeredOn(row: ItemRow, task: Task, result: TaskResult): void {
+  if (!result.steeredTo || row.kind !== "pr" || task.kind !== "review" || task.scope === "delta" || task.scope === "post-merge") return;
+  if (result.question || result.findings?.length) return;
+  if (task.headAtStart !== null && task.headAtStart === row.acceptedHead) row.acceptedHead = result.steeredTo;
 }
 
 /**
@@ -1234,7 +1262,7 @@ const WOULD_WRITE = new Error("core: the re-check writes");
 
 /** The seams that write. In a re-check's run on a read snapshot each throws WOULD_WRITE instead. */
 const WRITES = ["ensureItemRow", "writeItemRow", "insertEventLine", "insertTask", "moveTask", "insertRun", "answer", "ask", "withdraw", "enqueue",
-  "onMainCi", "emit", "releaseEjection", "stopTasks", "endItemSessions"] as const satisfies readonly (keyof ReduceDeps)[];
+  "onMainCi", "emit", "releaseEjection", "stopTasks", "endItemSessions", "steerReviews"] as const satisfies readonly (keyof ReduceDeps)[];
 
 function dryDeps(d: ReduceDeps): ReduceDeps {
   const refuse = () => Promise.reject(WOULD_WRITE);
@@ -1348,6 +1376,14 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     for (const id of cancelIds) if (await d.moveTask(db, id, LIVE, { state: "cancelled", at })) { wrote = true; cancelled.push(id); }
     for (const m of it.moves) if (await d.moveTask(db, m.id, m.from, m.patch)) { wrote = true; if (m.patch.state === "cancelled") cancelled.push(m.id); else if (m.patch.state === "done") endedDone.push(m.id); }
     row1 = withDropped(row1, intentDrops(original, row1, it, event, liveList(facts0), task, cancelled, at));
+    // The reviews someone else's push kept are steered to its head once the step committed: git, the workspace and the calls'
+    // leases are reached outside the transaction. A failure leaves them unsteered, and their delta review follows as before.
+    const steer = it.steer;
+    if (steer && db.inTransaction("write")) {
+      db.afterCommit(async () => {
+        await d.steerReviews(db, item, steer.taskIds, steer.head).catch((e: unknown) => console.error(`reviews of ${itemId(item)} not steered to ${short(steer.head)}: ${e instanceof Error ? e.message : String(e)}`));
+      });
+    }
     if (event?.kind === "withdraw") {
       // A Task Runner claimed a queued task between the facts and the move: that task runs on, and a withdraw that ended nothing is refused.
       const claimed = it.moves.filter((m) => !cancelled.includes(m.id)).map((m) => m.id);

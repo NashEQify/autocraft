@@ -12,6 +12,7 @@ import { OFF, stageOfStep } from "../stages/registry.ts";
 import { byOfJob } from "../github/guard.ts";
 import { stepDeadlineMin } from "./deadlines.ts";
 import type { Db } from "../db/index.ts";
+import type { ClaimRules } from "../data/jobs/index.ts";
 
 /** `cliOnly`: set from the command line only; the dashboard's run-step form does not offer it and refuses it. */
 type Base = { name: string; label: string; help?: string; required?: boolean; cliOnly?: boolean };
@@ -60,6 +61,25 @@ export const perItemLane = (params: Params | string | null | undefined): boolean
   const lane = laneOf(params);
   return lane === APPROVED_LANE || lane === ITEM_LANE;
 };
+
+/** The `number` param of a job (a security finding), or null. */
+export function numberOfParams(params: string): number | null {
+  try { const n = (JSON.parse(params) as { number?: unknown }).number; return typeof n === "number" ? n : null; } catch { return null; }
+}
+
+/** The `task` param of a core task job (src/runner/core-schedule.ts), or null. */
+export function taskOfParams(params: string): number | null {
+  try { const n = (JSON.parse(params) as { task?: unknown }).task; return typeof n === "number" ? n : null; } catch { return null; }
+}
+
+/**
+ * What the claim of queued job `job` checks beside its row (claimJob): its step, repo, item, task and lane, the step's repo cap
+ * (`cap`, the setting step_parallel: Infinity for none), the steps of its exclusive group, and its log file `logPath`.
+ */
+export function claimRulesOf(job: { step: string; repo: string | null; params: string }, step: StepDef, steps: ReadonlyMap<string, StepDef>, cap: number, logPath: string): ClaimRules {
+  const mutexSteps = step.exclusive ? [...steps.values()].filter((x) => x.exclusive === step.exclusive).map((x) => x.name) : [];
+  return { step: step.name, repo: job.repo, number: numberOfParams(job.params), task: taskOfParams(job.params), lane: laneOf(job.params), cap: cap === Infinity ? null : cap, mutexSteps, logPath };
+}
 
 export type StepContext = {
   db: Db;

@@ -5,7 +5,7 @@
 // each with output to a per-job log file, and stops jobs whose cancel was requested. The runner runs the autopilot (queues jobs while the
 // pipeline switch is on) and puts jobs that a stop or an earlier runner left
 // unfinished back in the queue to resume (src/runner/resuming.ts).
-import { JobLogCopy, pruneJobLogs } from "./job-log.ts";
+import { JobLogCopy, logsDir, pruneJobLogs } from "./job-log.ts";
 import { mkdirSync, utimesSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -25,7 +25,7 @@ import { now, pruneJobs, scrub } from "./jobs.ts";
 import { noteStopped, noteStopping, reclaimExpired, recoverJobs } from "./lifecycle.ts";
 import { OffThread } from "./offthread.ts";
 import { rootSection, section } from "../loop-sections.ts";
-import { laneOf, loadSteps, modelsOf, usesClaude, type Params, type StepDef } from "./steps.ts";
+import { claimRulesOf, laneOf, loadSteps, modelsOf, numberOfParams, usesClaude, type Params, type StepDef } from "./steps.ts";
 import { jobBlock, STEP_PARALLEL_KEY, wantOf } from "./concurrency.ts";
 import { queueRoomPass } from "../agents/call.ts";
 import { TRY_STEP } from "../build/workspace-session.ts";
@@ -58,7 +58,7 @@ import { JobHost } from "./job-host.ts";
 
 export { deadlineError, noProgressError } from "./job-host.ts";
 
-export const logsDir = (): string => envVar("RUNNER_LOGS") ?? join(homedir(), ".cache/autocraft-logs/jobs");
+export { logsDir };
 
 export function runnerLockPath(): string {
   const dir = envVar("LOCK_DIR") ?? join(homedir(), ".cache/autocraft-logs");
@@ -125,16 +125,6 @@ export type RunnerOptions = {
 
 /** An error as the health check shows it: one scrubbed line. */
 const errorText = (e: unknown): string => scrub(((e as Error)?.message ?? String(e)).replace(/\s+/g, " ").trim()).slice(0, 200);
-
-/** The `number` param of a job (a security finding), or null. */
-function numberOfParams(params: string): number | null {
-  try { const n = (JSON.parse(params) as { number?: unknown }).number; return typeof n === "number" ? n : null; } catch { return null; }
-}
-
-/** The `task` param of a core task job (src/runner/core-schedule.ts), or null. */
-function taskOfParams(params: string): number | null {
-  try { const n = (JSON.parse(params) as { task?: unknown }).task; return typeof n === "number" ? n : null; } catch { return null; }
-}
 
 /** The calls a job makes as the start test reads them: its repo and step, and the item a lane job works on (its `number`). */
 export function jobCalls(step: string, repo: string | null, params: string): JobCalls {
@@ -823,11 +813,10 @@ export class Runner {
     const deadlineMin = this.host.deadline(stepName, q.limit ?? undefined, limits);
     const logPath = this.host.logPath(id);
     const logCopy = JobLogCopy.open(id, logPath, cursor);
-    const mutexSteps = step.exclusive ? [...steps.values()].filter((x) => x.exclusive === step.exclusive).map((x) => x.name) : [];
     // One guarded statement: a command-line run cannot take the step in between.
-    const epoch = await claimJob(this.db, { id, holder: this.holder, step: stepName, repo: q.repo, number: numberOfParams(q.params), task: taskOfParams(q.params), lane: laneOf(q.params), cap: cap === Infinity ? null : cap, mutexSteps, logPath });
+    const epoch = await claimJob(this.db, { ...claimRulesOf(q, step, steps, cap, logPath), id, holder: this.holder });
     if (epoch === null) return null;
-    return await this.host.start(q, stepName, epoch, logPath, logCopy, deadlineMin, limits, pooled);
+    return await this.host.start(q, stepName, epoch, logPath, logCopy, deadlineMin, limits, pooled ? "pool" : "spawn");
   }
 
   /**
@@ -835,7 +824,7 @@ export class Runner {
    * once, writing nothing. The new leader's recover() resumes or fails the jobs, as after a crash.
    */
   abandon(): void {
-    this.host.abandon();
+    void this.host.abandon();
   }
 
   /** Resolves when every running job has ended. */
