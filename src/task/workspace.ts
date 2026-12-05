@@ -11,7 +11,7 @@ import type { WorkspaceRow } from "../data/build/index.ts";
 import { updateSession } from "../data/task/index.ts";
 import { listEnvs, sessionEnvProblem } from "../build/envs.ts";
 import { guardedApi, inClusterApi, type KubeApi } from "../build/kube-api.ts";
-import { latestSeedFetch, seedFetchFailure, seedFetchIdle, seedFetchNeed, startSeedFetch } from "../build/workspace-fetch.ts";
+import { latestSeedFetch, seedFetchFailure, seedFetchIdle, seedFetchNeed, seedFetchSettled, startSeedFetch } from "../build/workspace-fetch.ts";
 import { availableToolchains, isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { READY_LIMIT_MS, SEED_LIMIT_MS, sourceArchive } from "../build/workspace-launch.ts";
 import {
@@ -87,7 +87,8 @@ export async function sessionEnv(db: Db): Promise<string> {
 /**
  * A workspace ready at `seed.ref` for the session, recorded on the session as its workspace and head. The session's live one is
  * resumed when parked and reseeded at the seed, so every task starts from a clean tree (follow-up turns of a task keep theirs,
- * as they call this once); a lost one, or one whose reseed failed, is ended and made again once. A workspace that does not get
+ * as they call this once); the reseed first waits for a seed fetch still running on the workspace (seedFetchSettled). A lost
+ * one, or one whose reseed failed, is ended and made again once. A workspace that does not get
  * ready within the ready limit, or fails, is an infra failure of layer workspace. The run's `own` workspace (RunWorkspace), when it is
  * the session's live one at this seed, is taken as made: never reseeded, since nothing ran in its tree yet.
  */
@@ -130,6 +131,13 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
     e.log(`item session ${session.id}: workspace ${cur!.id} goes on for the run that requested it (${cur!.state})`);
   }
   let seeded: { dependencies: DependencyFetch; upstreams?: UpstreamClones };
+  // A seed fetch an earlier task left running on the workspace, in this process or another, ends before the reseed swaps its tree.
+  if (usable && !own) {
+    await seedFetchSettled(db, id, {
+      stop, now, ...(e.pollMs !== undefined && { pollMs: e.pollMs }),
+      onWait: () => e.log(`item session ${session.id}: workspace ${id} waits for its seed fetch to end before the reseed`),
+    });
+  }
   for (;;) {
     const ready = await readyRow(e, id);
     // A workspace a stop ended reads as lost: the stop, never a new workspace.

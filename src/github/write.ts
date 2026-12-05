@@ -336,9 +336,9 @@ export class UnsettledError extends Error {}
 const onceKey = (...parts: unknown[]): string => createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 32);
 
 /** What tells two comments with the same text apart: what they answer (a decision, card, comment, command, action, call or repin), or the commit they are about: the `head` an ask is made at, the commit a push note reports (`to`). */
-const answered = (d: Details): unknown[] => ["decision", "card", "comment", "command", "action", "call", "repin", "head", "to"].map((k) => d[k] ?? null);
-/** Whether the details name by id what the comment answers: a comment with the same text and id is then the same one. */
-const answersOne = (d: Details): boolean => ["decision", "card", "comment", "action", "call", "repin"].some((k) => d[k] !== undefined && d[k] !== null);
+const answered = (d: Details): unknown[] => [...["decision", "card", "comment", "command", "action", "call", "repin", "head", "to"].map((k) => d[k] ?? null), ...(d.groom === undefined ? [] : [d.groom])];
+/** Whether the details name by id what the comment answers: a comment with the same text and id is then the same one. `groom`: the references a grooming comment names (src/groom/act.ts). */
+const answersOne = (d: Details): boolean => ["decision", "card", "comment", "action", "call", "repin", "groom"].some((k) => d[k] !== undefined && d[k] !== null);
 
 const earlier = new WeakMap<Db, Map<string, Promise<Awaited<ReturnType<typeof loadMadeBefore>>>>>();
 /** A resumed job's rows from before its run started: they cannot change while it runs, so every write of the run shares one read. */
@@ -670,6 +670,15 @@ export async function ghEditComment(w: Writer, g: CommentGrant, exec: Exec, acti
   const body = posted(note, text);
   return viaGh(w, idOf(w, g), exec, action, refOf(o.repo, o.number), { ...details, text: body, comment: o.commentId },
     ["api", "-X", "PATCH", `repos/${slugOf(o.repo)}/issues/comments/${o.commentId}`, "-F", "body=@-"], body);
+}
+
+/** Replaces an issue's title and body (`gh issue edit`); `action` is the audit action of the caller's stage. */
+export async function ghEditIssue(w: Writer, g: Grant, exec: Exec, action: string, o: { repo: string; number: number; title: string; body: string }, note: Note, details: Details = {}): Promise<ExecResult> {
+  covers(g, o.repo, o.number);
+  exec = await laneExec(w, g, exec);
+  const body = posted(note, o.body), title = scrub(o.title);
+  return viaGh(w, idOf(w, g), exec, action, refOf(o.repo, o.number), { ...details, title, text: body },
+    ["issue", "edit", String(o.number), "--repo", `${slugOf(o.repo)}`, "--title", title, "--body-file", "-"], body);
 }
 
 /** A PR description's text as compared: line ends as `\n`. */
