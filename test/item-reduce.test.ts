@@ -473,6 +473,31 @@ test("new code tries again what failed for AutoCraft's own fault and what waits 
   }
 });
 
+test("a question next() asks again unchanged stays open instead of being withdrawn and asked again", async () => {
+  const db = await testDb();
+  try {
+    const by = { login: "mira", at: T0, via: "github" as const };
+    const a: Ask = { kind: "failed-twice", text: "Update from the default branch failed twice at h1. Try again, or answer with instructions?", recommendation: [], options: [], cause: { kind: "failed-twice", head: "h1", task: "update", taskId: 7 } };
+    const { s, deps } = world([rowOf(1, { goal: "merge", approved: by, started: by })], () => ({ type: "ask", ask: a, why: "the update failed twice" }));
+    let open: Question | null = null;
+    let asks = 0, withdrawals = 0;
+    const load = deps.loadFacts!;
+    deps.loadFacts = async (...args) => {
+      const f = await load(...args);
+      return f && ({ ...f, question: open && structuredClone(open) } as Facts);
+    };
+    // The stored copy comes back from JSON, as the questions table returns it.
+    deps.ask = async (_db, item, q, when) => { asks++; open = JSON.parse(JSON.stringify({ id: asks, item, ...q, options: q.options ?? [], taskId: 7, askedAt: when, inbox: [], state: "open" })) as Question; return open; };
+    deps.withdraw = async () => { withdrawals++; open = null; };
+    for (const min of [1, 2, 3]) await recheckItem(db, key(1), at(min), "sweep", { deps });
+    assert.equal(asks, 1, "asked once");
+    assert.equal(withdrawals, 0, "never withdrawn to be asked again");
+    assert.equal(s.rows.get(itemId(key(1)))!.state, "asking");
+  } finally {
+    await db.close();
+  }
+});
+
 test("a review stopped on a question that the change is too large to review runs once new code is deployed", async () => {
   const db = await connectDb(":memory:");
   try {
