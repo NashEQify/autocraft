@@ -136,7 +136,8 @@ const CHECKPOINT_SH = diffScript("checkpoint");
 
 /**
  * What is in flight between passes. One state is shared by every environment's pass: each per-workspace entry swept at the end
- * of a pass carries the environment it belongs to, so a pass drops only its own environment's entries (sweepOwn).
+ * of a pass carries the environment it belongs to, so a pass drops only its own environment's entries (sweepOwn), also when the
+ * pass fails; the entries of an environment that gets no pass (deleted, or a warm writer) are dropped by workspacePass (sweepUnpassed).
  */
 export class WorkspaceState {
   busy = new Map<number, Promise<void>>();
@@ -216,15 +217,25 @@ export async function workspacePass(d: LauncherDeps, state: WorkspaceState): Pro
   const envs = (await loadEnvPass(d.db, "workspace")).envs;
   const session = sessionEnvs(envs);
   const sessionEnv = session.length === 1 ? session[0]!.id : null;
+  const passed = new Set<string>();
   for (const env of envs) {
     const s = envSettings(env);
     if (s.warmWriter) continue;
+    passed.add(env.id);
+    const c: Ctx = { d, state, api, env, s, now: d.now ?? Date.now, pass: { rows: [], calls: new Map(), bound: new Map(), queuedSince: new Map() }, release: new Map(), waitPark: null, promises: env.id === sessionEnv, unusable: null };
     try {
-      await envPass({ d, state, api, env, s, now: d.now ?? Date.now, pass: { rows: [], calls: new Map(), bound: new Map(), queuedSince: new Map() }, release: new Map(), waitPark: null, promises: env.id === sessionEnv, unusable: null });
+      await envPass(c);
     } catch (e) {
       d.log(`workspace launcher: ${env.id}: ${(e as Error).stack ?? e}`);
+      // The pass stopped before its own sweep: run it, or this environment's entries stay while only its pass drops them.
+      try {
+        sweepOwn(c, await liveRows(c));
+      } catch (e2) {
+        d.log(`workspace launcher: ${env.id}: sweep: ${(e2 as Error).stack ?? e2}`);
+      }
     }
   }
+  sweepUnpassed(state, passed);
 }
 
 const liveRows = async (c: Ctx): Promise<WorkspaceRow[]> =>
@@ -309,6 +320,13 @@ function sweepOwn(c: Ctx, owned: readonly WorkspaceRow[]): void {
   const { state } = c;
   for (const m of [state.unknownSince, state.checkpointTried, state.prepareTries, state.seedTries, state.resizeNoted, state.lowerFailed]) {
     for (const [id, t] of m) if (t.env === c.env.id && !live.has(id)) m.delete(id);
+  }
+}
+
+/** Drops the per-workspace entries of the environments that got no pass this round (deleted, or a warm writer): no pass of theirs will sweep them. */
+function sweepUnpassed(state: WorkspaceState, passed: ReadonlySet<string>): void {
+  for (const m of [state.unknownSince, state.checkpointTried, state.prepareTries, state.seedTries, state.resizeNoted, state.lowerFailed]) {
+    for (const [id, t] of m) if (!passed.has(t.env)) m.delete(id);
   }
 }
 
