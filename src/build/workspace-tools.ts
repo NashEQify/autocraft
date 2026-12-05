@@ -19,7 +19,7 @@ import { adoptSeedFetches, DEPENDENCIES_CALL_MS, fetchDependencies, latestSeedFe
 import { READY_LIMIT_MS } from "./workspace-launch.ts";
 import { isHeavyCommand, workspaceCpu, workspaceCpuIo } from "./workspace-cpu.ts";
 import { BUILD_CONTAINER } from "./workspace-pods.ts";
-import { awaitBuildStart, buildCallWait, buildEnd, buildPodOf, buildPodsOn, keepMoving, markKilled, NO_OUTPUT, resumeMoved, runsInBuildPod, startBuildPod, stopBuildCall, workspaceHelperBuilds, type BuildCommand } from "./workspace-build.ts";
+import { awaitBuildStart, buildCallWait, buildEnd, buildPodOf, buildPodsOn, buildTreeChange, keepMoving, markKilled, NO_OUTPUT, resumeMoved, runsInBuildPod, startBuildPod, stopBuildCall, workspaceHelperBuilds, type BuildCommand } from "./workspace-build.ts";
 import { releaseAgentBuildSlot } from "./agent-build-slots.ts";
 import type { InfraLayer } from "../task/contract.ts";
 import { CALL_GRACE_MS, cleanOutput, EXEC_START, ExecStartError, isWorkspaceInfra, resumeWorkspace, startedHelper, takeCallNumber, type StartedRaw, type WsHeader, type WsRaw } from "./workspaces.ts";
@@ -95,9 +95,11 @@ type Acct = { ms?: number; bytes?: number; bg?: 1; limit?: number; ref?: number;
 /**
  * A command handed back to the session while the job goes on making its build pod (quota, an agent build slot): what makes the
  * pod again when a restarted job lost that wait (the row's args cut long strings). Stored on its row, never shown to the session;
- * `stdin`: the command has stdin, which the first look wrote to the volume.
+ * `stdin`: the command has stdin, which the first look wrote to the volume. `pod`, `baseCommit`, `restoredAt`: the tree it was
+ * queued for (workspace-build.ts BuildTree), so a job that makes the pod again after a restart does not run it on another tree;
+ * a row stored before they were kept has none of them.
  */
-type Later = { cwd: string; command: string; limitSec: number; stdin?: true };
+type Later = { cwd: string; command: string; limitSec: number; stdin?: true; pod?: string; baseCommit?: string | null; restoredAt?: string | null };
 /**
  * `infra`: AutoCraft's infrastructure failed the call, not the session's work; `layer`: which layer, when the tool knows it;
  * `start`: the call hit a start deadline, of its exec into the pod (`exec`) or of the relay waiting for its result (`relay`);
@@ -558,7 +560,10 @@ export class WorkspaceSession {
           await markCalls(this.db, [{ id: row, where: ["running"], set: { progress: null } }]);
           cmd.later = true;
           this.createLater(row, cmd, build, started.bound);
-          const later: Later = { cwd, command, limitSec, ...(a.stdin !== undefined && { stdin: true as const }) };
+          const later: Later = {
+            cwd, command, limitSec, ...(a.stdin !== undefined && { stdin: true as const }),
+            ...(started.at && { pod: started.at.pod, baseCommit: started.at.baseCommit, restoredAt: started.at.restoredAt }),
+          };
           if (background) return { text: JSON.stringify({ id: row }), acct: { bg: 1, limit: limitSec, later: 1 }, later };
           const q = this.queued(row, cmd, started.bound, waited?.since);
           return { ...q, acct: { ...q.acct, later: 1 }, later };
@@ -827,14 +832,46 @@ export class WorkspaceSession {
   /**
    * Shell call `id` (call `n`), whose build pod an earlier job went on making (Later on its row) and which has no call files: a
    * restart lost that wait. Makes its pod again, as createLater, unless a pod of it exists or the command was seen ending.
-   * Returns whether it now waits for its pod.
+   * Returns whether it now waits for its pod. Calls that come while one runs share it, so a command gets one loop that makes
+   * its pod, which a kill stops.
    */
-  private async relaunch(id: number, n: number): Promise<boolean> {
+  private relaunch(id: number, n: number): Promise<boolean> {
+    const pending = this.relaunching.get(id);
+    if (pending) return pending;
+    const p = this.relaunchOnce(id, n).finally(() => {
+      if (this.relaunching.get(id) === p) this.relaunching.delete(id);
+    });
+    this.relaunching.set(id, p);
+    return p;
+  }
+
+  /** The relaunch of each shell call under way, by row. */
+  private readonly relaunching = new Map<number, Promise<boolean>>();
+
+  /**
+   * relaunch, once. A command whose workspace left the tree it was queued for (a new pod, a new commit) is not run: the wait
+   * that would have ended it so was lost with the restart. Its slot or place goes back, its call is marked killed so no later
+   * job makes its pod, and shell_status reports why it never started, charging nothing.
+   */
+  private async relaunchOnce(id: number, n: number): Promise<boolean> {
     if (this.creating.has(id)) return true;
     const c = this.cmds.get(id);
     if (!c?.later || c.endMs !== null) return false;
     const later = laterOf((await this.rowOf(id))?.result ?? null);
     if (!later || (await buildPodOf(this.io(), n).catch(() => undefined)) !== null) return false;
+    if (later.pod !== undefined) {
+      const changed = await buildTreeChange(this.io(), { pod: later.pod, baseCommit: later.baseCommit ?? null, restoredAt: later.restoredAt ?? null }).catch(() => undefined);
+      // An unread workspace: the next look tries again.
+      if (changed === undefined) return false;
+      if (changed !== null) {
+        await releaseAgentBuildSlot(this.db, this.workspaceId, n).catch((e: unknown) => console.error(`workspace ${this.workspaceId} command ${n}: the agent build slot was not given back (the launcher's pass does): ${(e as Error)?.message ?? e}`));
+        // Unmarked (a failed exec), the call reads as never started, and the next job finds the same change.
+        await markKilled(this.io(), n).catch(() => null);
+        c.endMs = 0;
+        this.creating.set(id, { n, why: changed, stopped: false, failed: changed, done: Promise.resolve() });
+        return false;
+      }
+    }
     c.build = true;
     this.createLater(id, c, { n, limitSec: later.limitSec, cwd: later.cwd, command: later.command, ...(later.stdin && { stdinKept: true as const }) }, "the build pod is being made again after a runner restart");
     return true;
@@ -914,7 +951,9 @@ export class WorkspaceSession {
       await new Promise((res) => setTimeout(res, Math.min(2000, left)));
       r = await this.exec(["status", String(n), "--since", String(this.seen.get(id) ?? 0)], { maxOut: RUN_OUT, timeoutMs: 30_000 });
     }
-    const lost = r.header?.kind === "error" && r.header.code === "nocall" ? this.creating.get(id)?.failed : null;
+    // A command whose pod was never made: no call files, or the call marked killed when it was not run (relaunchOnce).
+    const neverRan = (r.header?.kind === "error" && r.header.code === "nocall") || (r.header?.kind === "status" && r.header.state === "killed");
+    const lost = neverRan ? this.creating.get(id)?.failed : null;
     if (lost) {
       this.creating.delete(id);
       const c = this.cmds.get(id);
@@ -927,7 +966,8 @@ export class WorkspaceSession {
     // A command known to run in the workspace pod has no moved pod; one a restarted job rebuilt from its row may have.
     if (!ended && this.cmds.get(id)?.build !== false) await resumeMoved(this.io(), n);
     const c = this.cmds.get(id);
-    const ms = c && ended ? this.ended(c) : h.ms;
+    // Charged once, when first seen ending: a later read (one that reads a never-started call killed) charges the same.
+    const ms = c && ended ? c.endMs ?? this.ended(c) : h.ms;
     if (c && ended) await this.slotEnded(c);
     this.seen.set(id, h.bytes);
     const body = cleanOutput(cutMiddle(r.body, OUTPUT_CAP + 2048));
@@ -1245,7 +1285,9 @@ function laterOf(json: string | null): Later | null {
   try {
     const l = (JSON.parse(json ?? "null") as { later?: Partial<Later> } | null)?.later;
     if (typeof l?.command !== "string" || typeof l.cwd !== "string" || typeof l.limitSec !== "number") return null;
-    return { cwd: l.cwd, command: l.command, limitSec: l.limitSec, ...(l.stdin === true && { stdin: true as const }) };
+    const orNull = (v: unknown): v is string | null => v === null || typeof v === "string";
+    const tree = typeof l.pod === "string" && orNull(l.baseCommit) && orNull(l.restoredAt) ? { pod: l.pod, baseCommit: l.baseCommit, restoredAt: l.restoredAt } : {};
+    return { cwd: l.cwd, command: l.command, limitSec: l.limitSec, ...(l.stdin === true && { stdin: true as const }), ...tree };
   } catch {
     return null;
   }
