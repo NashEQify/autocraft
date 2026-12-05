@@ -8,6 +8,7 @@ import { absolute } from "../../build/artifacts.ts";
 import { loadArtifactFiles, loadLogTails, loadTasks } from "../../data/build/index.ts";
 import { FORMAT_ARTIFACT, FORMAT_SCRIPT, gitFormatDiff } from "./format.ts";
 import { rustPlan } from "../../worker/rust.ts";
+import { CLIPPY_COMMAND } from "../../worker/rust-targets.ts";
 import type { Db } from "../../db/index.ts";
 
 export const CLIPPY_ARTIFACT = "clippy.txt";
@@ -16,12 +17,6 @@ export const CLIPPY_ERR_ARTIFACT = "clippy-err.txt";
 export const LINT_FILES_MAX = 40;
 /** Characters of one diagnostic's rendered text kept for the model. */
 const RENDERED_CAP = 2000;
-
-/**
- * The lint task's clippy invocation. The warm producer (src/worker/rust.ts warmPlan) runs it too, so a warm start's clippy
- * finds its check units built; change it here only, so the two cannot drift apart.
- */
-export const CLIPPY_COMMAND = "cargo clippy --offline --locked --workspace --all-targets -- -D warnings";
 
 // The step ends in `true`: clippy exits non-zero on findings, and the artifacts must come back either way. The JSON message
 // format changes only the output, not what cargo builds, so the warm producer's units still match.
@@ -138,9 +133,7 @@ export const artifactText = async (db: Db, taskId: number, name: string): Promis
 
 /** Characters of a failed step's log kept for the model. */
 export const STEP_TAIL_BYTES = 4000;
-// The name of rustPlan's first step, written out: src/worker/rust.ts imports this module, so nothing at its top level may call
-// into rust.ts (its constants are not set yet when rust.ts is loaded first).
-export const FETCH_STEP = "fetch deps";
+export const FETCH_STEP = rustPlan({ test: false })[0]!.name;
 /** Cargo's refusal under `--locked`, or pnpm's under `--frozen-lockfile`, to rewrite a lock file that no longer matches the manifests. */
 export const LOCKED_REFUSAL = /--locked was passed|needs to be updated but --locked|cannot update the lock file|ERR_PNPM_OUTDATED_LOCKFILE/i;
 
