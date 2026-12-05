@@ -369,9 +369,13 @@ async function earlierNote(db: Db, task: Task, session: ItemSession, run: TaskRu
  * The PR diff text the session gets. A diff GitHub does not serve is not placed for a kind other than review: the session has
  * the tree. A review reads it from git (prDiffOrGit), and a diff neither gives ended its run before the seed (reviewBeforeRun).
  */
-async function placedDiff(db: Db, task: Task, d: InputDeps): Promise<string | null> {
+async function placedDiff(db: Db, task: Task, d: InputDeps, movedOk: boolean): Promise<string | null> {
   const r = await d.prDiff(db, task);
   if (!r || (!r.ok && r.tooLarge)) return null;
+  if (!r.ok && r.moved !== undefined) {
+    if (movedOk) return null;
+    throw new HeadMovedError(task.headAtStart ?? "", r.moved);
+  }
   if (!r.ok) throw new InfraError("github", `the diff of ${task.item.repo}#${task.item.number} could not be read: ${r.error}`);
   return r.text;
 }
@@ -397,7 +401,8 @@ export async function logsFirst(db: Db, task: Task, deps: SessionDeps): Promise<
 }
 
 /** The inputs the harness places for a task (design 3.1), with the files written into the pod: CI logs and the PR diff. */
-export async function sessionInput(db: Db, task: Task, session: ItemSession, o: { run: TaskRun; inputs?: Partial<InputDeps>; kind?: KindModule; upstreams?: UpstreamClones }): Promise<{ input: SessionInput; files: InputFile[] }> {
+/** `movedOk`: a PR head that moved since the task started leaves the diff out instead of ending the run (HeadMovedError). */
+export async function sessionInput(db: Db, task: Task, session: ItemSession, o: { run: TaskRun; inputs?: Partial<InputDeps>; kind?: KindModule; upstreams?: UpstreamClones; movedOk?: boolean }): Promise<{ input: SessionInput; files: InputFile[] }> {
   const d: InputDeps = { ...inputDeps, ...o.inputs };
   // The kind's own diff (a delta's, what a merge landed) takes the place of the PR's diff when it gives one. An issue's task
   // starts at the default branch head, so a head alone does not make the item a PR.
@@ -406,7 +411,7 @@ export async function sessionInput(db: Db, task: Task, session: ItemSession, o: 
   const isPr = !ownDiff && task.headAtStart !== null && task.kind !== "implement" && !isIssueReview(task) && await d.isPr(db, task.item);
   const [item, parts, question, diff, logs, ownerStatements, earlier, standing, docs] = await Promise.all([
     d.item(db, task.item), d.parts(db, task.item), d.question(db, task.item),
-    ownDiff ? Promise.resolve(context.diff ?? null) : isPr ? placedDiff(db, task, d) : Promise.resolve(null),
+    ownDiff ? Promise.resolve(context.diff ?? null) : isPr ? placedDiff(db, task, d, o.movedOk === true) : Promise.resolve(null),
     d.ciLogs(db, task), d.ownerStatements(db, task.item), earlierNote(db, task, session, o.run), d.standing(db, task.item),
     d.repoDocs(db, task.item.repo),
   ]);
@@ -516,6 +521,29 @@ export class TaskStoppedError extends StoppedError {
  * with this error named and lists it on health. (contract-requests.md, T1.5 fix: a RunEnd for it.)
  */
 export class HarnessFault extends Error {}
+
+/** The PR's head is no longer the one the task started at (`from`): no retry at `from` reads its diff (headMovedEnd). */
+export class HeadMovedError extends Error {
+  readonly from: string;
+  readonly head: string;
+  constructor(from: string, head: string) {
+    super(`the head moved to ${head.slice(0, 7)} since ${from.slice(0, 7)}`);
+    this.from = from;
+    this.head = head;
+  }
+}
+
+/**
+ * The end of a run whose task's head moved. A push of this task's own that landed there (an earlier run's gate passed at that head,
+ * and its run was cut off before it recorded its end and the session's report) is the task's push: the head-moved event of an own
+ * push cancels no task, so nothing else would end it. Another move is the github layer's failure until that move's head-moved event
+ * cancels the task, within the retry rule's bound.
+ */
+async function headMovedEnd(db: Db, task: Task, e: HeadMovedError): Promise<RunEnd> {
+  const own = (await runsOf(db, task.id)).some((r) => r.gate.some((g) => g.result.pass && g.result.head === e.head));
+  if (own) return { end: "outcome", outcome: "pushed", pushedHead: e.head, result: { summary: `Pushed ${e.head.slice(0, 7)}. The run that pushed it was cut off before it recorded its report.` } };
+  return { end: "infra", layer: "github", error: `the diff of ${task.item.repo}#${task.item.number} could not be read: ${e.message}` };
+}
 
 /**
  * The base the gate compares a session's commit with: the task's head, or for a session seeded at the default branch head (an
@@ -727,7 +755,9 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       session = cut.session;
       ws = cut.go.ws;
       const quiet = task.pushes && await d.quiet(db, task.item);
-      const { input, files } = await sessionInput(db, task, session, { run, inputs: deps.inputs, kind });
+      // The try's inputs are in the workspace already, and a push of its own that landed before the cut moved the head: the gate
+      // stage it goes on from finds that push (replayable), and the lease refuses any other move.
+      const { input, files } = await sessionInput(db, task, session, { run, inputs: deps.inputs, kind, movedOk: true });
       const docs = files.filter(isDocFile);
       const own = await taskPrompt(input, ws);
       // Cut off in the passes, the try takes back their calls; cut off in the plan's loop, the plan is rebuilt from its record.
@@ -778,6 +808,11 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     return await loop(plan, pc, { task, run, kind, session, ws, seed, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs }, prompt, (p) => p);
   } catch (e) {
     if (e instanceof StoppedError || e instanceof HarnessFault) throw e;
+    if (e instanceof HeadMovedError) {
+      // A head-moved event that cancelled the task is the stop.
+      await stopIfEnded().catch((x: unknown) => { if (x instanceof TaskStoppedError) throw x; });
+      return (ended = await headMovedEnd(db, task, e));
+    }
     // A parked run does not end: its job goes on from here when woken.
     if (e instanceof ParkedError) {
       parked = true;

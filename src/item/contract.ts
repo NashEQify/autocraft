@@ -375,7 +375,11 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * `repin-failed`: the merge train's repin of a car holding the PR failed a second time for the same target commit (MergeRefused
  * `repin`); a yes tries the merge, and so the repin, again.
  */
-export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-unrun" | "diff-unread" | "package-sources";
+/**
+ * `infra-repeats`: a task's runs at one head kept ending on infrastructure (INFRA_SAME_MAX in a row with one error, or
+ * INFRA_GIVE_UP_MAX in all, src/task/contract.ts); a yes or a new head tries again.
+ */
+export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-unrun" | "diff-unread" | "infra-repeats" | "package-sources";
 
 /**
  * A decision about the item's dependency links (design 5.2). `upstream-closed`: an item it waits on (LinkFacts.waitsOn) was
@@ -635,6 +639,8 @@ export type Tries = {
   head: string | null; since: string | null; work: number; infra: number; own?: number; lastLayer?: InfraLayer; lastFault?: true; lastEndedAt?: string; nothingToDo?: boolean;
   /** Runs that ended because the diff could not be read (UnreadEnd), and the newest one's reason when it is the newest run. */
   unread?: number; lastUnread?: string;
+  /** The newest counted infra ends in a row with one error (infraErrorKey): that key, and how many. An outcome or a stop ends the streak. */
+  sameInfra?: { key: string; n: number };
   lastTaskId?: number;
   /**
    * `ci-fix`: its ends at the head that found nothing of the PR's to fix (`notOursEnd`), oldest first, each with the failing tests

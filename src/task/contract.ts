@@ -508,6 +508,16 @@ export type RetryDecision =
 export const INFRA_BACKOFF_MS: readonly number[] = [60_000, 5 * 60_000, 15 * 60_000];
 /** The infra failure at one head that finds no retry left and gives wait infra. */
 export const INFRA_FAILURES_MAX = INFRA_BACKOFF_MS.length + 1;
+/**
+ * Where infra retries at one head end: the INFRA_SAME_MAX-th infra end in a row with the same error (infraErrorKey), or the
+ * INFRA_GIVE_UP_MAX-th infra end of any kind, ends the task and asks a person `cannot` (rule `infra-repeats`). Past the backoff
+ * series a task runs again only once its layer answers (next.ts queuedHold), so the same error again and again is the commit's
+ * or AutoCraft's, which another retry does not change.
+ */
+export const INFRA_SAME_MAX = 6;
+export const INFRA_GIVE_UP_MAX = 12;
+/** An infra error with its ids, counts and commits taken out, so two ends of one cause compare equal. */
+export const infraErrorKey = (error: string): string => error.replace(/\b[0-9a-f]{7,40}\b/g, "<sha>").replace(/\d+/g, "#").slice(0, 300);
 /** The diff read at one head that fails for this many runs of a kind in a row asks a person (UnreadEnd). */
 export const DIFF_UNREAD_MAX = 3;
 /** Two failed work tries of one kind at one head ask failed-twice. */

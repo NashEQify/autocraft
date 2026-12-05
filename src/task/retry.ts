@@ -1,11 +1,12 @@
 // The one retry rule (design 3.5): infra failures 1–3 at a head retry after 1, 5, 15 minutes and do not count as tries; the
-// fourth is wait infra (a call given back by its bound Task Runner, or a report lost with its session after a restart, retries at
+// fourth is wait infra, which ends at INFRA_SAME_MAX ends in a row with one error or INFRA_GIVE_UP_MAX in all by asking a person
+// `cannot` (infra-repeats) (a call given back by its bound Task Runner, or a report lost with its session after a restart, retries at
 // once and counts as neither); a fault of AutoCraft's own (FaultEnd) waits for new code at once and counts as neither. Work
 // failures start try 2 at once in a fresh session; two at one head ask failed-twice. A diff that could not be read backs off
 // on the infra series and its third failure at one head asks cannot. A session stopped at its progress limits
 // goes on once per task from its workspace; the task's next stop is a work failure. T1.7.
 import type { Tries } from "../item/contract.ts";
-import { DIFF_UNREAD_MAX, GIVEN_BACK, INFRA_BACKOFF_MS, REPORT_LOST, INFRA_FAILURES_MAX, STOPS_CONTINUED_MAX, WORK_TRIES_MAX, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type StoppedEnd, type UnreadEnd } from "./contract.ts";
+import { DIFF_UNREAD_MAX, GIVEN_BACK, INFRA_BACKOFF_MS, REPORT_LOST, INFRA_FAILURES_MAX, INFRA_GIVE_UP_MAX, INFRA_SAME_MAX, infraErrorKey, STOPS_CONTINUED_MAX, WORK_TRIES_MAX, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type StoppedEnd, type UnreadEnd } from "./contract.ts";
 
 /**
  * The rule for a run that ended without a usable outcome: `end` is the run's end (outcome `failed`, infra, or a progress
@@ -27,6 +28,9 @@ export function retryRule(tries: Tries, end: FailedEnd | InfraEnd | StoppedEnd |
   if (end.end === "infra" && end.layer === "runner" && (end.error.startsWith(GIVEN_BACK) || end.error.startsWith(REPORT_LOST))) return { type: "backoff", until: now, infraFailures: tries.infra };
   if (end.end === "infra") {
     const n = tries.infra + 1;
+    const key = infraErrorKey(end.error);
+    const same = tries.sameInfra?.key === key ? tries.sameInfra.n + 1 : 1;
+    if (same >= INFRA_SAME_MAX || n >= INFRA_GIVE_UP_MAX) return { type: "cannot", block: { rule: "infra-repeats", detail: infraRepeatsText(end, same >= INFRA_SAME_MAX ? same : n, same >= INFRA_SAME_MAX) } };
     if (n >= INFRA_FAILURES_MAX) return { type: "infra", layer: end.layer, infraFailures: n };
     return { type: "backoff", until: new Date(Date.parse(now) + INFRA_BACKOFF_MS[n - 1]).toISOString(), infraFailures: n };
   }
@@ -35,6 +39,11 @@ export function retryRule(tries: Tries, end: FailedEnd | InfraEnd | StoppedEnd |
   const n = tries.work + 1;
   if (n >= WORK_TRIES_MAX) return { type: "failed-twice", tries: n, why };
   return { type: "retry-now", try: n + 1, note: `Try ${n} failed: ${why}` };
+}
+
+/** What an end past the infra bound says in its `cannot` question: how many runs ended so, and the newest one's layer and error. */
+function infraRepeatsText(end: InfraEnd, n: number, same: boolean): string {
+  return `${n} runs at this head ended on the ${end.layer} layer${same ? " with the same error" : ""}, the last with: ${end.error.slice(0, 300)}`;
 }
 
 /** What a diff that could not be read at `head` says, in the item's wait and its `cannot` question. */

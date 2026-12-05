@@ -4,7 +4,7 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { triesKey, type By, type ItemKey, type RouteRow, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
-import { GIVEN_BACK, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type RunEnd, type SessionLimit, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
+import { GIVEN_BACK, infraErrorKey, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type RunEnd, type SessionLimit, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
 import { isStopLayer, STOP_LAYERS, STOPPED_LAYERS, stopsOfRuns, wentOnOfLayer, type TaskStops } from "./stops.ts";
 
 const parse = <T>(text: string | null | undefined, fallback: T): T => {
@@ -216,7 +216,8 @@ export function notOursEnd(task: { kind: TaskKind; scope: Task["scope"]; pushes:
  * created at or after it, still live, or with a run that ended at or after it. A task queued before the reset keeps
  * counting, so its tries reach failed-twice, and so does the task a failed-twice question names after its last run. Infra
  * failures are the infra ends since `since` of those tasks and of every live task, whatever head it started at: a task
- * queued before an author's push keeps retrying, and its backoff series must still rise to the `infra` wait. Not counted:
+ * queued before an author's push keeps retrying, and its backoff series must still rise to the `infra` wait; `sameInfra` is the
+ * newest run of those ends with one error, which an outcome or a stop since ends (the retry rule's bound). Not counted:
  * AutoCraft's own faults (FaultEnd), progress stops, and the newest run of a running task, whose end the reducer is applying
  * now. A progress stop the retry rule did not let go on (its task had a stop that went on already) was a failed work try.
  * A failed work try that was AutoCraft's own fault (`FailedEnd.own`, kept as task_runs.fault `own`) counts under the code it
@@ -301,8 +302,12 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     const givenBack = r.end_kind === "infra" && r.layer === "runner" && (String(r.error ?? "").startsWith(GIVEN_BACK) || String(r.error ?? "").startsWith(REPORT_LOST));
     if (r.end_kind === "infra" && !stopped && !own && !givenBack && (since === null || ended >= since) && !applying) {
       if (unread) e.unread = (e.unread ?? 0) + 1;
-      else e.infra += 1;
-    }
+      else {
+        e.infra += 1;
+        const k = infraErrorKey(String(r.error ?? ""));
+        e.sameInfra = e.sameInfra?.key === k ? { key: k, n: e.sameInfra.n + 1 } : { key: k, n: 1 };
+      }
+    } else if ((r.end_kind === "outcome" || stopped) && (since === null || ended >= since) && !applying) delete e.sameInfra;
     // Each failed run raised its task's `tries` by one, so a released own fault can come off `work` again.
     const left = triesLeft.get(taskId) ?? 0;
     if (countedStop && left > 0 && !applying) {
