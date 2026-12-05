@@ -129,6 +129,8 @@ function lastChars(lines: Lines, from: number, to: number, cap: number): { tail:
 const LOCATED_MAX = 10;
 const LOCATED_LINE = 400;
 const LOCATED_ROOM = 1000;
+/** Lines above the tail searched for located lines: the log is untrusted and can be millions of lines long. */
+const LOCATED_SCAN = 20_000;
 /** The line between the located lines kept and the tail. */
 export const CUT_NOTE = "[... log cut: the lines above name where it failed; the end of the step follows ...]";
 
@@ -143,7 +145,7 @@ function tailOf(lines: Lines, from: number, to: number, cap = STEP_TAIL): string
   if (whole.start < from) return whole.tail;
   const room = Math.min(LOCATED_ROOM, Math.floor(cap / 4));
   const short = lastChars(lines, from, to, cap - room);
-  const located = locatedLines((i) => lines.at(i), from, short.start + 1, LOCATED_MAX);
+  const located = locatedLines((i) => lines.at(i), Math.max(from, short.start + 1 - LOCATED_SCAN), short.start + 1, LOCATED_MAX);
   if (!located.length) return whole.tail;
   const kept: string[] = [];
   let size = CUT_NOTE.length + 1;

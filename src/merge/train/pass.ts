@@ -82,7 +82,7 @@ export async function trainPass(db: Db, repo: string, queue: readonly Waiting[],
   const ci: CarCi = d.ci ?? githubCarCi(db, d, { log });
   const params = await loadParams(db, repo, now);
   const before = await loadTrain(db, repo);
-  const ctx: PassCtx = { db, repo, deps: d, ci, git, params, queue, now, emit, log, dryRun };
+  const ctx: PassCtx = { db, repo, deps: d, ci, git, params, queue, now, emit, log, dryRun, gone };
 
   // A repo in dry run stays frozen: its cars are left as they are until dry run goes off, the cut-over included.
   let train = dryRun ? before : await cutOver(ctx, before);

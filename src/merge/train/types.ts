@@ -392,6 +392,8 @@ export type PassCtx = {
   params: Params;
   /** The repo's queue, rank order. */
   queue: readonly Waiting[];
+  /** PRs of the queue snapshot that landed or were ejected earlier in the pass, as `<number>@<head>`: no car takes them. */
+  gone?: ReadonlySet<string>;
   now: Date;
   /** Applies an item event and resolves once it is written. */
   emit: (e: MergeEvent) => Promise<void>;

@@ -73,6 +73,9 @@ export function testLocations(text: string, max = Infinity, byTest = false): { p
   return { places: out, capped };
 }
 
+/** Characters of one line locatedLines reads; a panic or `-->` line is far shorter. */
+const LINE_SCAN = 2000;
+
 /**
  * The indices of the lines in [from, to) that name a failure location as testLocations reads them: a panic line, or a compiler error's
  * `-->` line with the error line above it. First seen first, one per location, at most `max` locations. `at` gives line `i`.
@@ -89,7 +92,8 @@ export function locatedLines(at: (i: number) => string, from: number, to: number
     return true;
   };
   for (let i = from; i < to && seen.size < max; i++) {
-    const line = at(i).replace(ANSI, "");
+    // The log is untrusted: a line is cut before the regexes, so one huge line costs no more than LINE_SCAN characters.
+    const line = at(i).slice(0, LINE_SCAN).replace(ANSI, "");
     if (ERROR.test(line)) lastError = i;
     const p = PANIC.exec(line);
     if (p) {

@@ -210,9 +210,9 @@ test("a failure every car shares, whose job passed on the commit the cars are bu
     const readings = new Map([[low!.id, failed()], [high!.id, failed()]]);
     const newFailuresOf = async (_ctx: PassCtx, _train: unknown, car: Car): Promise<FailingTest[]> => w.failing.get(car.tip) ?? [];
     await handleFailures(w.ctx, await loadTrain(db, REPO), readings, { culprit: null, start: startInto(w), rebuild: REBUILD, newFailuresOf });
-    // The lowest car is handled as its own failure (a car of one ejects its PR), not sent to wait for the default branch's CI.
-    assert.ok(w.events.some((e) => e.kind === "ejected" && e.item.number === 1));
-    assert.doesNotMatch((await loadCars(db, [low!.id])).get(low!.id)?.summary ?? "", /outside the car/);
+    // The lowest car is handled as its own failure (a car of one reruns once), not sent to wait for the default branch's CI.
+    assert.equal(w.reran.length, 1);
+    assert.doesNotMatch((await loadTrain(db, REPO)).cars.find((c) => c.id === low!.id)?.summary ?? "", /outside the car/);
   } finally {
     await db.close();
   }
@@ -342,30 +342,50 @@ test("a rerun of a car whose runs still go cancels them first and reruns only in
   }
 });
 
-test("a red car of one ejects its PR at once, while the car below still runs, with no triage or model read", async () => {
+/** A red car of one (#2) on a car of #1, under a car of #3; the car below has a reading, so the red car's failure is read. */
+async function aloneWorld(db: Db, failing: FailingTest[], log: string | null) {
+  const [below, red, above] = await openBurst(db, [
+    { repo: REPO, base: "main1", tip: "tipA", below: null, root: "main1", members: [member(1)], state: "open" },
+    { repo: REPO, base: "tipA", tip: "tipB", below: null, root: "main1", members: [member(2)], state: "open" },
+    { repo: REPO, base: "tipB", tip: "tipC", below: null, root: "main1", members: [member(3)], state: "open" },
+  ], AT, "test");
+  loadOwners(() => ({ rows: [{ name: REPO, owner: "acme" }], home: null }));
+  const w = worldOf(db, [waiting(1), waiting(2), waiting(3)]);
+  // The car above fails the same way, which is nothing new against the car below it.
+  w.failing.set("tipB", failing);
+  // #2 adds the test file the panic names; blame is not available, so the trace goes by the file only it changed.
+  w.ctx.git = { ...w.ctx.git, git: async (args: string[]) => (args[0] === "diff" && args.includes("--name-only") && args.some((a) => a.endsWith("head2"))
+    ? { code: 0, stdout: "crates/paint/src/dissolve_tests.rs\n", stderr: "" } : { code: 1, stdout: "", stderr: "" }) } as unknown as BatchGit;
+  const asked: number[] = [];
+  const culprit = { ask: async () => { asked.push(1); return 1; }, read: async () => ({ state: "waiting" as const }) };
+  const readLog = async (_c: PassCtx, c: Car) => (log === null ? null : { head: c.tip, checks: [{ name: "gate / test 4/4", conclusion: "failure", runId: 7, steps: [{ job: "test", step: "test", tail: log }] }] });
+  const green: CarCiReading = { state: "green", runs: [], first: null, at: LATER, ended: true };
+  const out = await handleFailures(w.ctx, await loadTrain(db, REPO), new Map([[below!.id, green], [red!.id, failed()], [above!.id, failed()]]),
+    { culprit, readLog, start: startInto(w), rebuild: REBUILD, newFailuresOf: async (_c, _t, c) => w.failing.get(c.tip) ?? [] });
+  return { below: below!, red: red!, w, asked, out };
+}
+
+test("a red car of one whose failure traces to its PR ejects it at once, with no triage, model read or rerun", async () => {
   const db = await migrated();
   try {
-    const [below, red, above] = await openBurst(db, [
-      { repo: REPO, base: "main1", tip: "tipA", below: null, root: "main1", members: [member(1)], state: "open" },
-      { repo: REPO, base: "tipA", tip: "tipB", below: null, root: "main1", members: [member(2)], state: "open" },
-      { repo: REPO, base: "tipB", tip: "tipC", below: null, root: "main1", members: [member(3)], state: "open" },
-    ], AT, "test");
-    loadOwners(() => ({ rows: [{ name: REPO, owner: "acme" }], home: null }));
-    const w = worldOf(db, [waiting(1), waiting(2), waiting(3)]);
     const failing = [{ id: "cmd::dissolve_tests::keeps_blending", check: "gate / test 4/4" }];
-    // The car above fails the same way, which is nothing new against the car below it.
-    w.failing.set("tipB", failing);
-    const running: CarCiReading = { state: "pending", runs: [], first: null, at: LATER, ended: false };
-    const asked: number[] = [];
-    const culprit = { ask: async () => { asked.push(1); return 1; }, read: async () => ({ state: "waiting" as const }) };
-    const out = await handleFailures(w.ctx, await loadTrain(db, REPO), new Map([[below!.id, running], [red!.id, failed()], [above!.id, failed()]]),
-      { culprit, readLog: async () => null, start: startInto(w), rebuild: REBUILD, newFailuresOf: async (_c, _t, c) => w.failing.get(c.tip) ?? [] });
-    const ejected = w.events.find((e) => e.kind === "ejected");
-    assert.ok(ejected && ejected.item.number === 2, "the car's one PR is ejected");
-    assert.ok(!w.events.some((e) => e.kind === "needs-car-fix") && !asked.length && !w.reran.length, "no triage, model read or rerun holds the train");
-    assert.ok(out.train.cars.some((c) => c.id === below!.id), "the car below runs on");
-    assert.ok(out.train.cars.some((c) => c.members.some((m) => m.number === 3) && c.parentId === red!.id), "the car above is rebuilt without it at once");
-    assert.equal(out.red, null);
+    const t = await aloneWorld(db, failing, "thread 'cmd::dissolve_tests::keeps_blending' (5771) panicked at crates/paint/src/dissolve_tests.rs:112:5:\n");
+    const ejected = t.w.events.find((e) => e.kind === "ejected");
+    assert.ok(ejected && ejected.item.number === 2 && ejected.source === "trace", "the car's one PR is ejected by the trace");
+    assert.ok(!t.w.events.some((e) => e.kind === "needs-car-fix") && !t.asked.length && !t.w.reran.length, "no triage, model read or rerun holds the train");
+    assert.ok(t.out.train.cars.some((c) => c.id === t.below.id), "the car below runs on");
+    assert.ok(t.out.train.cars.some((c) => c.members.some((m) => m.number === 3) && c.parentId === t.red.id), "the car above is rebuilt without it at once");
+  } finally {
+    await db.close();
+  }
+});
+
+test("a red car of one whose failure names no place (a job that timed out) reruns its failed jobs before its PR is ejected", async () => {
+  const db = await migrated();
+  try {
+    const t = await aloneWorld(db, [{ id: "check:gate / test 4/4", check: "gate / test 4/4" }], null);
+    assert.equal(t.w.reran.length, 1, "the failed jobs are rerun once");
+    assert.ok(!t.w.events.some((e) => e.kind === "ejected" || e.kind === "needs-car-fix") && !t.asked.length, "nobody is ejected and no model is asked");
   } finally {
     await db.close();
   }

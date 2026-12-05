@@ -128,9 +128,14 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     const inCar = new Set(kept.flatMap((c) => c.members.map((m) => m.number)));
     const rest = new Set(layers.flatMap((l) => l.members.map((m) => m.number)));
     const oldNumbers = new Set(old.flatMap((c) => c.members.map((m) => m.number)));
-    const fresh = ctx.queue.filter((w) => rest.has(w.item.number) || (!inCar.has(w.item.number) && !oldNumbers.has(w.item.number) && !o.drop?.has(w.item.number)));
+    const fresh = ctx.queue.filter((w) => !ctx.gone?.has(`${w.item.number}@${w.head}`)
+      && (rest.has(w.item.number) || (!inCar.has(w.item.number) && !oldNumbers.has(w.item.number) && !o.drop?.has(w.item.number))));
     const running = kept.filter((c) => c.prAt !== null).length;
     const packed = fresh.length ? orderLayers(fresh, { on: "quiet", layer: ctx.params.layer, freeSlots: ctx.params.runs - running }) : [];
+    const inPack = new Set(packed.flat().map((w) => w.item.number));
+    for (const l of layers) {
+      for (const m of l.members) if (!inPack.has(m.number)) await ctx.emit({ kind: "left-car", item: { repo, number: m.number }, car: l.parent.id, reason: "the rebuild's cars had no room for it; it waits for the next car" });
+    }
     layers.length = 0;
     for (const l of packed) layers.push({ parent: old[0]!, members: l.map((w) => ({ number: w.item.number, head: w.head, resolved: false })) });
   }
