@@ -482,8 +482,10 @@ export async function seedFetchWait(db: Db, workspaceId: number, o: { pollMs?: n
     // Past the deadline a read-only sibling call runs as the workspace is; the workspace's own call is told once (below).
     if (waited && left <= 0 && (f.overdue || o.noWait)) return null;
     if (waited && o.noWait) return stillFetching(now() - f.startedMs);
+    // Not unref'd: a call waiting for the fetch keeps the process alive until it has its answer, even while nothing else (the
+    // fetch's own requests included) holds the event loop.
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const r = await Promise.race([f.done, new Promise<null>((res) => { timer = setTimeout(() => res(null), Math.max(0, left)); timer.unref?.(); })]);
+    const r = await Promise.race([f.done, new Promise<null>((res) => { timer = setTimeout(() => res(null), Math.max(0, left)); })]);
     clearTimeout(timer);
     if (r === null) {
       f.overdue = true;
