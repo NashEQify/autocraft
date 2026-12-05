@@ -99,7 +99,7 @@ type Acct = { ms?: number; bytes?: number; bg?: 1; limit?: number; ref?: number;
  * queued for (workspace-build.ts BuildTree), so a job that makes the pod again after a restart does not run it on another tree;
  * a row stored before they were kept has none of them.
  */
-type Later = { cwd: string; command: string; limitSec: number; stdin?: true; pod?: string; baseCommit?: string | null; restoredAt?: string | null };
+type Later = { cwd: string; command: string; limitSec: number; stdin?: true; pod?: string; baseCommit?: string | null; restoredAt?: string | null; notRun?: string };
 /**
  * `infra`: AutoCraft's infrastructure failed the call, not the session's work; `layer`: which layer, when the tool knows it;
  * `start`: the call hit a start deadline, of its exec into the pod (`exec`) or of the relay waiting for its result (`relay`);
@@ -779,6 +779,7 @@ export class WorkspaceSession {
    * build pod's command whose pod is gone, which its helper marks ended without signalling).
    */
   private async killCall(c: Pick<Cmd, "n" | "build" | "later">): Promise<WsRaw> {
+    if (c.later) this.killing.add(c.n);
     const later = [...this.creating.values()].find((x) => x.n === c.n);
     if (later) {
       later.stopped = true;
@@ -807,7 +808,10 @@ export class WorkspaceSession {
   }
 
   /** Commands whose build pod the namespace's quota refused or that wait for an agent build slot, by row: the job goes on making the pod in the background. */
-  private readonly creating = new Map<number, { n: number; why: string; stopped: boolean; failed: string | null; done: Promise<void> }>();
+  private readonly creating = new Map<number, { n: number; why: string; stopped: boolean; failed: string | null; notRun: boolean; done: Promise<void> }>();
+
+  /** The calls of commands waiting for a build pod that a kill reached (killCall): a relaunch that was reading meanwhile does not make their pod. */
+  private readonly killing = new Set<number>();
 
   /**
    * Goes on making command `cmd`'s build pod, which the namespace's quota refused or which waits for a slot of the agent build
@@ -815,7 +819,7 @@ export class WorkspaceSession {
    * pod runs the command on its own, and the command's shell time counts from then.
    */
   private createLater(row: number, cmd: Cmd, build: BuildCommand, why: string): void {
-    const entry = { n: cmd.n, why, stopped: false, failed: null as string | null, done: Promise.resolve() };
+    const entry = { n: cmd.n, why, stopped: false, failed: null as string | null, notRun: false, done: Promise.resolve() };
     entry.done = (async () => {
       const r = await startBuildPod(this.io(), build, async (w) => { entry.why = w; }, Infinity, () => entry.stopped)
         .catch((e: unknown) => ({ text: `failed: ${cleanOutput(Buffer.from(e instanceof Error ? e.message : String(e))).slice(0, 300)}`, isError: true as const }));
@@ -831,9 +835,10 @@ export class WorkspaceSession {
 
   /**
    * Shell call `id` (call `n`), whose build pod an earlier job went on making (Later on its row) and which has no call files: a
-   * restart lost that wait. Makes its pod again, as createLater, unless a pod of it exists or the command was seen ending.
-   * Returns whether it now waits for its pod. Calls that come while one runs share it, so a command gets one loop that makes
-   * its pod, which a kill stops.
+   * restart lost that wait. Makes its pod again, as createLater, unless a pod of it exists, the command was seen ending, or
+   * the workspace left the tree it was queued for (a new pod, a new commit): then the command is not run, its slot or place
+   * goes back, its call is marked killed and shell_status says it never started (relaunchOnce). Returns whether it now waits
+   * for its pod. Calls that come while one runs share it, so a command gets one loop that makes its pod, which a kill stops.
    */
   private relaunch(id: number, n: number): Promise<boolean> {
     const pending = this.relaunching.get(id);
@@ -857,24 +862,48 @@ export class WorkspaceSession {
     if (this.creating.has(id)) return true;
     const c = this.cmds.get(id);
     if (!c?.later || c.endMs !== null) return false;
-    const later = laterOf((await this.rowOf(id))?.result ?? null);
+    const row = await this.rowOf(id);
+    const later = laterOf(row?.result ?? null);
+    if (later?.notRun !== undefined) {
+      // Found not run by an earlier job: the row says so; the call is marked killed again when that failed.
+      await markKilled(this.io(), n).catch((e: unknown) => console.error(`workspace ${this.workspaceId} command ${n}: the call was not marked killed: ${(e as Error)?.message ?? e}`));
+      this.notRun(id, n, c, later.notRun);
+      return false;
+    }
     if (!later || (await buildPodOf(this.io(), n).catch(() => undefined)) !== null) return false;
-    if (later.pod !== undefined) {
-      const changed = await buildTreeChange(this.io(), { pod: later.pod, baseCommit: later.baseCommit ?? null, restoredAt: later.restoredAt ?? null }).catch(() => undefined);
-      // An unread workspace: the next look tries again.
-      if (changed === undefined) return false;
-      if (changed !== null) {
-        await releaseAgentBuildSlot(this.db, this.workspaceId, n).catch((e: unknown) => console.error(`workspace ${this.workspaceId} command ${n}: the agent build slot was not given back (the launcher's pass does): ${(e as Error)?.message ?? e}`));
-        // Unmarked (a failed exec), the call reads as never started, and the next job finds the same change.
-        await markKilled(this.io(), n).catch(() => null);
-        c.endMs = 0;
-        this.creating.set(id, { n, why: changed, stopped: false, failed: changed, done: Promise.resolve() });
-        return false;
+    const changed = later.pod === undefined ? null : await buildTreeChange(this.io(), { pod: later.pod, baseCommit: later.baseCommit ?? null, restoredAt: later.restoredAt ?? null }).catch(() => undefined);
+    // An unread workspace: the next look tries again.
+    if (changed === undefined) return false;
+    // A kill that came while the reads ran has settled the command: no loop and no pod.
+    if (c.endMs !== null || this.killing.has(n) || this.creating.has(id)) return false;
+    if (changed !== null) {
+      await releaseAgentBuildSlot(this.db, this.workspaceId, n).catch((e: unknown) => console.error(`workspace ${this.workspaceId} command ${n}: the agent build slot was not given back (the launcher's pass does): ${(e as Error)?.message ?? e}`));
+      // The row keeps the reason, so an unmarked call (a failed exec) still reads as not run, here and after a restart.
+      await markKilled(this.io(), n).catch((e: unknown) => console.error(`workspace ${this.workspaceId} command ${n}: the call was not marked killed: ${(e as Error)?.message ?? e}`));
+      if (row) {
+        await markCalls(this.db, [{ id, set: { result: JSON.stringify({ ...JSON.parse(row.result ?? "{}"), later: { ...later, notRun: changed } }) } }])
+          .catch((e: unknown) => console.error(`workspace ${this.workspaceId} command ${n}: the not-run reason was not stored: ${(e as Error)?.message ?? e}`));
       }
+      this.notRun(id, n, c, changed);
+      return false;
     }
     c.build = true;
     this.createLater(id, c, { n, limitSec: later.limitSec, cwd: later.cwd, command: later.command, ...(later.stdin && { stdinKept: true as const }) }, "the build pod is being made again after a runner restart");
     return true;
+  }
+
+  /** Notes that command `c` (row `id`, call `n`) never ran, for `why`: it is charged nothing, and shell_status says why until the job ends. */
+  private notRun(id: number, n: number, c: Cmd, why: string): void {
+    c.endMs = 0;
+    this.creating.set(id, { n, why, stopped: false, failed: why, notRun: true, done: Promise.resolve() });
+  }
+
+  /** Why command `id`, whose call is marked killed, never ran: this job saw it (notRun), or its row says so. */
+  private async notRunReason(id: number): Promise<string | undefined> {
+    const entry = this.creating.get(id);
+    if (entry) return entry.notRun ? entry.failed ?? undefined : undefined;
+    if (!this.cmds.get(id)?.later) return undefined;
+    return laterOf((await this.rowOf(id).catch(() => undefined))?.result ?? null)?.notRun;
   }
 
   /**
@@ -952,10 +981,12 @@ export class WorkspaceSession {
       r = await this.exec(["status", String(n), "--since", String(this.seen.get(id) ?? 0)], { maxOut: RUN_OUT, timeoutMs: 30_000 });
     }
     // A command whose pod was never made: no call files, or the call marked killed when it was not run (relaunchOnce).
-    const neverRan = (r.header?.kind === "error" && r.header.code === "nocall") || (r.header?.kind === "status" && r.header.state === "killed");
-    const lost = neverRan ? this.creating.get(id)?.failed : null;
+    const entry = this.creating.get(id);
+    const lost = r.header?.kind === "error" && r.header.code === "nocall" ? entry?.failed
+      : r.header?.kind === "status" && r.header.state === "killed" ? await this.notRunReason(id) : null;
     if (lost) {
-      this.creating.delete(id);
+      // A not-run reason stays for the next look; a failed create's is told once.
+      if (!entry?.notRun) this.creating.delete(id);
       const c = this.cmds.get(id);
       if (c) c.endMs = 0;
       return { text: `${lost} (the command never started)`, isError: true, acct: { ref: id, ms: 0, ended: 1 } };
@@ -1016,7 +1047,9 @@ export class WorkspaceSession {
     const ended = h.state !== "running";
     if (!ended && this.cmds.get(id)?.build !== false) await resumeMoved(this.io(), n);
     const c = this.cmds.get(id);
-    const ms = c && ended ? this.ended(c) : h.ms;
+    // A command that never ran is charged nothing, as shell_status charges it (and one charged already, as it was).
+    if (c && ended && c.endMs === null && await this.notRunReason(id) !== undefined) c.endMs = 0;
+    const ms = c && ended ? c.endMs ?? this.ended(c) : h.ms;
     if (c && ended) await this.slotEnded(c);
     return { text: statusLine(h), acct: { ref: id, ms, ended: ended ? 1 : 0 } };
   }
@@ -1287,7 +1320,7 @@ function laterOf(json: string | null): Later | null {
     if (typeof l?.command !== "string" || typeof l.cwd !== "string" || typeof l.limitSec !== "number") return null;
     const orNull = (v: unknown): v is string | null => v === null || typeof v === "string";
     const tree = typeof l.pod === "string" && orNull(l.baseCommit) && orNull(l.restoredAt) ? { pod: l.pod, baseCommit: l.baseCommit, restoredAt: l.restoredAt } : {};
-    return { cwd: l.cwd, command: l.command, limitSec: l.limitSec, ...(l.stdin === true && { stdin: true as const }), ...tree };
+    return { cwd: l.cwd, command: l.command, limitSec: l.limitSec, ...(l.stdin === true && { stdin: true as const }), ...tree, ...(typeof l.notRun === "string" && { notRun: l.notRun }) };
   } catch {
     return null;
   }

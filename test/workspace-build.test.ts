@@ -426,7 +426,21 @@ test("a command waiting for an agent build slot whose workspace was set to a new
     assert.match(st.text, /never started/);
     assert.deepEqual(await w.slots(), [], "its place in line went back");
     const again = await w.call("shell_status", { id: w.id, wait_sec: 0 });
-    assert.match(again.text, /^killed after/, again.text);
+    assert.match(again.text, why, again.text);
+    assert.match(again.text, /never started/, again.text);
+    // Another restart: the reason is on the row, and a kill of the command charges nothing.
+    const later = new WorkspaceSession(db, api, w.agent);
+    const asked = async (tool: string, a: unknown) => {
+      const row = Number((await db.get(db.k.insertInto("workspace_calls")
+        .values({ workspace_id: w.agent, tool, args: JSON.stringify(a), state: "queued", created_at: new Date().toISOString() }).returning("id")))!.id);
+      const r = await later.call(tool, a, row);
+      return { r, acct: (JSON.parse((await db.get(db.k.selectFrom("workspace_calls").select("result").where("id", "=", row)))!.result!) as { acct?: { ms?: number } }).acct };
+    };
+    const reread = await asked("shell_status", { id: w.id, wait_sec: 0 });
+    assert.match(reread.r.text, why, reread.r.text);
+    assert.equal(reread.acct?.ms, 0);
+    const kill = await asked("shell_kill", { id: w.id });
+    assert.equal(kill.acct?.ms, 0, "the kill charged nothing");
   }
   // Bob's build ends: no command is left to take the slot.
   await db.run(db.k.deleteFrom("agent_build_slots").where("workspace_id", "=", bobWs).where("n", "=", 3));

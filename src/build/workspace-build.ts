@@ -127,6 +127,12 @@ export const seenBuildPods = (id: number): number => runningPods.get(id)?.size ?
 async function callsRunning(io: BuildIo, pods: readonly KPod[], now: number = Date.now()): Promise<number[]> {
   const before = runningPods.get(io.workspaceId);
   const kept = new Map([...(before ?? [])].filter(([name]) => pods.some((p) => p.metadata.name === name)));
+  // Updated in place before the reads below, which a forget of the workspace's pods may overtake: nothing is written back after them.
+  if (before) {
+    for (const name of [...before.keys()]) if (!kept.has(name)) before.delete(name);
+    if (!before.size) runningPods.delete(io.workspaceId);
+  }
+  sawRunning(io.workspaceId, pods);
   const out: number[] = [];
   for (const p of pods) {
     const n = Number(p.metadata.labels?.[BUILD_CALL_LABEL]);
@@ -145,9 +151,6 @@ async function callsRunning(io: BuildIo, pods: readonly KPod[], now: number = Da
     if (st?.header?.kind === "status" && (st.header.state === "exited" || st.header.state === "timed-out")) look.ended = true;
     else out.push(n);
   }
-  if (kept.size) runningPods.set(io.workspaceId, kept);
-  else runningPods.delete(io.workspaceId);
-  sawRunning(io.workspaceId, pods);
   return out;
 }
 
