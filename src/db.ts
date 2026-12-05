@@ -415,7 +415,7 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   // shell rows the build runs, the build's own row (src/build/agent-workspaces.ts).
   ["workspace_calls", "progress", "TEXT"],
   ["workspace_calls", "parent_id", "INTEGER"],
-  // The login's workspaces permission, which an operator grants (`access workspaces`): the MCP Connector's workspace tools need it.
+  // 1: an operator granted the login the workspaces permission (`access workspaces`), which the MCP Connector's workspace tools need; operators and maintainers also have it by default (see workspaces_off).
   ["access", "workspaces", "INTEGER NOT NULL DEFAULT 0"],
   // 1: an operator turned the workspaces permission off for the login, which operators and maintainers otherwise have by default.
   ["access", "workspaces_off", "INTEGER NOT NULL DEFAULT 0"],

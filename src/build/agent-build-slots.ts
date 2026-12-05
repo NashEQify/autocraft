@@ -13,10 +13,11 @@
 // A slot is given back when the session sees its command end (releaseAgentBuildSlot), when the command never got its pod, and
 // by the workspace launcher's pass (syncAgentBuildSlots): a granted row whose pod ended, or that has no pod and whose waiter has
 // not asked for GRANT_GRACE_MS. The same pass notes the agent build pods that wait for a node (noteAgentBuildPods), and the
-// build launcher claims no new task while one does (agentBuildPodWaiting), so an agent's build gets the next free room first.
+// build launcher of that environment claims no new task while one does, for AGENT_HOLD_MAX_MS at most per pod (agentBuildPodWaiting),
+// so an agent's build gets the next free room first.
 import type { Db } from "../db/index.ts";
 import { AGENT_BUILD_SLOTS } from "../db/domains.ts";
-import { askAgentSlot, countLiveOwnedWorkspaces, dropAgentSlot, dropAgentSlotIds, dropStaleAgentWaiters, grantAgentSlots, loadAgentSlots, type AgentSlotRow } from "../data/build/index.ts";
+import { askAgentSlot, countLiveOwnedWorkspaces, dropAgentSlot, dropAgentSlotIds, dropStaleAgentWaiters, grantAgentSlots, loadAgentSlots, touchAgentSlot, type AgentSlotRow } from "../data/build/index.ts";
 import { readConfig, SETTINGS } from "../data/control/index.ts";
 import type { KPod } from "./kube-api.ts";
 import { AGENT_BUILD_LABEL, BUILD_CALL_LABEL, BUILD_LABEL } from "./workspace-pods.ts";
@@ -112,12 +113,23 @@ export function slotWaitText(t: Extract<SlotTake, { granted: false }>, login: st
   return `waiting for an agent build slot: ${ordinal(Math.max(1, t.place))} in line; ${t.inUse} of ${t.total} in use${who}${cap}`;
 }
 
+/**
+ * Records that command `n` of the workspace still waits (behind its own workspace's other build pod, before it may ask for a
+ * slot): a row it has keeps its place or its slot, which the launcher's pass would give back after GRANT_GRACE_MS and the next
+ * ask would drop after WAITER_GONE_MS. Nothing when it has no row. One write.
+ */
+export async function keepAgentBuildSlot(db: Db, workspaceId: number, n: number, now: number = Date.now()): Promise<void> {
+  await db.write(async () => await touchAgentSlot(db, workspaceId, n, iso(now)), { locks: [AGENT_BUILD_SLOTS] });
+}
+
 /** Gives back the slot or the place of command `n` of the workspace (nothing when it has none). One write. */
 export async function releaseAgentBuildSlot(db: Db, workspaceId: number, n: number): Promise<void> {
   await db.write(async () => await dropAgentSlot(db, workspaceId, n), { locks: [AGENT_BUILD_SLOTS] });
 }
 
-const ended = (p: KPod): boolean => !!p.metadata.deletionTimestamp || p.status?.phase === "Succeeded" || p.status?.phase === "Failed";
+// A pod being deleted is not ended: its command may run on for the termination grace, so its slot stays until the pod is gone
+// (then the row has no pod and goes back after GRANT_GRACE_MS) or its phase says it ended.
+const ended = (p: KPod): boolean => p.status?.phase === "Succeeded" || p.status?.phase === "Failed";
 const unscheduled = (p: KPod): boolean =>
   !p.metadata.deletionTimestamp && p.status?.phase === "Pending" && !p.spec?.nodeName && p.status.conditions?.find((c) => c.type === "PodScheduled")?.status !== "True";
 
@@ -139,20 +151,30 @@ export async function syncAgentBuildSlots(db: Db, envId: string, pods: readonly 
   }, { locks: [AGENT_BUILD_SLOTS] });
 }
 
-// Per environment, the agent build pods the last workspace pass saw waiting for a node, and when.
-const waitingPods = new Map<string, { at: number; pods: string[] }>();
+// Per environment, the agent build pods the last workspace pass saw waiting for a node, each with when it was first seen waiting.
+const waitingPods = new Map<string, { at: number; pods: Map<string, number> }>();
 
-/** Records environment `envId`'s agent build pods that wait for a node (unscheduled, Pending). */
+/** How long one agent build pod holds the build launcher's claims: past it the pod waits on its own, and AutoCraft's builds go on. */
+export const AGENT_HOLD_MAX_MS = 10 * 60_000;
+
+/** Records environment `envId`'s agent build pods that wait for a node (unscheduled, Pending); a pod keeps the time it was first seen waiting. */
 export function noteAgentBuildPods(envId: string, pods: readonly KPod[], now: number): void {
-  waitingPods.set(envId, { at: now, pods: pods.filter((p) => p.metadata.labels?.[AGENT_BUILD_LABEL] !== undefined && unscheduled(p)).map((p) => p.metadata.name) });
+  const before = waitingPods.get(envId)?.pods;
+  const waiting = new Map<string, number>();
+  for (const p of pods) if (p.metadata.labels?.[AGENT_BUILD_LABEL] !== undefined && unscheduled(p)) waiting.set(p.metadata.name, before?.get(p.metadata.name) ?? now);
+  waitingPods.set(envId, { at: now, pods: waiting });
 }
 
 /**
- * An agent build pod that waits for a node, as a workspace pass of the last `freshMs` saw it, or null. While one waits the build
- * launcher releases no new build task (src/build/launcher.ts), so the agent's pod gets the next free room.
+ * An agent build pod of environment `envId` that waits for a node, as a workspace pass of the last `freshMs` saw it and for less
+ * than `holdMs`, or null. While one waits the build launcher releases no new build task of that environment
+ * (src/build/launcher.ts), so the agent's pod gets the next free room. A pod that cannot be placed (a size the node has no room
+ * for, a node that is down) holds the claims for `holdMs` only.
  */
-export function agentBuildPodWaiting(now: number, freshMs = 60_000): string | null {
-  for (const e of waitingPods.values()) if (now - e.at <= freshMs && e.pods.length) return e.pods[0]!;
+export function agentBuildPodWaiting(now: number, envId: string, freshMs = 60_000, holdMs = AGENT_HOLD_MAX_MS): string | null {
+  const e = waitingPods.get(envId);
+  if (!e || now - e.at > freshMs) return null;
+  for (const [name, since] of e.pods) if (now - since < holdMs) return name;
   return null;
 }
 
@@ -170,9 +192,13 @@ export type AgentBuildQueue = {
   line: { place: number; login: string; workspace: number | null; call: number | null; since: string }[];
 };
 
-/** The share's state for `viewer`: other users' workspace ids are left out unless the viewer is an operator. */
-export async function agentBuildQueue(db: Db, viewer: { login: string; operator: boolean }): Promise<AgentBuildQueue> {
-  const [{ total, perLogin }, rows, counts] = await Promise.all([caps(db), loadAgentSlots(db), countLiveOwnedWorkspaces(db, AGENT_OWNER_PREFIX)]);
+/**
+ * The share's state for `viewer`: other users' workspace ids are left out unless the viewer is an operator. A waiting row whose
+ * waiter stopped asking for WAITER_GONE_MS has lost its place (the next ask drops it) and is not shown.
+ */
+export async function agentBuildQueue(db: Db, viewer: { login: string; operator: boolean }, now: number = Date.now()): Promise<AgentBuildQueue> {
+  const [{ total, perLogin }, all, counts] = await Promise.all([caps(db), loadAgentSlots(db), countLiveOwnedWorkspaces(db, AGENT_OWNER_PREFIX)]);
+  const rows = all.filter((r) => r.state === "granted" || Date.parse(r.seen_at) >= now - WAITER_GONE_MS);
   const l = slotLine(rows, total, perLogin);
   const shown = (r: AgentSlotRow) => viewer.operator || key(r.login) === key(viewer.login);
   const byId = new Map(rows.map((r) => [r.id, r]));

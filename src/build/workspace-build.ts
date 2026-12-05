@@ -31,7 +31,7 @@ import { WS_POD_PATH } from "./workspace.ts";
 import { heavyCpuM, isHeavyCommand } from "./workspace-cpu.ts";
 import { ciLayoutOf, workspaceImages } from "./workspace-launch.ts";
 import { BUILD_CALL_LABEL, BUILD_CONTAINER, buildPodName, buildReseeds, buildSelector, workspaceBuildPodSpec, WORKSPACE_PRIORITY, type BuildPodSize } from "./workspace-pods.ts";
-import { agentLoginOf, releaseAgentBuildSlot, slotWaitText, takeAgentBuildSlot } from "./agent-build-slots.ts";
+import { agentLoginOf, keepAgentBuildSlot, releaseAgentBuildSlot, slotWaitText, takeAgentBuildSlot } from "./agent-build-slots.ts";
 import { cleanOutput, execHelper, getWorkspace, splitHeader, type WsRaw } from "./workspaces.ts";
 
 const POLL_MS = 2000;
@@ -179,6 +179,8 @@ export async function startBuildPod(io: BuildIo, c: BuildCommand, onWait: OnWait
   const reseed = buildReseeds.get(w.id) ?? 0;
   let out: BuildStarted | BuildFailure | Bounded | null = null;
   let readFailing: number | null = null;
+  // The last create ended in an answer that does not say whether the pod exists.
+  let mayExist = false;
   try {
     for (;;) {
       if (stop()) {
@@ -198,10 +200,16 @@ export async function startBuildPod(io: BuildIo, c: BuildCommand, onWait: OnWait
           const held = quotaHeld.get(w.id);
           const others = pods.filter((p) => live(p) && p.metadata.name !== name).map((p) => Number(p.metadata.labels?.[BUILD_CALL_LABEL]));
           if (held !== undefined && held !== c.n) others.push(held);
-          if (others.length) return { others: others.filter((x) => x > 0) };
+          if (others.length) {
+            // Still in line (or holding a granted slot until the other pod ends): the row's last ask moves on.
+            if (agent !== null) await keepAgentBuildSlot(io.db, w.id, c.n);
+            return { others: others.filter((x) => x > 0) };
+          }
           if (agent !== null) {
             const t = await takeAgentBuildSlot(io.db, { workspaceId: w.id, n: c.n, envId: w.env_id, login: agent });
             if (!t.granted) return { slot: slotWaitText(t, agent) };
+            // The grant was a database write: a reseed during it must still stop the pod.
+            if ((buildReseeds.get(w.id) ?? 0) !== reseed) return { text: "not run: the workspace was set to a new commit before the command's build pod was made", isError: true };
           }
           effect("build-launch");
           try {
@@ -211,7 +219,12 @@ export async function startBuildPod(io: BuildIo, c: BuildCommand, onWait: OnWait
               quotaHeld.set(w.id, c.n);
               return { quota: true };
             }
-            if (!(e instanceof KubeError && e.status === 409)) return failed(`the build pod could not be started: ${errText(e)}`);
+            if (!(e instanceof KubeError && e.status === 409)) {
+              // An answer that is no refusal (a timeout, a dropped connection, a server error) may follow a create the API accepted:
+              // the slot stays with the possible pod, and the launcher's pass gives it back once the pod ended or never came.
+              if (!(e instanceof KubeError && e.status >= 400 && e.status < 500)) mayExist = true;
+              return failed(`the build pod could not be started: ${errText(e)}`);
+            }
           }
           return made();
         });
@@ -249,7 +262,9 @@ export async function startBuildPod(io: BuildIo, c: BuildCommand, onWait: OnWait
     // The agent build share: a command with a pod keeps its slot until it ends, and a handoff keeps its slot or place; any other
     // end (stopped, reseeded, the workspace gone, a failure, a throw) gives them back.
     const handoff = !!out && "bound" in out && (out.quota === true || out.slot === true);
-    if (agent !== null && !handoff && !(out && "name" in out)) await releaseAgentBuildSlot(io.db, w.id, c.n).catch(() => {});
+    if (agent !== null && !handoff && !mayExist && !(out && "name" in out)) {
+      await releaseAgentBuildSlot(io.db, w.id, c.n).catch((e: unknown) => console.error(`workspace ${w.id} command ${c.n}: the agent build slot was not given back (the launcher's pass does): ${errText(e)}`));
+    }
   }
   return out;
 }

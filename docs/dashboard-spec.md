@@ -229,7 +229,7 @@ The whole dashboard sits behind GitHub sign-in: every page, asset and endpoint e
 
 ### Who can sign in
 
-- Only GitHub logins on the **access list** (`access` table: `login`, `role` = `operator` | `maintainer` | `viewer`, `added_by`, `added_at`, `note`, `github_id`, `workspaces`). A login not on the list sees a plain "not authorised" page after GitHub's redirect, and no session is created.
+- Only GitHub logins on the **access list** (`access` table: `login`, `role` = `operator` | `maintainer` | `viewer`, `added_by`, `added_at`, `note`, `github_id`, `workspaces`, `workspaces_off`). A login not on the list sees a plain "not authorised" page after GitHub's redirect, and no session is created.
 - Operators add and remove logins on the Users and access page or with `autocraft-server access add <login> [--operator|--maintainer] [--note]` / `access remove <login>`. The first operator is added with the CLI. `autocraft-server access workspaces <login> on|off` grants or turns off the workspaces permission, which the MCP Connector's workspace tools need and operators and maintainers have by default ([operations.md](operations.md#mcp-connector)).
 - Removing a login or changing its role ends its sessions at once.
 - Access is bound to the numeric GitHub user id, not only the login. The id from `GET /user` is stored in `github_id` at the login's first sign-in, and every later sign-in must present the same id. A different id (a renamed or released login taken by someone else) is refused like an unlisted login and audited. Removing and re-adding a login clears the binding.

@@ -622,9 +622,13 @@ export class AgentWorkspaceServer {
         continue;
       }
       if (until === Infinity) {
-        until = Date.now() + limitMs;
+        // The look that first finds the command started may have blocked for up to WAIT_LOOK_SEC while it ran: the limit counts
+        // from the command's own start, which the status gives as the time it has run.
+        const ran = /^running for ([\d.]+) s/.exec(head);
+        const startedAt = Date.now() - (ran ? Math.round(Number(ran[1]) * 1000) : 0);
+        until = startedAt + limitMs;
         if (waitFor !== null) {
-          l.waited = { seconds: Math.round((Date.now() - from) / 1000), for: waitFor };
+          l.waited = { seconds: Math.max(0, Math.round((startedAt - from) / 1000)), for: waitFor };
           l.wait = null;
           await save();
         }

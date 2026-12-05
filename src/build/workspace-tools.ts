@@ -574,8 +574,13 @@ export class WorkspaceSession {
   /** Gives back the slot of the agent build share command `c`'s build pod holds, once. */
   private async slotEnded(c: Cmd): Promise<void> {
     if (!c.slot) return;
-    c.slot = false;
-    await releaseAgentBuildSlot(this.db, this.workspaceId, c.n).catch(() => {});
+    try {
+      await releaseAgentBuildSlot(this.db, this.workspaceId, c.n);
+      c.slot = false;
+    } catch (e) {
+      // Kept for the next look at the command; the launcher's pass gives the slot back meanwhile.
+      console.error(`workspace ${this.workspaceId} command ${c.n}: the agent build slot was not given back (the launcher's pass does): ${(e as Error)?.message ?? e}`);
+    }
   }
 
   private async followBuildPod(row: number, cmd: Cmd, timeoutMs: number, until: number): Promise<Out> {

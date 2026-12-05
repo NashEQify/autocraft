@@ -403,7 +403,9 @@ test("workspace_queue shows each user's workspaces and builds, the slots and the
   const mine = (await json(maint, "workspace_open", { repo: "app" })).id;
   const theirs = (await json(envOf(w, "maintainer", "bob"), "workspace_open", { repo: "app" })).id;
   await w.db.run(w.db.k.insertInto("settings").values([{ key: "agent_build_slots", value: "1" }]));
-  const at = (s: number) => `2026-01-02T00:00:0${s}.000Z`;
+  // Recent, so the waiting rows still have their waiters.
+  const t0 = Date.now() - 10_000;
+  const at = (s: number) => new Date(t0 + s * 1000).toISOString();
   await w.db.run(w.db.k.insertInto("agent_build_slots").values([
     { workspace_id: theirs, n: 3, env_id: "pods", login: "bob", state: "granted", created_at: at(1), granted_at: at(1), seen_at: at(1) },
     { workspace_id: mine, n: 5, env_id: "pods", login: "maint", state: "waiting", created_at: at(2), granted_at: null, seen_at: at(2) },

@@ -289,8 +289,9 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
     const live = new Set(current.map((r) => r.pod));
     const unschedulable = cluster ? ctx.pods.find((p) => live.has(p.metadata.name) && feedbackCapacity(null, p).stop) : undefined;
     // The agent build share (src/build/agent-build-slots.ts): while an agent workspace's build pod waits for a node, no new task
-    // is released, so the agent's build gets the next free room ahead of AutoCraft's own. A stand-in for a priority band rule.
-    const agentWait = agentBuildPodWaiting(now());
+    // of this environment is released (for AGENT_HOLD_MAX_MS at most per pod), so the agent's build gets the next free room ahead of
+    // AutoCraft's own. A stand-in for a priority band rule.
+    const agentWait = agentBuildPodWaiting(now(), env.id);
     let active = current.length;
     // Read before claiming, outside its write transaction, and only when a task waits.
     const writer = s.warmWriter ? { version: autocraftVersion(), rev: WARM_PRODUCER_REV, image: toolchainImage(s, [...WARM_TOOLCHAINS]) } : undefined;

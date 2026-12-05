@@ -29,6 +29,12 @@ export async function askAgentSlot(db: Db, a: { workspaceId: number; n: number; 
     .onConflict((oc) => oc.columns(["workspace_id", "n"]).doUpdateSet({ seen_at: a.at })));
 }
 
+/** Moves `seen_at` of the row of command `n` of the workspace to `at`, when it has one: it keeps its place or its slot. 1 statement. */
+export async function touchAgentSlot(db: Db, workspaceId: number, n: number, at: string): Promise<void> {
+  const q = queryDb(db);
+  await q.run(q.k.updateTable("main.agent_build_slots").set({ seen_at: at }).where("workspace_id", "=", workspaceId).where("n", "=", n));
+}
+
 /** Grants the waiting rows `ids` at `at`. 1 statement, none without ids. */
 export async function grantAgentSlots(db: Db, ids: readonly number[], at: string): Promise<void> {
   if (!ids.length) return;

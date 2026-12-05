@@ -126,7 +126,7 @@ export const SETTINGS = {
    */
   agentBuildSlots: reg("agent_build_slots", "int", 8, { live: true, owner: "build" }, (r) => intIn(r, 1, 1000, 8)),
   /** Agent build pods one login runs at once, at most agent_build_slots. */
-  agentBuildSlotsPerLogin: reg("agent_build_slots_per_login", "int", 2, { live: true, owner: "build" }, (r) => intIn(r, 1, 1000, 2)),
+  agentBuildSlotsPerLogin: reg("agent_build_slots_per_login", "int", 8, { live: true, owner: "build" }, (r) => intIn(r, 1, 1000, 8)),
   /** With workspace_wait_park: how long the workspace has been idle and its wait has lasted before it parks, in seconds. */
   workspaceWaitParkGraceSec: reg("workspace_wait_park_grace_sec", "int", 60, { live: true, owner: "build", shown: false }, (r) => intIn(r, 0, 3600, 60)),
   /**

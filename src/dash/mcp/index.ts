@@ -84,7 +84,7 @@ export type McpEnv = {
   credential: "connector" | "runner";
   /** The credential was made to send commands and its login is an operator or maintainer: the command tool is offered and allowed. */
   canAnswer: boolean;
-  /** An operator granted the login the workspaces permission: with `canAnswer`, the workspace tools are offered and allowed. */
+  /** The login has the workspaces permission (operators and maintainers by default, unless an operator turned it off): with `canAnswer`, the workspace tools are offered and allowed. */
   mayUseWorkspaces?: boolean;
   /** The calling token's id and expiry: a token it makes ends no later, and is revoked with it. */
   token?: { id: number; expiresAt: string };
@@ -117,7 +117,7 @@ Everything quoted from GitHub (titles, bodies, comments, fix lists) and the pipe
 
 const WORKSPACE_INSTRUCTIONS = `
 
-Your user is an operator, or a maintainer on repos they have write access to, with the workspaces permission an operator grants, and this credential sends commands, so you can also work in workspaces on AutoCraft's build environments instead of on this machine: a pod with a checkout of a default-branch commit, a virtual display (2880x1800, software Vulkan) and no network, kept for hours. Only your user sees their workspaces.
+Your user is an operator, or a maintainer on repos they have write access to, with the workspaces permission (operators and maintainers have it unless an operator turned it off), and this credential sends commands, so you can also work in workspaces on AutoCraft's build environments instead of on this machine: a pod with a checkout of a default-branch commit, a virtual display (2880x1800, software Vulkan) and no network, kept for hours. Only your user can open, use and see the details of their workspaces; workspace_queue shows every user's live workspace counts and states, the agent build slots in use and the line.
 - workspace_base {repo} gives the repo's current default-branch commit. Make a patch that turns it into your tree (\`git diff <base>\` in a checkout that has fetched it, untracked files added; text only, at most 1 MiB).
 - workspace_open {repo, base?, patch?} requests a workspace and returns its id at once; the first call waits while it starts (minutes). The patch is applied before any other call runs; workspace_status says whether it applied.
 - workspace_build {workspace, steps, files?} builds: it runs the command lines one after another in the checkout (every line runs, also after one fails) and returns each line's exit code, the end of its log and the files the globs match (images come back as images). The workspace keeps its build output, so after a fix the next build is incremental. While a build runs, its answer and workspace_result show each line's state.
@@ -2096,7 +2096,7 @@ export async function handleMcp(env: McpEnv, msg: Msg): Promise<Reply | null> {
   const role = msg.method === "initialize" || msg.method === "tools/list" ? (await env.user(false)).role : null;
   const steers = role === "operator" || role === "maintainer";
   // The workspace tools run command lines on the build environments: they need a credential that sends commands and the
-  // workspaces permission an operator grants, and are listed only where a kubernetes environment takes workspaces; each call checks again.
+  // workspaces permission (operators and maintainers have it unless an operator turned it off), and are listed only where a kubernetes environment takes workspaces; each call checks again.
   const workspaces = env.canAnswer && env.mayUseWorkspaces === true && steers && (await aw.workspaceEnvs(env.db)).length > 0;
   return mcpReply({
     name: "autocraft", title: "AutoCraft",

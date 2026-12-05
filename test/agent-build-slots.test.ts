@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
-import { agentBuildQueue, GRANT_GRACE_MS, releaseAgentBuildSlot, slotLine, slotWaitText, syncAgentBuildSlots, takeAgentBuildSlot, WAITER_GONE_MS, type SlotRow } from "../src/build/agent-build-slots.ts";
+import { agentBuildPodWaiting, agentBuildQueue, AGENT_HOLD_MAX_MS, forgetAgentBuildPods, GRANT_GRACE_MS, keepAgentBuildSlot, noteAgentBuildPods, releaseAgentBuildSlot, slotLine, slotWaitText, syncAgentBuildSlots, takeAgentBuildSlot, WAITER_GONE_MS, type SlotRow } from "../src/build/agent-build-slots.ts";
 import type { KPod } from "../src/build/kube-api.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -152,4 +152,49 @@ test("the queue lists users, slots and the line; only operators see other users'
   assert.deepEqual(bob.line.map((e) => [e.place, e.login, e.workspace, e.call]), [[1, "bob", 2, 7]], "the reader's own is shown");
   const op = await agentBuildQueue(db, { login: "carol", operator: true });
   assert.deepEqual(op.running.map((e) => [e.workspace, e.call]), [[1, 4]]);
+});
+
+test("the queue leaves out a waiting row whose waiter stopped asking, though nobody has asked since", async () => {
+  await setCaps(1, 1);
+  const t0 = Date.now();
+  assert.ok((await takeAgentBuildSlot(db, { workspaceId: 1, n: 1, envId: "pods", login: "alice" }, t0)).granted);
+  await takeAgentBuildSlot(db, { workspaceId: 2, n: 1, envId: "pods", login: "bob" }, t0);
+  await takeAgentBuildSlot(db, { workspaceId: 3, n: 1, envId: "pods", login: "carol" }, t0 + WAITER_GONE_MS);
+  const q = await agentBuildQueue(db, { login: "carol", operator: true }, t0 + WAITER_GONE_MS + 1000);
+  assert.deepEqual(q.line.map((e) => e.login), ["carol"]);
+  assert.equal(q.logins.find((u) => u.login === "bob")?.waiting ?? 0, 0);
+  assert.equal(q.running.length, 1, "a granted row stays");
+});
+
+test("a command that is kept (waiting behind its workspace's other pod) keeps its place", async () => {
+  await setCaps(1, 1);
+  const t0 = Date.now();
+  assert.ok((await takeAgentBuildSlot(db, { workspaceId: 1, n: 1, envId: "pods", login: "alice" }, t0)).granted);
+  await takeAgentBuildSlot(db, { workspaceId: 2, n: 1, envId: "pods", login: "bob" }, t0);
+  await keepAgentBuildSlot(db, 2, 1, t0 + WAITER_GONE_MS - 1000);
+  await takeAgentBuildSlot(db, { workspaceId: 3, n: 1, envId: "pods", login: "carol" }, t0 + WAITER_GONE_MS + 1000);
+  const q = await agentBuildQueue(db, { login: "carol", operator: true }, t0 + WAITER_GONE_MS + 1000);
+  assert.deepEqual(q.line.map((e) => e.login), ["bob", "carol"]);
+});
+
+test("a build pod that is being deleted keeps its slot until it is gone", async () => {
+  await setCaps(8, 8);
+  const t0 = Date.parse(at(0));
+  assert.ok((await takeAgentBuildSlot(db, { workspaceId: 1, n: 1, envId: "pods", login: "alice" }, t0)).granted);
+  const deleting = { ...pod(1, 1, "Running"), metadata: { ...pod(1, 1, "Running").metadata, deletionTimestamp: at(1) } } as KPod;
+  await syncAgentBuildSlots(db, "pods", [deleting], t0 + 10 * GRANT_GRACE_MS);
+  assert.equal((await db.all(db.k.selectFrom("agent_build_slots").select("id"))).length, 1);
+});
+
+test("an agent build pod that waits for a node holds the build launcher of its environment, and only for a while", () => {
+  forgetAgentBuildPods();
+  const waiting = { ...pod(9, 1, "Pending"), status: { phase: "Pending", conditions: [{ type: "PodScheduled", status: "False" }] } } as KPod;
+  noteAgentBuildPods("a", [waiting], 1_000);
+  assert.equal(agentBuildPodWaiting(2_000, "a"), "ws-9-build-1");
+  assert.equal(agentBuildPodWaiting(2_000, "b"), null, "another environment is not held");
+  // The pass sees it waiting again and again: its wait counts from the first pass.
+  for (let t = 1_000 + 30_000; t < 1_000 + AGENT_HOLD_MAX_MS + 60_000; t += 30_000) noteAgentBuildPods("a", [waiting], t);
+  const last = 1_000 + AGENT_HOLD_MAX_MS + 30_000;
+  assert.equal(agentBuildPodWaiting(last, "a"), null, "past the limit the claims go on");
+  forgetAgentBuildPods();
 });

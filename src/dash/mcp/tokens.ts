@@ -27,9 +27,6 @@ const LABEL_MAX = 60;
 export type TokenKind = "connector" | "runner";
 export type McpTokenRow = { id: number; label: string | null; kind: TokenKind; canAnswer: boolean; /** A runner credential may also use /mcp; true for every connector. */ canAgent: boolean; /** Equal to `kind === "runner"`: the credential may claim model calls in the user-local inference mode (src/remote/). */ canRun: boolean; createdAt: string; lastUsedAt: string | null; expiresAt: string };
 /**
- * `canAnswer`: the credential may send commands, while `role` may act at the time of the call. `canAgent`: the credential may use /mcp (always for a connector).
- */
-/**
  * The login's workspaces permission (the MCP Connector's workspace tools): `granted` by an operator, `default` for operators and
  * maintainers whose permission no operator turned off, `off` when one did, null for a viewer without a grant.
  */
@@ -39,6 +36,9 @@ export function workspacesPermission(r: { role: Role | null; workspaces: number 
   return r.role === "operator" || r.role === "maintainer" ? "default" : null;
 }
 
+/**
+ * `canAnswer`: the credential may send commands, while `role` may act at the time of the call. `canAgent`: the credential may use /mcp (always for a connector).
+ */
 export type McpCaller = { tokenId: number; login: string; role: Role; canAnswer: boolean; canAgent: boolean; mayUseWorkspaces: boolean; kind: TokenKind; expiresAt: string };
 
 type Raw = Pick<access.McpTokenRow, "id" | "label" | "kind" | "can_answer" | "can_agent" | "can_run" | "created_at" | "last_used_at" | "expires_at">;
