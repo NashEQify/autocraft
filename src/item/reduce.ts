@@ -475,7 +475,8 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       onRunEnd(it, task, end, triesOf(f, task), event.at, fns, ctx.startAccepted ?? (task.headAtStart !== null && task.headAtStart === row0.acceptedHead), ctx.stops ?? NO_STOPS, prDefaultHead(f), carryCtx(f));
       // A ci-fix for a batch the PR failed alone in that found nothing of the PR's to fix (notThePrs, or nothing to do): the
       // batch is set aside once per head (no ci-fix try counted at it before), so the queue tests the PR again. A second one
-      // at the head counts as the failed try that asks.
+      // at the head counts as the failed try that asks. A ci-fix on the moved default branch (`onMain`) counts its own tries
+      // (`ci-fix:main`), so its first such end sets the batch aside even after the ci-fix on the car's base failed twice.
       const batch = task.kind === "ci-fix" ? task.trigger.failedBatch : undefined;
       if (batch && end.end === "outcome" && end.outcome === "nothing-to-do" && f?.kind === "pr" && f.merge.ejected?.car === batch.id
         && task.headAtStart === f.github.head && triesOf(f, task).work === 0) {
