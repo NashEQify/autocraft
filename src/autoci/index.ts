@@ -53,6 +53,8 @@ export const WRITE_BACKOFF_MAX_MS = 30 * 60_000;
  * completion goes out with a short output: its title and summary only, no log text or annotations.
  */
 export const WRITE_TRIES = 5;
+/** How long an ended run's end is written again before it goes out with the short output and once more: its backoffs in turn. */
+export const END_WRITE_SPAN_MS = Array.from({ length: WRITE_TRIES }, (_, n) => Math.min(WRITE_BACKOFF_MS * 2 ** n, WRITE_BACKOFF_MAX_MS)).reduce((a, b) => a + b, 0);
 const failures = new Map<number, { n: number; until: number }>();
 const SHORT_SUMMARY = 1000;
 const LIVE_TAIL_BYTES = 60_000;
