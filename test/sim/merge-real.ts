@@ -291,10 +291,11 @@ export function trainMerge(state: SimState, gh: SimGithub, o: { pass?: TrainPass
   const carCi = (db: Db, repo: string): CarCi => {
     const stamp = () => clock.now();
     const prKey = (car: Car): ItemKey | null => (car.pr ? { repo, number: car.pr.number } : null);
-    const cancel = async (car: Car): Promise<void> => {
+    const cancel = async (car: Car): Promise<boolean> => {
       const going = latest(car.tip).filter((run) => run.cancelledAt === null && run.jobs.some((j) => gh.jobState(run, j) === "running"));
       gh.cancelRuns(car.tip);
       if (going.length) await recordCarRuns(db, repo, car.id, going.map(carRun));
+      return true;
     };
     return {
       async start(car) {
@@ -336,12 +337,12 @@ export function trainMerge(state: SimState, gh: SimGithub, o: { pass?: TrainPass
         return failingOf(car.tip);
       },
       async rerunFailed(car, runIds) {
-        if (!runIds.length) return false;
+        if (!runIds.length) return "used";
         const at = stamp();
         await updateCars(db, repo, [{ id: car.id, at, set: { ciReruns: car.ciReruns + 1, ciRerunAt: at, firstFailedAt: null, failedJob: null } }]);
-        let all = true;
-        for (const id of runIds) all = (await gh.rerunFailed(id)) && all;
-        return all;
+        let started = 0;
+        for (const id of runIds) if (await gh.rerunFailed(id)) started++;
+        return started ? "started" : "used";
       },
       cancel,
       async close(car, _reason) {

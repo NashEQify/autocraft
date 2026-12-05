@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { decodeManifest, encodeManifest, makeHeader } from "../src/warm/manifest.ts";
 import { authenticate, createEnv, kubeReport } from "../src/build/envs.ts";
+import { deleteSetting, writeSetting } from "../src/data/control/index.ts";
 import type { CapacityApi, ExecResult, KNode, KPod, KPvc, KResourceQuota, KubeApi } from "../src/build/kube-api.ts";
 import { launcherPass, LauncherState, MAX_RESTARTS } from "../src/build/launcher.ts";
 import { computeChecks } from "../src/health-checks.ts";
@@ -343,7 +344,7 @@ const node = (name: string, cpu: string) => ({ metadata: { name, labels: { "kube
 const UNSCHEDULABLE = { phase: "Pending" as const, conditions: [{ type: "PodScheduled", status: "False", reason: "Unschedulable", message: "0/1 nodes are available: 1 Insufficient cpu." }] };
 const SHORT_MEMORY = { phase: "Pending" as const, conditions: [{ type: "PodScheduled", status: "False", reason: "Unschedulable", message: "0/1 nodes are available: 1 Insufficient memory." }] };
 
-test("under cluster capacity, claims stop at the first task that does not fit and while one of our pods is unschedulable", async () => {
+test("under cluster capacity, claims take the tasks that fit and stop while one of our pods is unschedulable", async () => {
   kube.nodes = [node("node-a", "6")];
   const a = await simple(), b = await simple();
   await capacityPass();
@@ -368,6 +369,45 @@ test("under cluster capacity, claims stop at the first task that does not fit an
   await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "in", [a, b]));
   await capacityPass();
   assert.equal(kube.pods.size, 0);
+  kube.nodes = [];
+});
+
+test("under cluster capacity, a small task backfills behind a head that does not fit; once the head has waited, its room is held until it starts", async () => {
+  kube.nodes = [node("node-a", "10")];
+  const reserveMinutes = 30;
+  await writeSetting(db, "build_head_reserve_minutes", String(reserveMinutes));
+  const health = async () => JSON.parse((await db.get(db.k.selectFrom("build_envs").select("health").where("id", "=", "pods")))!.health ?? "null") as { text: string } | null;
+  const a = await simple();
+  await capacityPass();
+  assert.equal((await queued(a)).state, "running");
+  // A test step sized from the CPU request asks for more than a default step: more than the room a's run leaves.
+  const head = await createTask(db, { step: "verify", repo: "open-app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [{ name: "test", cmd: ["true"], network: "none", timeoutSec: 60, cpuFromRequest: true }] });
+  const small = await simple();
+  const queuedAt = async (id: number, at: number) => await db.run(db.k.updateTable("build_tasks").set({ queued_at: new Date(at).toISOString() }).where("id", "=", id));
+  await queuedAt(head, clock);
+  await capacityPass();
+  assert.equal((await queued(head)).state, "queued", "the head does not fit beside a's run");
+  assert.equal((await queued(small)).state, "running", "a smaller task behind it takes the room that is free");
+  assert.doesNotMatch((await health())?.text ?? "", /held/);
+
+  // The head has waited past build_head_reserve_minutes; a's run ends, which leaves room for a small task but not for the head.
+  await queuedAt(head, clock - (reserveMinutes + 1) * 60_000);
+  const later = await simple();
+  await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", a));
+  await capacityPass();
+  assert.equal((await queued(head)).state, "queued");
+  assert.equal((await queued(later)).state, "queued", "the room the head needs is held for it");
+  assert.match((await health())?.text ?? "", /held for it/);
+
+  await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", small));
+  await capacityPass();
+  assert.equal((await queued(head)).state, "running", "the head starts as soon as its room frees");
+  assert.equal((await queued(later)).state, "queued", "before the task queued after it");
+
+  await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "in", [head, later]));
+  await capacityPass();
+  assert.equal(kube.pods.size, 0);
+  await deleteSetting(db, "build_head_reserve_minutes");
   kube.nodes = [];
 });
 
@@ -611,20 +651,24 @@ test("a warm producer's pods: the mirror for the fetch, then restore, build with
   assert.equal(build.metadata.labels!["craft.build/network"], "none");
   assert.equal(build.metadata.labels!["craft.build/cache"], "write");
   const names = all(build).map((c) => c.name);
-  assert.ok(names.indexOf("warm-restore") < names.indexOf("step-1") && names.indexOf("step-1") < names.indexOf("warm-publish"), "restore, build, publish in that order");
+  assert.ok(names.indexOf("warm-restore") < names.indexOf("step-1") && names.indexOf("step-1") < names.indexOf("step-2") && names.indexOf("step-2") < names.indexOf("warm-publish"), "restore, build, clippy, publish in that order");
   assert.equal(names.at(-1), "warm-gc");
   const byName = Object.fromEntries(all(build).map((c) => [c.name, c]));
   for (const c of all(build)) {
-    assert.deepEqual(secretsOf(c).length > 0, ["step-1", "warm-publish", "warm-gc"].includes(c.name), `writer credentials on ${c.name}`);
+    assert.deepEqual(secretsOf(c).length > 0, ["step-1", "step-2", "warm-publish", "warm-gc"].includes(c.name), `writer credentials on ${c.name}`);
     assert.equal(mounts(c).some((m) => m.name === "warm-signing"), c.name === "warm-publish", `private signing key on ${c.name}`);
     assert.equal(mounts(c).some((m) => m.name === "warm-verify"), ["warm-restore", "warm-gc"].includes(c.name), `public key on ${c.name}`);
   }
-  const step = byName["step-1"]!, env = envOf(step);
-  assert.equal(env.SCCACHE_WEBDAV_ENDPOINT, "http://cache.test:8081");
-  assert.equal(env.SCCACHE_WEBDAV_RW_MODE, undefined);
-  assert.equal(env.AUTOCRAFT_WARM_COMMAND, gate.warmCommand);
+  const step = byName["step-1"]!, clippy = byName["step-2"]!;
+  for (const c of [step, clippy]) {
+    const env = envOf(c);
+    assert.equal(env.SCCACHE_WEBDAV_ENDPOINT, "http://cache.test:8081");
+    assert.equal(env.SCCACHE_WEBDAV_RW_MODE, undefined);
+    assert.equal(env.AUTOCRAFT_WARM_COMMAND, gate.warmCommand);
+  }
+  assert.deepEqual(envOf(clippy), envOf(step), "clippy runs with the build's env, or cargo would rebuild");
   const target = `${step.workingDir}/target`;
-  for (const c of [step, byName["warm-restore"]!, byName["warm-publish"]!]) assert.ok(mounts(c).some((m) => m.name === "warm-target" && m.mountPath === target), `${c.name} sees the build's target dir`);
+  for (const c of [step, clippy, byName["warm-restore"]!, byName["warm-publish"]!]) assert.ok(mounts(c).some((m) => m.name === "warm-target" && m.mountPath === target), `${c.name} sees the build's target dir`);
   assert.equal(build.spec.volumes.find((v: { name: string }) => v.name === "warm-target").emptyDir.medium, "Memory");
   assert.equal(envOf(byName["warm-publish"]!).AUTOCRAFT_WARM_TARGET, target, "published at the path the build used");
   const slug = envOf(byName["warm-publish"]!).AUTOCRAFT_WARM_REPO!;

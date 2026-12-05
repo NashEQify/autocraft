@@ -7,8 +7,10 @@
 // the tasks it runs: reapLost leaves them alone.
 //
 // Capacity (setting `capacity`): `fixed` claims up to the slots. `cluster` reads the nodes, the namespace's quota and
-// its pods once per pass when a task waits, and claims while the next task fits node room left by the namespace's other
-// pods, our own runs' reservations and the quota; the slots are the ceiling. It sees no pod of another namespace, so a
+// its pods once per pass when a task waits, and claims, in the queue's order, the tasks that fit node room left by the namespace's
+// other pods, our own runs' reservations and the quota; the slots are the ceiling. A task that does not fit (the first is the
+// head) stays queued while later ones that fit are claimed (backfill); once the head has waited build_head_reserve_minutes, its
+// room is held each pass, so only tasks that fit beside it are claimed until it starts. It sees no pod of another namespace, so a
 // task pod only prefers the node picked for it, the scheduler has the final say and the run follows its pod; and while
 // one of our pods is Unschedulable, nothing new is claimed. A pod the cluster takes away (preemption, eviction) runs again on the
 // same volume without using one of the task's attempts. A later stage's pod that its volume's node has no room for starts
@@ -49,7 +51,7 @@ import { workspacePass, WorkspaceState } from "./workspace-launch.ts";
 import { claimConfigKeys } from "./choose.ts";
 import { readConfig } from "../data/control/index.ts";
 import { claimLevels, URGENT_TIER, weightTier } from "../remote/level.ts";
-import { appendLog, finishTask, loseTask, pickTasks, satisfies, type ClaimFit, MAX_CHUNK_BYTES, MAX_LOG_BYTES, WARM_STEP, warmKeyOf } from "./tasks.ts";
+import { appendLog, finishTask, loseTask, pickTasks, satisfies, type ClaimFit, type FitTask, MAX_CHUNK_BYTES, MAX_LOG_BYTES, WARM_STEP, warmKeyOf } from "./tasks.ts";
 import { WARM_TOOLCHAINS, appendTaskLogs, claimRun, failQueuedTasks, loadClaimInputs, loadEnvPass, loadEnvTasks, loadTasks, reportKubeEnv, releaseClaims, removePodRuns, savePodRuns, saveWarmReflink, touchTasks } from "../data/build/index.ts";
 import type { ClaimInputs, EnvRecord, PodRun, PodRunPatch } from "../data/build/index.ts";
 import type { Db } from "../db/index.ts";
@@ -107,8 +109,8 @@ export type LauncherDeps = {
 };
 
 /**
- * One pass's view of cluster capacity for envs that share a namespace, arch and node reserve: `take` deducts from it, so
- * envs that share it see each other's claims. `error`: the reads failed, and those envs run their fixed slots.
+ * One pass's view of cluster capacity for envs that share a namespace, arch and node reserve: `take` and `hold` deduct from it,
+ * so envs that share it see each other's claims and held room. `error`: the reads failed, and those envs run their fixed slots.
  */
 type CapView = {
   cap: Capacity;
@@ -120,6 +122,8 @@ type CapView = {
   runs: Map<string, number>;
   /** Each node's CPU use in millicores from the metrics API, or null when it cannot be read. */
   cpuUse: Map<string, number> | null;
+  /** The queued tasks whose room `cap` holds this pass (the head of an environment's queue, Capacity.hold): each is held once. */
+  held: Set<number>;
 } | { error: string };
 /** Reads made once per pass: the nodes, each namespace's quota and pods, and the capacity views built from them. */
 class PassReads {
@@ -298,15 +302,26 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
     const writer = s.warmWriter ? { version: autocraftVersion(), rev: WARM_PRODUCER_REV, image: toolchainImage(s, [...WARM_TOOLCHAINS]) } : undefined;
     // While the provisioner creates no volumes, a new task's pod could not start either.
     const inputs = !stall && !unschedulable && active < env.slots ? await loadClaimInputs(db, env.id, now(), writer) : null;
-    const cfg = await readConfig(db, [...(inputs ? claimConfigKeys(inputs) : []), "warm_min_interval_minutes"]);
+    const cfg = await readConfig(db, [...(inputs ? claimConfigKeys(inputs) : []), "warm_min_interval_minutes", "build_head_reserve_minutes"]);
     ctx.inputs = inputs;
     const view: CapView | null = cluster && inputs && inputs.candidates.length ? await capacityView(ctx) : null;
-    let waiting: Res | null = null, quotaFull = false;
+    // The head: the first queued task that did not fit, its request, and whether this pass holds its room (Capacity.hold).
+    let waiting: { id: number; res: Res; held: boolean } | null = null, quotaFull = false;
+    // Each one-at-a-time choice below tries every candidate again: their requests are worked out once per pass.
+    const requests = new Map<number, Promise<Res>>();
+    const requestFor = (t: FitTask): Promise<Res> => {
+      let r = requests.get(t.id);
+      if (!r) {
+        r = requestOf(ctx, t.repo, t.step, t.requires, t.plan).then((x) => x.res);
+        requests.set(t.id, r);
+      }
+      return r;
+    };
     const fit: ClaimFit | undefined = cluster ? async (t) => {
       // No task was queued at the read: one queued since waits for the next pass's read.
-      if (!view) return "stop";
+      if (!view) return "misfit";
       if ("error" in view) return "fit";
-      const { res } = await requestOf(ctx, t.repo, t.step, t.requires, t.plan);
+      const res = await requestFor(t);
       const large = view.tooLarge(res);
       if (large) {
         const text = `${large.text}; lower the repository's size with \`tasks sizes\``;
@@ -315,16 +330,27 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
         return "skip";
       }
       if (view.cap.fit(res) === null) {
-        waiting = res;
-        return "stop";
+        waiting ??= { id: t.id, res, held: false };
+        return "misfit";
       }
       return "fit";
     } : undefined;
+    // The head's room, once it has waited build_head_reserve_minutes: held in the view, once per pass, so no environment that
+    // shares it claims a task that would take that room.
+    const hold = async (t: FitTask): Promise<void> => {
+      if (!view || "error" in view) return;
+      if (waiting?.id === t.id) waiting.held = true;
+      if (view.held.has(t.id)) return;
+      view.held.add(t.id);
+      view.cap.hold(await requestFor(t));
+    };
     if (unschedulable) ctx.pending.push(`New tasks wait for build pod capacity: no node has room for pod ${unschedulable.metadata.name} yet`);
     // One at a time: a claim that cannot start goes back to the queue before the next is taken.
     else if (inputs) while (active < env.slots) {
       // Claimed one at a time: a claim that cannot start goes back to the queue before the next is taken.
-      const { picks, failed } = await pickTasks(db, env.id, 1, now(), { fit, inputs, config: cfg, warmMinIntervalMinutes: cfg.warmMinIntervalMinutes });
+      const { picks, failed } = await pickTasks(db, env.id, 1, now(), {
+        fit, hold: cluster ? hold : undefined, holdAfterMs: cfg.buildHeadReserveMinutes * 60_000, inputs, config: cfg, warmMinIntervalMinutes: cfg.warmMinIntervalMinutes,
+      });
       if (failed.length) await failQueuedTasks(db, failed, new Date(now()).toISOString());
       const gone = new Set([...failed.map((f) => f.id), ...picks.map((p) => p.id)]);
       inputs.candidates = inputs.candidates.filter((t) => !gone.has(t.id));
@@ -358,10 +384,13 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
       slots = env.slots;
     } else if (unschedulable || quotaFull || stall) slots = active;
     else if (v) {
-      const w = waiting as Res | null;
+      const head = waiting as { id: number; res: Res; held: boolean } | null, w = head?.res ?? null;
       if (w) {
-        const line = `New tasks wait for build pod capacity: the next needs ${cpuText(w.cpu)} CPU and ${gib(w.mem)} of memory`;
+        const waited = cfg.buildHeadReserveMinutes ? `, as it has waited at least ${cfg.buildHeadReserveMinutes} min` : "";
+        const held = head!.held ? `; its room is held for it${waited}` : "";
+        const line = `New tasks wait for build pod capacity: the next needs ${cpuText(w.cpu)} CPU and ${gib(w.mem)} of memory${held}`;
         ctx.pending.push(line);
+        // Counted after the hold: room held for the head is not free.
         ctx.headWait = { cpuM: w.cpu, memBytes: w.mem, fits: Math.min(v.cap.countFit(toRes(taskRequest(s))), Math.max(0, env.slots - active)), line };
       }
       slots = Math.min(env.slots, active + v.cap.countFit(w ?? toRes(taskRequest(s))));
@@ -513,7 +542,7 @@ async function readView(c: EnvCtx): Promise<CapView> {
       if (room.length && !room.some((n) => n.cpu >= r.cpu && n.mem >= r.mem)) return { text: `${need(r)}, more than any build node offers`, by: "nodes" };
       return null;
     };
-    return { cap, tooLarge, nodeMaxMem: arch.length ? Math.max(...arch.map((n) => n.allocatable.mem)) : null, runs, cpuUse };
+    return { cap, tooLarge, nodeMaxMem: arch.length ? Math.max(...arch.map((n) => n.allocatable.mem)) : null, runs, cpuUse, held: new Set() };
   } catch (e) {
     return { error: (e as Error).message };
   }
@@ -649,7 +678,7 @@ async function createPod(c: EnvCtx, run: Run, t: TaskRow, stage: number, spec: (
   const now = c.now();
   const left = leftSec(c, run);
   const name = `acb-${run.task_id}-${stage}-${randomBytes(3).toString("hex")}`;
-  const ctx: PodCtx = { s: c.s, envId: c.env.id, taskId: run.task_id, stage, name, pvc: run.pvc, deadlineSec: Math.min(deadlineSec, left), memory, cpu, node: run.node, ...(run.reserved_cpu_m ? { cpuCap: run.reserved_cpu_m } : {}), ...(lane ? { lane } : {}) };
+  const ctx: PodCtx = { s: c.s, envId: c.env.id, taskId: run.task_id, stage, name, pvc: run.pvc, deadlineSec: Math.min(deadlineSec, left), endsAt: Math.floor(now / 1000 + Math.max(60, Math.min(deadlineSec, left))), memory, cpu, node: run.node, ...(run.reserved_cpu_m ? { cpuCap: run.reserved_cpu_m } : {}), ...(lane ? { lane } : {}) };
   const at = new Date(now).toISOString();
   await patchRun(c.d.db, run.task_id, { stage, pod: name, pod_created_at: at });
   Object.assign(run, { stage, pod: name, pod_created_at: at });

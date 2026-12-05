@@ -5,7 +5,7 @@ import { atomically, retryRows } from "../db/rows.ts";
 import { loadItemRow, lockItemRow, writeItemRow } from "../data/item/index.ts";
 import { carryEndedKey, itemId, type ItemKey } from "../item/contract.ts";
 import { setting, SETTINGS } from "../data/control/index.ts";
-import { onRegression } from "./followups.ts";
+import { onPostMergeFinding } from "./followups.ts";
 import { EFFECT_BACKOFF_MS, type Effect, type EffectKind, type EffectOutcome, type EffectRow } from "./contract.ts";
 import { pacedBy, pacedResultOf } from "./paced.ts";
 import { emit } from "../item/events.ts";
@@ -93,7 +93,12 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
   // Rows this run has had: one it tried and left pending, or gave back, waits for the next run.
   const had = new Set<number>();
   while (!over()) {
-    const due = (await dueEffects(db, clock(), o?.limit ?? 50)).filter((r) => !had.has(r.id));
+    // A row this run had waits for the next run, and so do its item's newer rows: they must not go out before it.
+    const waiting = new Set<string>();
+    const due = (await dueEffects(db, clock(), o?.limit ?? 50)).filter((r) => {
+      if (had.has(r.id)) waiting.add(itemId(r.effect.item));
+      return !waiting.has(itemId(r.effect.item));
+    });
     if (!due.length) break;
     const batch = outboxBatch(due);
     const items = new Map<string, EffectRow[]>();
@@ -261,8 +266,9 @@ async function recheckHeld(db: Db, row: EffectRow, now: string): Promise<void> {
 }
 
 /**
- * A filed follow-up: the part it was filed for records the issue number, and a regression starts its automatic fix
- * (src/effects/followups.ts). Safe to repeat. Returns the write's result with what happened to the fix.
+ * A filed follow-up: the part it was filed for records the issue number, and a classed blocking post-merge finding
+ * (`regression`) starts its automatic fix (src/effects/followups.ts onPostMergeFinding). Safe to repeat. Returns the write's
+ * result with what happened to the fix.
  */
 async function afterIssueFiled(db: Db, effect: Extract<Effect, { kind: "open-issue" }>, result: unknown, now: string): Promise<unknown> {
   const number = (result as { number?: unknown } | null)?.number;
@@ -270,7 +276,7 @@ async function afterIssueFiled(db: Db, effect: Extract<Effect, { kind: "open-iss
   const filedIn = (result as { repo?: unknown }).repo;
   if (effect.part !== undefined) await markFiled(db, effect.item, effect.part, number, typeof filedIn === "string" ? filedIn : effect.repo);
   if (!effect.regression) return result;
-  return { ...(result as object), fix: await onRegression(db, effect.item, number, now) };
+  return { ...(result as object), fix: await onPostMergeFinding(db, effect.item, number, effect.class, now) };
 }
 
 async function markFiled(db: Db, item: ItemKey, part: number, issue: number, repo?: string): Promise<void> {

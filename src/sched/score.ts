@@ -209,15 +209,28 @@ export const BUILD_BAND_SPAN = 30;
  */
 export const TRAIN_PRIORITY = 2 * BUILD_BAND_SPAN - 1;
 
+const gateBand = (s: number): number => Math.max(0, Math.min(2, bandOfScore(s)));
+/** The most a gate build's in-band part adds to its band's floor: a fully ready one's (topPriorityOf). */
+const gateTop = (band: number): number => (band === 1 ? TRAIN_PRIORITY - BUILD_BAND_SPAN - 1 : BUILD_BAND_SPAN - 1);
+
 /**
- * build_tasks.priority of a gate build of a task with score `s`: its band's span, placed in it on a log scale; in band 1 below
- * TRAIN_PRIORITY. At least 0, so above pr-build, warm and nightly.
+ * build_tasks.priority of a gate build of a task with score `s`: its band's span, placed in it on a log scale, below the band's
+ * top (topPriorityOf); in band 1 below TRAIN_PRIORITY. At least 0, so above pr-build, warm and nightly.
  */
 export function priorityOf(s: number): number {
-  const band = Math.max(0, Math.min(2, bandOfScore(s))), part = Math.max(0, s - band * BAND_SPAN);
-  const top = band === 1 ? TRAIN_PRIORITY - BUILD_BAND_SPAN - 1 : BUILD_BAND_SPAN - 1;
-  return band * BUILD_BAND_SPAN + Math.min(top, Math.floor(2 * Math.log2(1 + part)));
+  const band = gateBand(s), part = Math.max(0, s - band * BAND_SPAN);
+  return band * BUILD_BAND_SPAN + Math.min(gateTop(band) - 1, Math.floor(2 * Math.log2(1 + part)));
 }
+
+/**
+ * build_tasks.priority of a fully ready gate build (its item waits only on it) of a task with score `s`: the top of its band,
+ * which no other gate build gets (priorityOf stays below it), so it goes before the band's other gate builds; in band 1 still
+ * below TRAIN_PRIORITY.
+ */
+export const topPriorityOf = (s: number): number => {
+  const band = gateBand(s);
+  return band * BUILD_BAND_SPAN + gateTop(band);
+};
 
 /**
  * build_tasks.priority of an AutoCraft CI run (`autocraft-ci`): on the default branch (it tells whether main is red) and on a PR

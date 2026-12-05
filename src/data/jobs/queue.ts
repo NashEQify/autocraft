@@ -6,6 +6,7 @@ import * as kx from "../../db/kx.ts";
 import { retryRows } from "../../db/rows.ts";
 import { JOBS_DOMAIN } from "../../db/domains.ts";
 import { domainWrite } from "../../db/domain-write.ts";
+import { jobClaimLock } from "../../db/fence.ts";
 import { lastLeaseOf, remoteQueuedOf } from "../runners/fragments.ts";
 import { LIVE_JOB_STATES } from "./fragments.ts";
 import { onMergePath, type Goal, type ItemKind } from "../../item/contract.ts";
@@ -155,12 +156,14 @@ function limitOf(params: string): number | null {
  * job still queued.
  * The claim takes the job's lease for `holder` (src/data/jobs/leases.ts): `held_by`, `held_until` JOB_HOLD_MS ahead of the server's clock, and the next
  * claim number, which it returns; null when no row changed. A job whose saved_version is newer than this build's
- * SAVED_STATE_VERSION (src/runner/saved-state.ts) is not claimed: it stays queued for a newer worker.
+ * SAVED_STATE_VERSION (src/runner/saved-state.ts) is not claimed: it stays queued for a newer worker. On Postgres it first
+ * takes the job's fence lock exclusive (src/db/fence.ts), in the same round trip: it waits for the writes under way of the
+ * job's earlier holder, and that holder's later writes find the new claim number and are refused.
  */
 export async function claimJob(db: Db, c: ClaimRules & { id: number; holder: string }): Promise<number | null> {
   const q = queryDb(db);
   const running = (eb: kx.AnyEb, alias: string): any => (kx.schemaEb(eb) as any).selectFrom(`jobs as ${alias}`).where(`${alias}.state`, "=", "running");
-  const [res] = await jobsBatch(db, [q.k.updateTable("jobs").set((eb) => ({ state: "running", started_at: nowIso(), log_path: c.logPath, held_by: c.holder, held_until: kx.serverIso(db, JOB_HOLD_MS), hold_epoch: eb("hold_epoch", "+", 1) }))
+  const all = await jobsBatch(db, [...(db.dialect === "postgres" ? [jobClaimLock(db, c.id)] : []), q.k.updateTable("jobs").set((eb) => ({ state: "running", started_at: nowIso(), log_path: c.logPath, held_by: c.holder, held_until: kx.serverIso(db, JOB_HOLD_MS), hold_epoch: eb("hold_epoch", "+", 1) }))
     .where("id", "=", c.id).where("state", "=", "queued")
     .where((eb) => {
       // The claimed row's own step and repo, not values: the batch's text carries no job parameters.
@@ -191,7 +194,8 @@ export async function claimJob(db: Db, c: ClaimRules & { id: number; holder: str
       conds.push(eb.or([eb("jobs.saved_version", "is", null), eb("jobs.saved_version", "<=", eb.lit(SAVED_STATE_VERSION))]));
       return eb.and(conds);
     }).returning("hold_epoch")]);
-  const row = res!.rows[0];
+  // The update's result is the last; the fence lock's comes before it.
+  const row = all[all.length - 1]!.rows[0];
   return row ? Number(row.hold_epoch) : null;
 }
 

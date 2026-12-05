@@ -35,6 +35,7 @@ import { queueRoomPass } from "../agents/call.ts";
 import { TRY_STEP } from "../build/workspace-session.ts";
 import { pruneWorkspaceImages } from "../build/workspace-relay.ts";
 import { noTakerFor } from "../remote/takers.ts";
+import { JOB_LEASE_ENV, leaseEnvValue, type JobLease } from "./job-scope.ts";
 import { JOB_DEADLINE_ENV, RUNNER_FAILING_MS, stepDeadlineMin, stepNoProgressMin, type DeadlineLimits } from "./deadlines.ts";
 import { envVar } from "../env.ts";
 import { REMOTE_WAIT_CAP_MS } from "../remote/calls.ts";
@@ -53,7 +54,7 @@ const IDLE_KEEP_MS = 2 * SCALE_EVERY_MS;
 import { wakeDueJobs } from "./park.ts";
 import { jobsWithLeasedCalls } from "../data/runners/index.ts";
 import { toolHostMode } from "../build/workspace-host.ts";
-import { claimJob, failQueued, JOB_HOLD_MS, loadLiveJobs, loadRunnerTick, markDeadlineStops, renewJobHolds, saveLaneState, setPids, taskJobItems, type LogCursor, type QueuedJob, type RunningState } from "../data/jobs/index.ts";
+import { claimJob, failQueued, JOB_HOLD_MS, loadLiveJobs, loadRunnerTick, markDeadlineStops, renewJobHolds, saveLaneState, setPids, takenFrom, taskJobItems, type LogCursor, type QueuedJob, type RunningState } from "../data/jobs/index.ts";
 import { AUTO_RULE } from "../item/contract.ts";
 import { loadSyncState, hasSyncRequests } from "../data/mirror/index.ts";
 import { exclusive } from "../async-seq.ts";
@@ -132,7 +133,7 @@ export type RunnerOptions = {
 /** A running job's process: its own (`runner exec`), or a worker of the pool. `term` stops it as SIGTERM did; `kill` ends it now. */
 type JobProc = { pid: number | undefined; pooled: boolean; term(): void; kill(): void };
 
-type Running = { proc: JobProc; /** The claim number of the job's lease (src/data/jobs/leases.ts). */ epoch: number; /** Its lease went to another process: it is stopped, and its end is not recorded. */ lost: boolean; termAt: number | null; exited: Promise<void>; startedAt: number; deadlineMin: number; logPath: string; logCopy: JobLogCopy; /** When the job was told to finish its current item and stop. */ flaggedAt: number | null; noProgressMin: number; /** Why it was told to stop. */ stopMsg: string | null; /** Time in which a user-local call of the job waited for a helper, summed over the checks that saw one waiting. */ remoteWaitMs: number; remoteSeen: { at: number; queued: boolean } | null };
+type Running = { proc: JobProc; /** The claim number of the job's lease (src/data/jobs/leases.ts). */ epoch: number; /** Its lease went to another process: it is stopped, and its end is not recorded. */ lost: boolean; /** Its process has ended: its end and log are being recorded; its lease is still renewed, but an answer for it is ignored. */ ended: boolean; termAt: number | null; exited: Promise<void>; startedAt: number; deadlineMin: number; logPath: string; logCopy: JobLogCopy; /** When the job was told to finish its current item and stop. */ flaggedAt: number | null; noProgressMin: number; /** Why it was told to stop. */ stopMsg: string | null; /** Time in which a user-local call of the job waited for a helper, summed over the checks that saw one waiting. */ remoteWaitMs: number; remoteSeen: { at: number; queued: boolean } | null };
 
 /** The error of a job the runner stopped for running past its step's limit. */
 export const deadlineError = (min: number): string => `stopped: ran past ${min} min`;
@@ -277,8 +278,9 @@ export class Runner {
   }
 
   /**
-   * Renews the leases of the running jobs (src/data/jobs/leases.ts). A job whose lease another process holds now is stopped as a
-   * cancelled one is (checkRunning), and its end is left to that process.
+   * Renews the leases of the running jobs (src/data/jobs/leases.ts); a job whose process has ended (its end and log are being
+   * recorded) is renewed too, until its end is recorded, but an answer for it is ignored. A job another process has taken (takenFrom) is stopped as a cancelled one is (checkRunning), and its end
+   * is left to that process; a job that parked itself is not.
    */
   private async renewHolds(): Promise<void> {
     const holds = [...this.running].filter(([, r]) => !r.lost).map(([id, r]) => ({ id, epoch: r.epoch }));
@@ -286,12 +288,14 @@ export class Runner {
     const sent = new Map(holds.map((h) => [h.id, h.epoch]));
     this.renewing = true;
     try {
-      for (const id of await renewJobHolds(this.db, this.holder, holds)) {
-        const r = this.running.get(id);
-        // The answer is for the claim number sent: a newer run of the job (parked, resumed, claimed again meanwhile) is not lost by it.
-        if (!r || r.lost || r.epoch !== sent.get(id)) continue;
+      for (const row of await renewJobHolds(this.db, this.holder, holds)) {
+        const r = this.running.get(row.id);
+        // The answer is for the claim number sent: a newer run of the job (parked, resumed, claimed again meanwhile) is not lost by it,
+        // and a process that ended meanwhile is not stopped.
+        if (!r || r.lost || r.ended || r.epoch !== sent.get(row.id) || !takenFrom(this.holder, { id: row.id, epoch: r.epoch }, row)) continue;
         r.lost = true;
-        this.o.log(`job ${id}: its lease is held by another process now; stopping it`);
+        const ended = row.state === "done" || row.state === "failed" || row.state === "cancelled";
+        this.o.log(`job ${row.id}: ${ended ? `its row is ${row.state} without this process (another process, or a cancel of the parked job)` : "its lease is held by another process now"}; stopping it`);
       }
     } catch (e) {
       this.o.log(`runner: job leases not renewed: ${(e as Error)?.message ?? String(e)}`);
@@ -776,7 +780,7 @@ export class Runner {
         }
         // The job alone: it lets its GitHub writes in flight finish, then stops what it started (src/runner/exec.ts).
         r.proc.term();
-        this.o.log(`job ${id}: stopping (${this.stopping ? "runner stopping" : deadline ? `${r.stopMsg} grace over` : r.lost ? "lease lost" : "cancel requested"})`);
+        this.o.log(`job ${id}: stopping (${this.stopping ? "runner stopping" : deadline ? `${r.stopMsg} grace over` : r.lost ? "lease lost or its row ended elsewhere" : "cancel requested"})`);
       } else if (Date.now() - r.termAt >= this.o.killAfterMs) {
         r.proc.kill();
       }
@@ -952,6 +956,8 @@ export class Runner {
     let ended = (_e: PoolEnd): void => {};
     const exited = new Promise<void>((resolve) => {
       ended = (e) => {
+        const r = this.running.get(id);
+        if (r) r.ended = true;
         void rootSection("job-end", () => this.finish(id, e, epoch))
           .catch((err) => {
             this.unrecorded.set(id, { e, epoch });
@@ -967,7 +973,7 @@ export class Runner {
     });
     let proc: JobProc;
     if (pool) {
-      const started = section("pool-start", () => pool.start(id, logPath, deadlineMin, (e) => ended(e), stepName));
+      const started = section("pool-start", () => pool.start(id, logPath, deadlineMin, (e) => ended(e), stepName, { holder: this.holder, epoch }));
       if (!started) {
         // Claimed, but no worker took it (room() said there was): the job ends as one whose process did not start, and resumes.
         ended({ code: null, signal: null, spawnError: "No worker of the runner's pool took the job.", graceful: true });
@@ -976,7 +982,7 @@ export class Runner {
       }
       proc = { pid: started.pid, pooled: true, term: () => pool.stop(id), kill: () => pool.kill(id) };
     } else {
-      const child = section("spawn", () => this.spawnJob(id, logPath, deadlineMin));
+      const child = section("spawn", () => this.spawnJob(id, logPath, deadlineMin, { holder: this.holder, epoch }));
       // Registered before any await, so abandon() reaches every child that runs.
       let spawnError: string | null = null;
       child.on("error", (e) => (spawnError = e.message));
@@ -988,13 +994,16 @@ export class Runner {
         kill: () => { if (child.pid) killGroup(child.pid, "SIGKILL"); },
       };
     }
-    this.running.set(id, { proc, epoch, lost: false, termAt: null, exited, startedAt: Date.now(), deadlineMin, logPath, logCopy, flaggedAt: null, noProgressMin: this.noProgressMin(stepName, limits), stopMsg: null, remoteWaitMs: 0, remoteSeen: null });
+    this.running.set(id, { proc, epoch, lost: false, ended: false, termAt: null, exited, startedAt: Date.now(), deadlineMin, logPath, logCopy, flaggedAt: null, noProgressMin: this.noProgressMin(stepName, limits), stopMsg: null, remoteWaitMs: 0, remoteSeen: null });
     this.o.log(`job ${id}: started (${proc.pooled ? "worker pool, " : ""}pid ${proc.pid})`);
     return { pid: proc.pid ?? null };
   }
 
-  /** A process of the job's own: `autocraft-server runner exec <id>`, its own process group, its output to the job's log. */
-  private spawnJob(id: number, logPath: string, deadlineMin: number): ChildProcess {
+  /**
+   * A process of the job's own: `autocraft-server runner exec <id>`, its own process group, its output to the job's log, and the
+   * claim's `lease` in JOB_LEASE_ENV, which its writes are fenced to.
+   */
+  private spawnJob(id: number, logPath: string, deadlineMin: number, lease: JobLease): ChildProcess {
     const fd = openSync(logPath, "a");
     const viaRunner = forwardsListens(this.db);
     let child: ChildProcess;
@@ -1002,7 +1011,7 @@ export class Runner {
       child = spawn(process.execPath, [CLI, "runner", "exec", String(id)], {
         detached: true,
         stdio: viaRunner ? ["ignore", fd, fd, "ipc"] : ["ignore", fd, fd],
-        env: { ...dbEnv(this.o.dbTarget), [JOB_DEADLINE_ENV]: String(deadlineMin), ...(viaRunner ? { [LISTEN_VIA_ENV]: "parent" } : {}) },
+        env: { ...dbEnv(this.o.dbTarget), [JOB_DEADLINE_ENV]: String(deadlineMin), [JOB_LEASE_ENV]: leaseEnvValue(lease), ...(viaRunner ? { [LISTEN_VIA_ENV]: "parent" } : {}) },
       });
     } finally {
       closeSync(fd);

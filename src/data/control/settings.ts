@@ -102,6 +102,11 @@ export const SETTINGS = {
    */
   runnerPark: reg("runner_park", "bool", false, { live: true, owner: "jobs", shown: false }, (r) => r === "1"),
   /**
+   * Whether a Claude Task Runner that can steer gets its calls in steering mode (stream-json input kept open for steer messages,
+   * src/remote/steer.ts). "1" turns it on; anything else runs every call with its prompt on stdin and nothing written later.
+   */
+  callSteering: reg("call_steering", "bool", false, { live: true, owner: "jobs" }, (r) => r === "1"),
+  /**
    * What admits a queued task job (src/runner/admission.ts): `jobs`, the job capacity's processes less the other-work share and a
    * Task Runner's room for its calls; `inflight`, the number of task runs in flight (task_admission_limit) and a cap on active
    * processes, with no room check. Read at every start pass.
@@ -121,11 +126,24 @@ export const SETTINGS = {
    */
   workspaceBuildPods: reg("workspace_build_pods", "bool", true, { live: true, owner: "build", shown: false }, (r) => r !== "off"),
   /**
+   * Agent build pods (heavy commands of workspaces opened through the MCP Connector) that run at once over all users
+   * (src/build/agent-build-slots.ts); further ones wait in line. Not reserved: AutoCraft's own builds use the room agents leave.
+   */
+  agentBuildSlots: reg("agent_build_slots", "int", 8, { live: true, owner: "build" }, (r) => intIn(r, 1, 1000, 8)),
+  /** Agent build pods one login runs at once, at most agent_build_slots. */
+  agentBuildSlotsPerLogin: reg("agent_build_slots_per_login", "int", 8, { live: true, owner: "build" }, (r) => intIn(r, 1, 1000, 8)),
+  /**
    * Whether a build pod that cannot start on its workspace's node (Unschedulable for a minute, or the node cordoned or not ready)
    * runs a command that only reads the tree on another node, from a snapshot of the working tree over that node's warm cache
    * (src/build/workspace-move.ts). "off" keeps every such command waiting for the workspace's node. Read at each look.
    */
   workspaceBuildElsewhere: reg("workspace_build_elsewhere", "bool", true, { live: true, owner: "build", shown: false }, (r) => r !== "off"),
+  /**
+   * How long, in minutes, the head of the build queue (the first queued task that does not fit) waits before the pod launcher holds
+   * room for it: until then smaller tasks behind it take any room that is free; after it, only those that fit beside the held room.
+   * 0 holds the room at once. Read at every launcher pass.
+   */
+  buildHeadReserveMinutes: reg("build_head_reserve_minutes", "int", 15, { live: true, owner: "build", shown: false }, (r) => intIn(r, 0, 24 * 60, 15)),
   /** With workspace_wait_park: how long the workspace has been idle and its wait has lasted before it parks, in seconds. */
   workspaceWaitParkGraceSec: reg("workspace_wait_park_grace_sec", "int", 60, { live: true, owner: "build", shown: false }, (r) => intIn(r, 0, 3600, 60)),
   /**
@@ -180,9 +198,9 @@ export const SETTINGS = {
   /** The gate's extra read-only checkouts (src/worker/ext-checkouts.ts); a stored value that does not check counts as none. */
   buildExtCheckouts: reg<ExtCheckout[]>("build_ext_checkouts", "json", [], { owner: "build" }, (r) => { try { return parseExtCheckouts(jsonOf(r ?? "[]")); } catch { return []; } }),
   prBuildsPerDay: reg("pr_builds_per_day", "int", 10, { owner: "build", shown: false }, (r) => intIn(r, 0, Infinity, 10)),
-  /** Whether AutoCraft starts implementing the follow-up issues of regressions and off-purpose defects (src/effects/followups.ts): anything but "off" is on. */
+  /** Whether AutoCraft starts implementing the follow-up issues of classed blocking post-merge findings (regression, off-purpose, security, data loss; src/effects/followups.ts): anything but "off" is on. */
   postmergeFollowupImplement: reg("postmerge_followup_implement", "bool", true, { owner: "review" }, (r) => r !== "off"),
-  /** The most automatic regression fixes one merged item starts (src/effects/followups.ts onRegression); 0 starts none. */
+  /** The most automatic follow-up fixes, of any class, one merged item starts (src/effects/followups.ts onPostMergeFinding); 0 starts none. */
   postmergeFollowupImplementMax: reg("postmerge_followup_implement_max", "int", 3, { owner: "review" }, (r) => intIn(r, 0, 50, 3)),
   /** Reruns at one commit a red car or PR gets when its failure is only the repo's known flakes (src/merge/flakes.ts); 0: none. */
   flakeReruns: reg("flake_reruns", "int", 2, { owner: "merge" }, (r) => intIn(r, 0, 5, 2)),
