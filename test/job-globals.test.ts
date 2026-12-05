@@ -42,6 +42,7 @@ const ALLOWED: Record<string, string> = {
   "build/workspace-build.ts:helperBuilds": CACHE,
   "build/workspace-build.ts:lanes": KEYED,
   "build/workspace-build.ts:quotaHeld": KEYED,
+  "build/workspace-build.ts:runningPods": KEYED,
   "build/workspace-cpu.ts:workspaceCpu": KEYED,
   "build/workspace-move.ts:moveTiming": TEST,
   "build/workspace-move.ts:moves": KEYED,

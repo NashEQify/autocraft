@@ -1163,7 +1163,8 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
           : await runsOf(db, task.id).then((rs) => rs.filter((x) => x.end?.end === "infra" && x.end.error.startsWith(WORKSPACE_STOPPED)).length, () => Infinity);
         if (down !== null && earlier < WORKSPACE_STOPS_MAX) {
           await c.stopIfEnded();
-          return { end: "infra", layer: "workspace", error: `${WORKSPACE_STOPPED}: its last ${STOPPED_STREAK} tool calls failed (${down.slice(0, 300)})` };
+          // A streak of execs that never started is the cluster's exec failing (the item then waits on the cluster layer's health).
+          return { end: "infra", layer: down.layer, error: `${WORKSPACE_STOPPED}: its last ${STOPPED_STREAK} tool calls failed (${down.text.slice(0, 300)})` };
         }
       }
     }

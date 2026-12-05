@@ -20,6 +20,9 @@ registerTriggerSource("workspaces",
   { table: "workspaces" },
   { table: "workspace_sessions" },
   { table: "workspace_calls" },
+  // The agent build share's line: a waiter asking again moves only seen_at, which changes nothing shown.
+  { table: "agent_build_slots", ops: ["INSERT", "DELETE"] },
+  { table: "agent_build_slots", ops: ["UPDATE"], when: "old.state IS NOT new.state" },
 );
 
 registerTriggerSource("tasks",

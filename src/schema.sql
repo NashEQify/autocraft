@@ -1015,13 +1015,27 @@ CREATE TABLE IF NOT EXISTS remote_calls (
   base_stdin TEXT,                    -- the bundle's stdin as queued, once a lease rewrote it (a workspace session's resume note)
   refusals INTEGER NOT NULL DEFAULT 0, -- retries after a model's safety filter declined the call (submitCall): at most one, and none uses an attempt
   refused_token INTEGER,              -- the runner token whose model declined the call, when it was queued again for another Task Runner: not offered it again
-  sched_score REAL                    -- while queued: the scheduler's score of the call's task (src/sched/score.ts), for the model-call dispatcher; NULL: not scored
+  sched_score REAL,                   -- while queued: the scheduler's score of the call's task (src/sched/score.ts), for the model-call dispatcher; NULL: not scored
+  steer INTEGER NOT NULL DEFAULT 0    -- whether the latest lease could be steered (protocol Claim.steer; lease ends leave it as it was, so read it only while state is leased): its heartbeats carry the call's steer messages (remote_steers)
 );
 CREATE INDEX IF NOT EXISTS remote_calls_state ON remote_calls(state, tier);
 CREATE INDEX IF NOT EXISTS remote_calls_ended ON remote_calls(state, ended_at);
 CREATE INDEX IF NOT EXISTS remote_calls_seen ON remote_calls(state, seen_at);
 CREATE INDEX IF NOT EXISTS remote_calls_job ON remote_calls(job_id) WHERE job_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS remote_calls_secret ON remote_calls(lease_secret_hash) WHERE lease_secret_hash IS NOT NULL;
+
+-- Messages for a running call (src/remote/steer.ts): queued for the lease they were sent to, handed to its Task Runner in each heartbeat
+-- reply until a heartbeat acknowledges them (protocol Heartbeat.steerAck). A message of a lease that ended unacknowledged was not delivered.
+CREATE TABLE IF NOT EXISTS remote_steers (
+  call_id INTEGER NOT NULL,
+  seq INTEGER NOT NULL,               -- 1, 2, ... per call
+  lease_secret_hash TEXT NOT NULL,    -- the lease it was sent to: a later lease of the call never gets it
+  text TEXT NOT NULL,
+  sent_by TEXT NOT NULL,              -- who or what sent it
+  created_at INTEGER NOT NULL,        -- ms since epoch
+  delivered_at INTEGER,               -- when a heartbeat acknowledged it
+  PRIMARY KEY (call_id, seq)
+);
 
 -- `check` calls of a remote call's harness, relayed from the dashboard to the job process that holds the call's CheckTool
 -- (src/remote/check-relay.ts): the dashboard inserts a request and polls for its result, the job's awaitCall loop runs it.
@@ -1283,6 +1297,22 @@ CREATE TABLE IF NOT EXISTS workspaces (
   sched_score REAL                    -- while requested: the scheduler's score of the workspace's task (src/sched/score.ts), for the workspace launcher; NULL: not scored
 );
 CREATE INDEX IF NOT EXISTS workspaces_env ON workspaces(env_id, state);
+
+-- The agent build share (src/build/agent-build-slots.ts): one row per build pod a heavy command of an agent workspace (owner
+-- `agent:<login>`) asks for, waiting in line or granted a slot. Deleted when the command ends, when it never got its pod, and
+-- by the workspace launcher's pass once a granted row's pod ended or never came.
+CREATE TABLE IF NOT EXISTS agent_build_slots (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  workspace_id INTEGER NOT NULL,
+  n INTEGER NOT NULL,                 -- the command's `ws run` call number
+  env_id TEXT NOT NULL,               -- the workspace's environment, whose launcher pass checks the granted rows' pods
+  login TEXT NOT NULL COLLATE NOCASE, -- the workspace's owner
+  state TEXT NOT NULL,                -- waiting | granted
+  created_at TEXT NOT NULL,           -- when the command first asked: its place among its login's commands
+  granted_at TEXT,
+  seen_at TEXT NOT NULL,              -- the waiter's last ask: a waiting row not seen for a minute lost its waiter
+  UNIQUE (workspace_id, n)
+);
 
 -- When each pod of a build task's stages and of a workspace reached each phase, as its status showed (src/build/pod-phases.ts):
 -- written once per pod and phase, read by the self-evaluation's slow-start and slow-build detectors. Pruned with the build tasks.
@@ -2247,7 +2277,7 @@ INSERT OR IGNORE INTO settings (key, value) VALUES ('postmerge_since', strftime(
 INSERT OR IGNORE INTO settings (key, value) VALUES ('postmerge_unscoped_since', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
 
 -- CI on the default branch of every synced repo, one row per head commit seen. Written by the main-ci step.
--- state: green | red | optional | running | none (src/mainci/classify.ts).
+-- state: green | red | optional | running | superseded | none (src/mainci/classify.ts).
 CREATE TABLE IF NOT EXISTS main_ci (
   repo TEXT NOT NULL,
   head_sha TEXT NOT NULL,

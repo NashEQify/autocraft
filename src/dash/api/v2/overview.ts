@@ -139,7 +139,7 @@ async function trains(db: Db, f: OverviewFacts): Promise<OverviewResponse["train
     const waitingJobs = f.carJobs.filter((j) => j.repo === repo).filter((j) => !seen.has(`${j.car}\t${j.name}`) && !!seen.add(`${j.car}\t${j.name}`))
       .map(({ car, pr, name, since, url }) => ({ car, pr, name, since, url })).sort((a, b) => a.since.localeCompare(b.since) || a.car - b.car);
     return {
-      repo, link: `/queue?repo=${encodeURIComponent(repo)}`, queued: n, inCi: running.length, minutesLeft: left.length ? Math.max(...left) : null,
+      repo, link: `/merge-train?repo=${encodeURIComponent(repo)}`, queued: n, inCi: running.length, minutesLeft: left.length ? Math.max(...left) : null,
       rebuilt: [...rebuilt].map(([reason, k]) => ({ reason, n: k })).sort((a, b) => b.n - a.n || a.reason.localeCompare(b.reason)), waitingJobs,
     };
   }));
