@@ -17,12 +17,12 @@ import { DEFAULT_MAX_JOBS, JOB_CAPACITY_MARK, Runner, runnerLockPath } from "./r
 import { capacityOf, capacityText } from "./capacity.ts";
 import { scaleOf, scaleText, SCALE_MARK } from "./scale.ts";
 import { idleText } from "../sched/idle.ts";
-import { loadLaneState } from "../data/jobs/index.ts";
+import { loadJobs, loadLaneState } from "../data/jobs/index.ts";
 import { loadSteps } from "./steps.ts";
 import { dbReady, startHealthServer } from "../health.ts";
 import { envVar } from "../env.ts";
 import { startDiscord } from "../discord/index.ts";
-import { closeDb, openDb, setDbRole } from "../db/open.ts";
+import { closeDb, dbTarget, openDb, setDbRole } from "../db/open.ts";
 import { elect, LOST_LEADER_EXIT } from "../db/leader.ts";
 import { assertFence, FencedError, isFenced, setFence } from "../db/fence.ts";
 import { inClusterApi } from "../build/kube-api.ts";
@@ -30,11 +30,13 @@ import { workerEndpointFromEnv, WorkerEndpointPublisher } from "../build/worker-
 import { keepSnapshot } from "../itemtools/keeper.ts";
 import { writeSync } from "node:fs";
 import { watchStalls } from "./stalls.ts";
+import { watchJobStalls } from "./job-run.ts";
 
 const USAGE = `usage: autocraft-server runner serve
        autocraft-server runner pool [none|core|task|all|<step>,...]
        autocraft-server runner tool-host [job|pool]
        autocraft-server runner park [on|off]
+       autocraft-server runner job-host [runner|workers]
        autocraft-server runner admission [jobs|inflight] [--limit N]
        autocraft-server runner sched [--tau-min N] [--strict on|off]
        autocraft-server runner steps
@@ -107,7 +109,10 @@ async function serve(): Promise<void> {
   // The switch may take a while: the probes answer meanwhile. What fails here stops the runner, and the next start completes it.
   standbyProbes ??= startHealthServer(workerListen, async () => false, state).catch((e: Error) => (console.error(`runner: startup probes not started: ${e.message}`), null));
   stalls.step("the worker API start");
-  const runner = new Runner({ db, lockFile: lock, maxJobs: Number(envVar("RUNNER_JOBS")) || DEFAULT_MAX_JOBS });
+  // A single-process install (SQLite, or AUTOCRAFT_JOB_WORKER=inline) runs the job worker in this process, on the runner's database
+  // handle, so job_host `workers` runs the same code as the worker pods; it claims only while job_host is `workers`.
+  const worker = db.dialect === "sqlite" || envVar("JOB_WORKER") === "inline" ? await inlineJobWorker(db) : null;
+  const runner = new Runner({ db, lockFile: lock, maxJobs: Number(envVar("RUNNER_JOBS")) || DEFAULT_MAX_JOBS, ...(worker && { alsoMine: (id: number) => worker.host.mine(id) }) });
   // Fencing: a leader that lost its lease starts nothing more, kills its jobs and exits at once, so its container restarts
   // as a standby. Its writes already fail (src/db/fence.ts); the new leader resumes the jobs as after a crash. GitHub and
   // Kubernetes calls already in flight finish; the pod launcher checks the fence before each Kubernetes change.
@@ -170,9 +175,17 @@ async function serve(): Promise<void> {
     console.error(`runner: Discord not started: ${(e as Error).message}`);
   }
   stalls.step("the pipeline");
+  // The in-process worker starts once the runner's recover has run, so it claims nothing that recover still reads; its stop gives
+  // its jobs back (park, or resume as after a stop) before the database closes.
+  let workerDone: Promise<void> | null = null;
+  const stopJobStalls = worker ? watchJobStalls(() => [...worker.host.running.keys()].map(String)) : null;
   try {
-    await runner.serve(ac.signal, Number(envVar("RUNNER_POLL_MS")) || 2000);
+    await runner.serve(ac.signal, Number(envVar("RUNNER_POLL_MS")) || 2000, () => {
+      if (worker) workerDone = worker.serve(ac.signal).catch((e: unknown) => console.error(`runner: job worker: ${(e as Error)?.stack ?? String(e)}`));
+    });
   } finally {
+    await workerDone;
+    stopJobStalls?.();
     lease.lost.removeEventListener("abort", fenced);
     stalls.stop();
     await health?.close();
@@ -182,6 +195,15 @@ async function serve(): Promise<void> {
     await db.close();
   }
   console.log("runner: stopped");
+}
+
+/** The job worker of a single-process install (src/jobworker/main.ts), with each in-process job's output in its own log. */
+async function inlineJobWorker(db: Awaited<ReturnType<typeof openDb>>): Promise<import("../jobworker/main.ts").JobWorker> {
+  const [{ JobWorker }, { routeConsoleToJobs }, { logsDir }] = await Promise.all([import("../jobworker/main.ts"), import("./job-scope.ts"), import("./job-log.ts")]);
+  routeConsoleToJobs();
+  const worker = new JobWorker({ db, dbTarget: dbTarget(), logs: logsDir() });
+  console.log(`runner: job worker in this process as ${worker.holder}, ${worker.room} jobs at once`);
+  return worker;
 }
 
 async function exec(args: string[]): Promise<void> {
@@ -233,6 +255,26 @@ async function toolHost(args: string[]): Promise<void> {
   }
   if (to !== undefined) await saveSettings(db, [{ key, value: to === "job" ? null : to }], "cli", { action: "runner-tool-host", target: key, details: { host: to } });
   console.log(`workspace_tool_host is ${(await readConfig(db, [key])).workspaceToolHost}`);
+}
+
+/**
+ * `runner job-host [runner|workers]`: the setting job_host, where jobs run: in the runner, or on the job workers it dispatches them to
+ * (src/jobworker/main.ts). `workers` only while the pool's hosts serve workspace tool calls and jobs park (runner_park), since a
+ * worker hosts tool calls as a pool worker does and a job waiting on a worker must not hold its room.
+ */
+async function jobHost(args: string[]): Promise<void> {
+  const [to, ...more] = args;
+  if (more.length || (to !== undefined && to !== "runner" && to !== "workers")) die(USAGE);
+  const { SETTINGS, readConfig, saveSettings } = await import("../data/control/index.ts");
+  const db = await openDb();
+  const key = SETTINGS.jobHost.name;
+  if (to === "workers") {
+    const cfg = await readConfig(db, [SETTINGS.workspaceToolHost.name, SETTINGS.runnerPark.name]);
+    if (cfg.workspaceToolHost !== "pool") die("workspace_tool_host is not pool: job workers serve workspace tool calls as the pool does; run `runner tool-host pool` first");
+    if (!cfg.runnerPark) die("runner_park is off: a waiting job would hold a job worker's room; run `runner park on` first");
+  }
+  if (to !== undefined) await saveSettings(db, [{ key, value: to === "runner" ? null : to }], "cli", { action: "runner-job-host", target: key, details: { host: to } });
+  console.log(`job_host is ${(await readConfig(db, [key])).jobHost}`);
 }
 
 /** `runner park [on|off]`: the setting runner_park (src/runner/park.ts), on only while workspace_tool_host is `pool`. */
@@ -316,12 +358,16 @@ async function enqueueCmd(args: string[]): Promise<void> {
   }
 }
 
+/** `runner jobs`: the latest jobs, each running one with the process that holds it (the runner, or a job worker). */
 async function jobs(args: string[]): Promise<void> {
   const state = args[args.indexOf("--state") + 1];
   const limit = Number(args[args.indexOf("--limit") + 1]) || 20;
-  const list = await listJobs(await openDb(), { state: args.includes("--state") ? (state as never) : undefined, limit });
+  const db = await openDb();
+  const list = await listJobs(db, { state: args.includes("--state") ? (state as never) : undefined, limit });
+  const held = await loadJobs(db, list.jobs.filter((j) => j.state === "running").map((j) => j.id));
   for (const j of list.jobs) {
-    console.log(`${String(j.id).padStart(5)} ${j.state.padEnd(9)} ${j.step.padEnd(16)} ${j.requestedAt.slice(0, 16)} ${j.requestedBy.padEnd(12)} ${j.summary ?? j.error ?? j.progress ?? ""}`);
+    const by = j.state === "running" ? ` [${held.get(j.id)?.held_by ?? "no holder"}]` : "";
+    console.log(`${String(j.id).padStart(5)} ${j.state.padEnd(9)} ${j.step.padEnd(16)} ${j.requestedAt.slice(0, 16)} ${j.requestedBy.padEnd(12)}${by} ${j.summary ?? j.error ?? j.progress ?? ""}`);
   }
 }
 
@@ -345,12 +391,12 @@ async function unpark(args: string[]): Promise<void> {
   console.log(ids.length ? `woke ${ids.length} parked job${ids.length === 1 ? "" : "s"}: ${ids.join(", ")}` : "no parked jobs");
 }
 
-const SUB: Record<string, (args: string[]) => Promise<void> | void> = { serve, exec, worker, pool, "tool-host": toolHost, park, admission: admissionCmd, sched: schedCmd, steps, enqueue: enqueueCmd, jobs, cancel, unpark };
+const SUB: Record<string, (args: string[]) => Promise<void> | void> = { serve, exec, worker, pool, "tool-host": toolHost, park, "job-host": jobHost, admission: admissionCmd, sched: schedCmd, steps, enqueue: enqueueCmd, jobs, cancel, unpark };
 
 export const commands = {
   pipeline: { summary: "pipeline switch and limits: on | off | drain | status | limit <step> --per-day N | resume <stage>[:<repo>]", run: (args: string[]) => pipeline(args) },
   runner: {
-    summary: "pipeline runner: serve | pool | tool-host | park | admission | sched | steps | enqueue | jobs | cancel | unpark",
+    summary: "pipeline runner: serve | pool | tool-host | park | job-host | admission | sched | steps | enqueue | jobs | cancel | unpark",
     run: async (args: string[]) => {
       const f = args[0] ? SUB[args[0]] : undefined;
       if (!f) die(USAGE);

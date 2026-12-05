@@ -710,6 +710,13 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["jobs", "saved_version", "INTEGER"],
   // The saved-state version a journal stage's data and result were written in (src/data/task/stages.ts).
   ["task_run_stages", "version", "INTEGER NOT NULL DEFAULT 1"],
+  // A job the runner dispatched to the job workers (src/data/jobs/queue.ts dispatchJobs, under job_host `workers`): when it became
+  // claimable (its dispatch, or the wake or resume that queued it again), and its place in the runner's start order, which the
+  // workers claim by. NULL: not dispatched; a job worker claims only dispatched jobs.
+  ["jobs", "dispatched_at", "TEXT"],
+  ["jobs", "dispatch_rank", "INTEGER"],
+  // Since when a job worker's event-loop delay or memory has been at or over its limit (src/jobworker/main.ts); NULL: under both.
+  ["job_workers", "over_since", "TEXT"],
 ];
 
 const STATE_INDEXES = [
@@ -741,6 +748,8 @@ const STATE_INDEXES = [
   "CREATE UNIQUE INDEX IF NOT EXISTS main.build_tasks_input_open ON build_tasks(input_key) WHERE input_key IS NOT NULL AND state IN ('queued', 'claimed', 'running')",
   // The running jobs whose lease ran out (src/data/jobs/leases.ts expiredHolds).
   "CREATE INDEX IF NOT EXISTS main.jobs_held_until ON jobs(held_until) WHERE state = 'running'",
+  // The dispatched jobs no worker has claimed yet, in the order the workers claim them (src/data/jobs/queue.ts claimReady).
+  "CREATE INDEX IF NOT EXISTS main.jobs_dispatched ON jobs(dispatch_rank, id) WHERE state = 'queued' AND dispatched_at IS NOT NULL",
   // The tasks finished in the last day (the Overview count): the finished ones are a small part of the table.
   "CREATE INDEX IF NOT EXISTS main.tasks_done_ended ON tasks(ended_at) WHERE state = 'done'",
 ];

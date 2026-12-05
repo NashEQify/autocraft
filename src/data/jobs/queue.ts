@@ -13,6 +13,7 @@ import { onMergePath, type Goal, type ItemKind } from "../../item/contract.ts";
 import type { TaskKind, TaskScope } from "../../task/contract.ts";
 import { hasFilter, nowIso, numberOf, octets, perItemOf, repoVisible } from "./sql.ts";
 import { JOB_HOLD_MS } from "./leases.ts";
+import { JOBS_READY_CHANNEL } from "./workers.ts";
 import { SAVED_STATE_VERSION } from "../../runner/saved-state.ts";
 import type { CliJob, HiddenRepos, JobRow, JobState, LiveJob, LogCursor, NewJob, QueuedJob, RunningState } from "./types.ts";
 
@@ -143,12 +144,15 @@ export async function loadRunnerTick(db: Db, nowMs: number, callerStaleMs: numbe
   const q = queryDb(db);
   const [running, queued, chunks] = await db.together(() => Promise.all([
     q.all(runningStates(db, nowMs, callerStaleMs)),
-    q.all(q.k.selectFrom("jobs").select(["id", "step", "repo", "params", "requested_by", "resumes"]).where("state", "=", "queued").orderBy("id")),
+    q.all(q.k.selectFrom("jobs").select(["id", "step", "repo", "params", "requested_by", "resumes", "dispatched_at", "dispatch_rank"]).where("state", "=", "queued").orderBy("id")),
     q.all(q.k.selectFrom("job_log_chunks").select(["job_id", "seq", "next_start", octets(db, "chunk").as("bytes")])
       .where("job_id", "in", q.k.selectFrom("jobs as rj").select("rj.id").where("rj.state", "=", "queued").where("rj.resumes", ">", 0)).orderBy("job_id").orderBy("seq")),
   ]));
   return {
-    queued: queued.map((r): QueuedJob => ({ id: r.id, step: r.step, repo: r.repo, params: r.params, limit: limitOf(r.params), requested_by: r.requested_by, resumes: Number(r.resumes) })),
+    queued: queued.map((r): QueuedJob => ({
+      id: r.id, step: r.step, repo: r.repo, params: r.params, limit: limitOf(r.params), requested_by: r.requested_by, resumes: Number(r.resumes),
+      dispatched: r.dispatched_at !== null, rank: r.dispatch_rank === null ? null : Number(r.dispatch_rank),
+    })),
     running: running.map(runningStateOf),
     logCursors: logCursorsOf(chunks),
   };
@@ -244,13 +248,41 @@ export type ReadyJob = Pick<QueuedJob, "id" | "step" | "repo" | "params" | "limi
 const READY_SCAN = 4;
 
 /**
- * Claims up to `limit` queued jobs for `holder`, oldest first, in one transaction under the job queue's domain. The queued rows
- * are read page by page in id order, each page `limit * READY_SCAN` rows above the last id read, so rows that are blocked, or that
- * `rules` leaves queued, do not hide claimable jobs queued behind them; the reads stop at `limit` claims or a short page (the queue's
- * end). On Postgres the rows are read `FOR UPDATE SKIP LOCKED`, so a row another transaction holds is passed over, not waited for;
- * SQLite runs every write alone and reads them plainly. `rules` gives each row's ClaimRules, or null to leave it queued (a step this
- * process does not run); each row then takes claimJob's guarded update, which applies its block rules and takes its lease, so a
- * row a claim earlier in the same transaction blocks stays queued. Returns the jobs claimed with their claim numbers.
+ * Dispatches queued jobs to the job workers (the runner's start pass under job_host `workers`): each row's job becomes claimable
+ * (claimReady) at `rank`, its place in the claim order. A job already dispatched keeps its `dispatched_at` and takes the new rank;
+ * a job that left the queue meanwhile is untouched. One statement per 500 rows under the job queue's domain; once the write
+ * commits, a NOTIFY on JOBS_READY_CHANNEL wakes the workers (Db.afterCommit). Returns the rows changed.
+ */
+export async function dispatchJobs(db: Db, rows: readonly { id: number; rank: number }[]): Promise<number> {
+  if (!rows.length) return 0;
+  const q = queryDb(db);
+  const at = nowIso();
+  return await jobsWrite(db, async () => {
+    let n = 0;
+    for (const part of kx.batches([...rows])) {
+      const [first, ...rest] = part as [{ id: number; rank: number }, ...{ id: number; rank: number }[]];
+      n += Number((await q.run(q.k.updateTable("jobs").set((eb) => {
+        // The ranks as integer literals, so Postgres reads the CASE as a number; the ids are bound.
+        let rank = eb.case("id").when(first.id).then(eb.lit(Math.trunc(first.rank)));
+        for (const r of rest) rank = rank.when(r.id).then(eb.lit(Math.trunc(r.rank)));
+        return { dispatched_at: eb.fn.coalesce("dispatched_at", eb.val(at)), dispatch_rank: rank.end() };
+      }).where(kx.inList(q, "id", part.map((r) => r.id), "bigint")).where("state", "=", "queued"))).changes);
+    }
+    if (n > 0) db.afterCommit(() => db.notify(JOBS_READY_CHANNEL, ""));
+    return n;
+  });
+}
+
+/**
+ * Claims up to `limit` dispatched queued jobs (dispatchJobs) for `holder`, in their dispatch order (`dispatch_rank`, then id), in one
+ * transaction under the job queue's domain; a queued job the runner has not dispatched is never claimed. The rows are read page by
+ * page in that order, each page `limit * READY_SCAN` rows past the last one read, so rows that are blocked, or that `rules` leaves
+ * queued, do not hide claimable jobs behind them; the reads stop at `limit` claims or a short page (the queue's end). On Postgres
+ * the rows are read `FOR UPDATE SKIP LOCKED`, so a row another transaction holds is passed over, not waited for; SQLite runs every
+ * write alone and reads them plainly. `rules` gives each row's ClaimRules, or null to leave it queued (a step this process does not
+ * run); each row then takes claimJob's guarded update, which applies its block rules and takes its lease, so a row a claim earlier
+ * in the same transaction blocks stays queued. A claimed job keeps its dispatch: a wake or resume queues it claimable again.
+ * Returns the jobs claimed with their claim numbers.
  */
 export async function claimReady(db: Db, o: { holder: string; limit: number; rules: (job: ReadyJob) => ClaimRules | null }): Promise<(ReadyJob & { epoch: number })[]> {
   if (o.limit <= 0) return [];
@@ -259,14 +291,18 @@ export async function claimReady(db: Db, o: { holder: string; limit: number; rul
   return await jobsWrite(db, async () => {
     // Fresh per try: the write runs again after a deadlock.
     const out: (ReadyJob & { epoch: number })[] = [];
-    let lastId = 0;
+    let lastRank: number | null = null, lastId = 0;
     for (;;) {
-      // `id > lastId`, not OFFSET: jobs claimed on earlier pages leave the queued set and would shift an offset.
-      const rows = await q.all(q.k.selectFrom("jobs").select(["id", "step", "repo", "params", "requested_by", "resumes"]).where("state", "=", "queued")
-        .where("id", ">", lastId).orderBy("id").limit(page).$if(db.dialect === "postgres", (b) => b.forUpdate().skipLocked()));
+      // Past the last (rank, id) read, not OFFSET: jobs claimed on earlier pages leave the queued set and would shift an offset.
+      const rank: number | null = lastRank, id: number = lastId;
+      const rows: { id: number; step: string; repo: string | null; params: string; requested_by: string; resumes: number; dispatch_rank: number | null }[] = await q.all(q.k.selectFrom("jobs")
+        .select(["id", "step", "repo", "params", "requested_by", "resumes", "dispatch_rank"]).where("state", "=", "queued").where("dispatched_at", "is not", null)
+        .$if(rank !== null, (b) => b.where((eb) => eb.or([eb("dispatch_rank", ">", rank!), eb.and([eb("dispatch_rank", "=", rank!), eb("id", ">", id)])])))
+        .orderBy("dispatch_rank").orderBy("id").limit(page).$if(db.dialect === "postgres", (b) => b.forUpdate().skipLocked()));
       for (const r of rows) {
         if (out.length >= o.limit) break;
         const job: ReadyJob = { id: Number(r.id), step: r.step, repo: r.repo, params: r.params, limit: limitOf(r.params), requested_by: r.requested_by, resumes: Number(r.resumes) };
+        lastRank = Number(r.dispatch_rank ?? 0);
         lastId = job.id;
         const rules = o.rules(job);
         if (!rules) continue;

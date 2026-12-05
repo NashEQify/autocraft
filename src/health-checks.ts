@@ -21,6 +21,7 @@ import { capacityOf, capacityText } from "./runner/capacity.ts";
 import { connectionsText, scaleOf, scaleText, SCALE_CONNECTIONS_SHARE, SCALE_WAITERS_MS, SCALE_WAITERS_WARN } from "./runner/scale.ts";
 import { entryText, idleText, idleWarnings } from "./sched/idle.ts";
 import { STATUS_FRESH_MS } from "./data/runners/index.ts";
+import { freshWorker, JOB_WORKER_FRESH_MS } from "./data/jobs/index.ts";
 import { loadHealthFacts, loadTakerRows, START_DEADLINE_WINDOW_MS, type CoreWait, type HealthEnv, type HealthFacts, type TakerRow } from "./data/views/health.ts";
 import { delayed } from "./item/line.ts";
 import { ciMedianMsOf } from "./data/item/index.ts";
@@ -54,6 +55,10 @@ export const THRESHOLDS = {
   /** A Discord (interactive) call is withdrawn after a few seconds without a taker; one queued this long means claims are failing. */
   interactiveWaitMs: 60_000,
   remoteTierWaitMs: { top: 30 * 60_000, mid: 20 * 60_000, small: 5 * 60_000 },
+  /** A job worker whose event-loop delay or memory has stayed at or over its limit this long (it claims nothing meanwhile). */
+  jobWorkerOverMs: 60_000,
+  /** A dispatched job no fresh job worker can read the saved state of, waiting this long. */
+  jobWorkerVersionWaitMs: 10 * 60_000,
 } as const;
 
 export type CheckState = "ok" | "warn" | "fail";
@@ -700,8 +705,41 @@ async function trainChecksCheck({ db, f }: CheckCtx): Promise<Check[]> {
   return out.length ? out : [ok("train-checks", "/merge-train", { group: "steps" })];
 }
 
+/**
+ * The job workers (src/jobworker/main.ts, src/data/jobs/workers.ts): warns while job_host is `workers` and jobs are queued but no worker
+ * has beat within JOB_WORKER_FRESH_MS; when a fresh worker's event-loop delay or memory has stayed over its limit for
+ * THRESHOLDS.jobWorkerOverMs; and when a dispatched job has waited THRESHOLDS.jobWorkerVersionWaitMs while no fresh worker reads its
+ * saved-state version (a rollback, or workers of an older release). Ok otherwise, with the fresh workers and their room.
+ */
+async function jobWorkersCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
+  const w = f.jobWorkers;
+  const fresh = w.workers.filter((r) => freshWorker(r, nowMs));
+  const out: Check[] = [];
+  if (w.host === "workers" && w.queued > 0 && !fresh.length) {
+    const last = w.workers.map((r) => r.beat_at).filter((b): b is string => !!b).sort().at(-1) ?? null;
+    const brief = "No job worker is running";
+    out.push({ id: "job-workers", state: "warn", brief, since: last, count: w.queued, to: "/pipeline",
+      text: `${w.queued} job${w.queued === 1 ? " is" : "s are"} queued while job_host is workers, and no job worker has reported in the last ${Math.round(JOB_WORKER_FRESH_MS / 1000)} s` });
+  }
+  const over = fresh.filter((r) => r.over_since && nowMs - Date.parse(r.over_since) >= THRESHOLDS.jobWorkerOverMs).sort((a, b) => a.over_since!.localeCompare(b.over_since!));
+  if (over.length) {
+    const r = over[0]!;
+    out.push({ id: "job-workers", state: "warn", brief: "A job worker is overloaded", since: r.over_since, count: over.length, to: "/pipeline",
+      text: `${over.length} job worker${over.length === 1 ? " has" : "s have"} been over the event-loop delay or memory limit for ${minutes(nowMs - Date.parse(r.over_since!))} and claim nothing meanwhile (${r.id}: ${r.lag_ms ?? "-"} ms delay, ${r.rss_mb ?? "-"} MB)` });
+  }
+  const u = w.unreadable;
+  if (u && nowMs - Date.parse(u.dispatched_at) >= THRESHOLDS.jobWorkerVersionWaitMs) {
+    out.push({ id: "job-workers", state: "warn", brief: "A job waits for a newer job worker", since: u.dispatched_at, to: "/pipeline",
+      text: `Job ${u.id} has waited ${minutes(nowMs - Date.parse(u.dispatched_at))} for a job worker that reads its saved state (version ${u.saved_version}); no running worker does` });
+  }
+  // One entry per check id: the first cause names the check, and the texts of all are joined.
+  if (out.length) return [{ ...out[0]!, text: out.map((c) => c.text).join("; "), since: out.map((c) => c.since).filter((x): x is string => !!x).sort()[0] ?? null }];
+  const room = fresh.filter((r) => !r.draining).reduce((n, r) => n + (r.room ?? 0), 0);
+  return [ok("job-workers", "/pipeline", fresh.length ? { text: `${fresh.length} job worker${fresh.length === 1 ? "" : "s"}, room for ${room} jobs`, count: fresh.length } : {})];
+}
+
 /** Every check, in the order the lists show them. */
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, leaderChecks, workerChecks, volumesCheck, workspaceStartCheck, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck];
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, jobWorkersCheck, leaderChecks, workerChecks, volumesCheck, workspaceStartCheck, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({

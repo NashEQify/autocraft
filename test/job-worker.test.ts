@@ -1,7 +1,8 @@
 // The job worker (src/jobworker/main.ts) on the parking tests' task fixtures (test/park-steps.ts), with in-process workers that
 // stand for two pods: they claim disjoint jobs, also when their claims run at once; a job whose lease ran out is taken back by
 // another worker as a crash resume, and the old holder's next renewal stops its run without recording an end; a stop parks or
-// resumes its jobs and gives their leases up; under job_host `runner` a worker claims nothing.
+// resumes its jobs and gives their leases up; under job_host `runner` a worker claims nothing, and under `workers` it claims only
+// the jobs the runner dispatched.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -13,7 +14,7 @@ import { SCRATCH } from "./scratch.ts";
 process.env.AUTOCRAFT_EXTRA_STEPS = fileURLToPath(new URL("./park-steps.ts", import.meta.url));
 const { insertRun, insertTask, loadRun, moveTask } = await import("../src/data/task/index.ts");
 const { saveSettings } = await import("../src/data/control/settings.ts");
-const { loadJobWorkers } = await import("../src/data/jobs/index.ts");
+const { dispatchJobs, loadJobWorkers } = await import("../src/data/jobs/index.ts");
 const { allocation } = await import("../src/agents/call.ts");
 const { claimCall, submitCall } = await import("../src/remote/calls.ts");
 const { PROTOCOL_VERSION } = await import("../src/remote/protocol.ts");
@@ -68,9 +69,16 @@ async function world(o: { host?: "runner" | "workers" | null; park?: boolean } =
   return { t, db, lines, worker, row, until, close };
 }
 
-/** A queued job of a step that returns at once, one per repo so their claims do not block each other. */
-async function queueIdle(db: Db, repo: string): Promise<number> {
-  return Number((await db.get(db.k.insertInto("jobs").values({ step: "read", params: "{}", repo, requested_by: "boss", requested_at: new Date().toISOString(), state: "queued" }).returning("id")))!.id);
+/** Dispatches job `id` to the job workers, as the runner's start pass under job_host `workers` does. */
+async function dispatch(db: Db, id: number): Promise<number> {
+  await dispatchJobs(db, [{ id, rank: id }]);
+  return id;
+}
+
+/** A queued job of a step that returns at once, one per repo so their claims do not block each other; dispatched unless `dispatched` is false. */
+async function queueIdle(db: Db, repo: string, dispatched = true): Promise<number> {
+  const id = Number((await db.get(db.k.insertInto("jobs").values({ step: "read", params: "{}", repo, requested_by: "boss", requested_at: new Date().toISOString(), state: "queued" }).returning("id")))!.id);
+  return dispatched ? await dispatch(db, id) : id;
 }
 
 /** A running review task whose run a Task Runner of bob's claimed, and its queued task job (resumed: the run was claimed before it). */
@@ -80,7 +88,7 @@ async function taskJob(db: Db) {
   const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, CLAIMED);
   assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: CLAIMED }));
   const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "bob", helper: null }, callId: null, workspaceId: null, claimedAt: CLAIMED });
-  const jobId = Number((await db.get(db.k.insertInto("jobs").values({ step: "task", params: JSON.stringify({ task: task.id }), requested_by: "core", requested_at: new Date().toISOString(), state: "queued", resumes: 1 }).returning("id")))!.id);
+  const jobId = await dispatch(db, Number((await db.get(db.k.insertInto("jobs").values({ step: "task", params: JSON.stringify({ task: task.id }), requested_by: "core", requested_at: new Date().toISOString(), state: "queued", resumes: 1 }).returning("id")))!.id));
   const calls = async () => await db.all(db.k.selectFrom("remote_calls").select(["id", "state", "consumed_at"]).where("job_id", "=", jobId).orderBy("id"));
   const lease = async () => (await claimCall(db, bob, { requestId: `c-${Math.random()}`, protocol: PROTOCOL_VERSION, helperVersion: "1.2.0", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" } }, async () => true)).lease;
   const jobEnds = async () => Number((await db.get(db.k.selectFrom("task_runs").select("job_ends").where("id", "=", run.id)))!.job_ends);
@@ -149,7 +157,7 @@ test("a worker whose job another worker took back stops its run at its next rene
   const w = await world();
   try {
     // A job that runs until it is stopped.
-    const id = Number((await w.db.get(w.db.k.insertInto("jobs").values({ step: "test-park-sibling", params: JSON.stringify({ job: 999_999 }), requested_by: "boss", requested_at: new Date().toISOString(), state: "queued" }).returning("id")))!.id);
+    const id = await dispatch(w.db, Number((await w.db.get(w.db.k.insertInto("jobs").values({ step: "test-park-sibling", params: JSON.stringify({ job: 999_999 }), requested_by: "boss", requested_at: new Date().toISOString(), state: "queued" }).returning("id")))!.id));
     const a = await w.worker("pod-a:1"), b = await w.worker("pod-b:1");
     assert.deepEqual(await a.pass(), [id]);
     // Pod a stalled past its lease; meanwhile pod b took the job back and claimed it.
@@ -216,3 +224,17 @@ for (const host of ["runner", null] as const) {
     }
   });
 }
+
+test("a worker claims only dispatched jobs: one the runner has not dispatched stays queued", async () => {
+  const w = await world();
+  try {
+    const held = await queueIdle(w.db, "r1", false);
+    const a = await w.worker("pod-a:1");
+    assert.deepEqual(await a.pass(), []);
+    assert.equal((await w.row(held)).state, "queued");
+    await dispatch(w.db, held);
+    assert.deepEqual(await a.pass(), [held], "dispatched, it is claimed");
+  } finally {
+    await w.close();
+  }
+});
