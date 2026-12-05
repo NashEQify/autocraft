@@ -426,16 +426,17 @@ async function main(): Promise<number> {
 
   // ---- the load: a review on every PR, asked by one maintainer at once ------------------------------------------------------
   const { request } = await import("../../src/commands/request.ts");
-  const { canActMany, permKey, PERM_READ_TTL } = await import("../../src/data/access/index.ts");
+  const { canAct, canActMany, permKey, PERM_READ_TTL } = await import("../../src/data/access/index.ts");
   // The instance stays on the box identity for the whole run: the processes read and write through the fake gh only under it,
   // as it needs no installation token. Commands need the GitHub App identity (the act rule), so only the requests' act check
   // counts the identity as the app's: login, role and cached write permission are checked as the request store does, and only
   // the box-identity refusal is skipped.
   const store = {
     refusal: async (d: typeof db, login: string, repo: string, at: string) => {
-      const v = (await canActMany(d, [{ login, repo }], { identity: "app", mode: "cached", maxAgeMs: PERM_READ_TTL, now: Date.parse(at) })).get(permKey(login, repo));
-      if (v?.ok) return null;
-      const why = v ? v.why : "no-login";
+      const canWrite = async (r: string): Promise<boolean> =>
+        (await canActMany(d, [{ login, repo: r }], { identity: "app", mode: "cached", maxAgeMs: PERM_READ_TTL, now: Date.parse(at) })).get(permKey(login, r))?.ok === true;
+      const why = await canAct(d, { login, canWrite }, repo, { identity: "app" });
+      if (!why) return null;
       return { code: why === "no-login" ? "not-signed-in" as const : "no-write-access" as const, line: `act rule refused ${login} on ${repo}: ${why}`, ...(why === "no-write" && { noWrite: true }) };
     },
   };
