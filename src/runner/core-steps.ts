@@ -431,8 +431,8 @@ export async function taskWork(db: Db, now: string): Promise<Task[]> {
 
 /**
  * Sends due effects (src/effects/outbox.ts) through `send`, reads the CI of PRs with a goal that is due (src/item/ci-poll.ts)
- * through `querier`, then runs a merge pass for each repo whose queue a `request-merge` woke, or that has a queue or an active
- * batch (whose CI may have moved), through `merge`. What the merge mechanics did comes back as item events and batch
+ * through `querier`, then runs a merge pass for each repo whose queue a `request-merge` or `leave-merge` woke, or that has a queue
+ * or an active batch (whose CI may have moved), through `merge`. What the merge mechanics did comes back as item events and batch
  * re-checks. A repo whose CI read or merge pass fails is logged and listed on health until that pass succeeds there
  * (src/runner/core-pass-faults.ts); the other repos and the status comments go on. Once `o.timeUp` is true no further write is
  * sent, and each merge-pass worker starts no repo after its first (so up to MERGE_PASSES_AT_ONCE passes may still start):
@@ -449,10 +449,11 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
   // The items an effect or a merge pass touched: their status comments are brought up to date after the pass.
   const touched = new Map<string, ItemKey>();
   const touch = (item: ItemKey) => { if (item.number !== 0) touched.set(itemId(item), item); };
-  // A request-merge only wakes the repo's pass; its outcome never reports a refusal (design 3.6).
+  // A request-merge or a leave-merge only wakes the repo's pass, which takes a PR that left the queue out of its car; its outcome
+  // never reports a refusal (design 3.6).
   const wrapped: EffectSender = async (d, row, batch) => {
     if (row.effect.kind !== "status-comment" && row.effect.kind !== "merge-check") touch(row.effect.item);
-    if (row.effect.kind !== "request-merge") return await send(d, row, batch);
+    if (row.effect.kind !== "request-merge" && row.effect.kind !== "leave-merge") return await send(d, row, batch);
     woken.add(row.effect.item.repo);
     return { ok: true, result: null };
   };
