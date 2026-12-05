@@ -279,10 +279,13 @@ export type CarCiState = "none" | "approval" | "pending" | "failed" | "green";
  * of a PR, so a car that did not fail waits and is never ejected or split for it.
  */
 /**
- * `ownCiRunning`: in a repo whose CI AutoCraft runs, its AutoCraft CI run at the tip has not posted its final check yet (it runs, or a
- * rerun of it has not reported), so a failed check of it on GitHub may be the one that run replaces.
+ * In a repo whose CI AutoCraft runs, its AutoCraft CI run at a car's tip while the run's final check is not on GitHub: `running`
+ * since it started (or restarted), or `ended` at `since` with its end not written yet. A failed check of it on GitHub may be the one
+ * this run replaces.
  */
-export type CarCiReading = { state: CarCiState; runs: CarRun[]; first: FirstFailure | null; at: string; ended: boolean; unreported?: string[]; ownCiRunning?: boolean };
+export type OwnCi = { state: "running"; since: string } | { state: "ended"; since: string; passed: boolean };
+
+export type CarCiReading = { state: CarCiState; runs: CarRun[]; first: FirstFailure | null; at: string; ended: boolean; unreported?: string[]; ownCi?: OwnCi };
 
 /**
  * How a rerun of a car's failed jobs went: `started` (a rerun runs, or may: the car waits for it), `again` (nothing started and the
