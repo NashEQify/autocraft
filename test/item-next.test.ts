@@ -967,6 +967,58 @@ describe("next() on a pull request", () => {
     assert.ok(n.type === "start-task" && n.task.kind === "fix", "the dropped fix is made again");
   });
 
+  test("a push on top of a running review keeps it, and one delta review covers the commits after it; a force-push still cancels it", () => {
+    const [a, b, c, d] = ["a000000", "b111111", "c222222", "d333333"];
+    const r = row({ goal: "review", started: MIRA, acceptedHead: a });
+    const running = task("review", { id: 60, scope: "full", state: "running", headAtStart: a });
+    const queued = task("review", { id: 61, scope: "full", state: "queued", headAtStart: a });
+    const at = (rw: ItemRow, head: string, live: PrFacts["live"], tasks: Task[]) =>
+      pr({ row: rw, live, review: reviewFacts(rw, head, tasks, []), github: { ...pr().github, head }, ci: { ...pr().ci, head } });
+    const onA = at(r, a, { pushing: null, readOnly: [{ task: running, claimed: true }] }, []);
+    const push = (head: string, kept?: ReadonlySet<string>, f: PrFacts = onA) =>
+      applyIntent(f.row, { item: r.item, at: NOW, kind: "head-moved", head, own: false, pusher: "lee" }, { facts: f, ...(kept ? { kept } : {}) });
+    const cancels = (it: ReturnType<typeof applyIntent>, id: number) => it.moves.some((m) => m.id === id && m.patch.state === "cancelled");
+
+    const pushed = push(b, new Set([a]));
+    assert.ok(!cancels(pushed, running.id), "a push on top of the review's head keeps it");
+    assert.match(pushed.line ?? "", /review task 60 goes on/);
+    const working = decide(at(pushed.row, b, onA.live, []));
+    assert.ok(working.type === "done" && working.state === "working", "the review runs on at its own head");
+
+    // It ends: its reply is used, and one delta review from its head covers the new commits.
+    const result = { summary: "One finding", recommendation: { text: "Merge it", commands: [] } };
+    const ended = applyIntent(pushed.row, { item: r.item, at: NOW, kind: "run-ended", taskId: running.id, runId: 1 },
+      { facts: at(pushed.row, b, onA.live, []), task: running, end: { end: "outcome", outcome: "replied", result } });
+    assert.ok(ended.moves.some((m) => m.id === running.id && m.patch.state === "done"), "the late reply is not dropped");
+    const reviewed = { ...running, state: "done" as const, outcome: "replied" as const, result, endedAt: NOW };
+    const none = { pushing: null, readOnly: [] };
+    const delta = decide(at(ended.row, b, none, [reviewed]));
+    assert.ok(delta.type === "start-task" && delta.task.kind === "review" && delta.task.scope === "delta", JSON.stringify(delta));
+    assert.equal(delta.task.trigger.from, a);
+    assert.equal(delta.task.headAtStart, b);
+
+    // A push during the delta keeps it too; once it accepts its head, the head it covers is the accepted one, and the next delta starts there.
+    const deltaTask = task("review", { id: 62, scope: "delta", state: "running", headAtStart: b, trigger: { from: a }, createdAt: NOW });
+    const onB = at(ended.row, b, { pushing: null, readOnly: [{ task: deltaTask, claimed: true }] }, [reviewed]);
+    assert.ok(!cancels(push(d, new Set([b]), onB), deltaTask.id));
+    const accepted = { summary: "The new commits are a fix", accepted: true };
+    const deltaEnd = applyIntent(ended.row, { item: r.item, at: NOW, kind: "run-ended", taskId: deltaTask.id, runId: 2 },
+      { facts: onB, task: deltaTask, end: { end: "outcome", outcome: "replied", result: accepted } });
+    assert.equal(deltaEnd.row.acceptedHead, b);
+    const deltaDone = { ...deltaTask, state: "done" as const, outcome: "replied" as const, result: accepted, endedAt: NOW };
+    assert.equal(reviewFacts(deltaEnd.row, b, [reviewed, deltaDone], []).headAccepted, true);
+    const after = decide(at(deltaEnd.row, b, none, [reviewed, deltaDone]));
+    assert.ok(!(after.type === "start-task" && after.task.kind === "review"), "no further review once the delta covers the head");
+    const next = decide(at(deltaEnd.row, d, none, [reviewed, deltaDone]));
+    assert.ok(next.type === "start-task" && next.task.scope === "delta" && next.task.trigger.from === b, "a later push gets one more delta from the covered head");
+
+    // A rewrite (the review's head is not under the new one), a failed read, or a review that is not running yet: cancelled as before.
+    assert.ok(cancels(push(c, new Set()), running.id), "a force-push cancels the review");
+    assert.ok(cancels(push(c), running.id), "no read: cancelled");
+    const onlyQueued = at(r, a, { pushing: null, readOnly: [{ task: queued, claimed: false }] }, []);
+    assert.ok(cancels(push(b, new Set([a]), onlyQueued), queued.id), "a queued review starts again at the new head");
+  });
+
   test("a mirror read after our push that still shows the head under it is the author's move: a delta review, and commands run", () => {
     const [h, a] = ["c000000", "c111111"];
     const fix = task("fix", { id: 51, state: "done", outcome: "pushed", headAtStart: h, pushedHead: a, endedAt: "2026-11-29T09:30:00.000Z" });

@@ -12,7 +12,7 @@ import { loadItems } from "../data/mirror/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { loadCars, releaseEjection } from "../data/merge/index.ts";
 import { carFixesByIds, pruneCarFixes, resolutionBranches } from "../data/landing/index.ts";
-import { droppedPushes, headAccepted, loadFacts, prefetchReads, prefetchSensitive, readPins } from "./facts.ts";
+import { droppedPushes, headAccepted, loadFacts, prefetchReads, prefetchSensitive, readPins, reviewStartsUnder } from "./facts.ts";
 import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, next } from "./next.ts";
 import { answersQuestion, applyCommands, holdsOf, linkedOf, recommendedImplement, reviewedOf, withInstructions } from "../commands/apply.ts";
 import { answer, ask, goneWhy, withdraw } from "./questions.ts";
@@ -64,6 +64,8 @@ export type ReduceDeps = {
   headAccepted: typeof headAccepted;
   /** For someone else's push: the heads of our own pushes it dropped, when the branch went back under the accepted head. */
   droppedPushes: typeof droppedPushes;
+  /** For someone else's push: which start heads of the running reviews the new head holds (git), so those reviews go on. */
+  reviewStartsUnder: typeof reviewStartsUnder;
   /** The branches that hold the PR's conflict resolutions for a batch (src/data/landing). */
   resolutionBranches: typeof resolutionBranches;
   /** The PR's car fixes that car `car` (the one that landed it; null: none) was built with; its car_fixes rows are dropped: it ended. */
@@ -118,7 +120,7 @@ export const REDUCE_DEPS: ReduceDeps = {
   insertEventLine: itemData.insertEventLine, insertTask: taskData.insertTask,
   loadTask: taskData.loadTask, loadRun: taskData.loadRun, newestRunOf: taskData.newestRunOf, taskStops: taskData.taskStops, moveTask: taskData.moveTask, insertRun: taskData.insertRun,
   itemKindOf: mirrorKind,
-  loadFacts, headAccepted, droppedPushes, resolutionBranches, carFixesEnded, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
+  loadFacts, headAccepted, droppedPushes, reviewStartsUnder, resolutionBranches, carFixesEnded, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
   tripForPostMerge, liftMergeBreakers,
   // Through a wrapper: events.ts imports this module, so its binding is read at call time.
   emit: (db, ...events) => emit(db, ...events),
@@ -252,6 +254,11 @@ export type ApplyCtx = {
    * branch went back under the accepted head (a force-push of a stale branch); null or absent otherwise.
    */
   dropped?: readonly string[] | null;
+  /**
+   * For someone else's push: the start heads of running reviews that the new head holds (a push on top of them, not a rewrite).
+   * Such a review goes on at its own head, and the delta review next() starts once it ends covers the commits after it. Absent: none.
+   */
+  kept?: ReadonlySet<string>;
   /** For a command or an answer: the tracked repos, which an autorepin's target is read against (TaskTrigger.upstream). */
   tracked?: readonly string[];
   fns?: PureFns;
@@ -315,9 +322,12 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       if (!event.own) {
         if (row.authorAsk && event.pusher !== null && event.pusher === author && event.at > row.authorAsk.at) row.authorAsk = null;
         // Someone else's push: a pushing task works from a head that is gone, and a review of the old head says nothing of the new.
+        // A running review whose head the new one holds goes on, though: a delta review covers the commits after it once it ends.
+        const goesOn: Task[] = [];
         for (const t of liveList(f)) {
           if (t.headAtStart === event.head) continue;
-          if (t.pushes || (t.kind === "review" && t.scope !== "post-merge")) it.moves.push(cancelMove(t.id, event.at));
+          if (keptReview(f, t, ctx.kept)) goesOn.push(t);
+          else if (t.pushes || (t.kind === "review" && t.scope !== "post-merge")) it.moves.push(cancelMove(t.id, event.at));
         }
         // The branch went back under our own pushes: the new head is accepted, as it was before them, and the parts those
         // pushes fixed are planned again. Otherwise the accepted head would stay ahead of a mirror that has synced already.
@@ -328,6 +338,10 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
           const again = row.parts.filter((p) => p.state === "fixed" && p.fixedAt !== undefined && dropped.has(p.fixedAt)).map((p) => p.n);
           if (again.length) row.parts = row.parts.map((p) => (again.includes(p.n) ? { ...p, state: "planned", fixedAt: undefined } : p));
           it.line = `${event.pusher ?? "Someone"} pushed ${short(event.head)}, under our push ${short(from)}: the branch went back${again.length ? `; part${again.length > 1 ? "s" : ""} ${again.join(", ")} planned again` : ""}`;
+        }
+        if (goesOn.length && it.line === null) {
+          const which = goesOn.map((t) => `review task ${t.id} goes on at ${short(t.headAtStart)}`).join(", ");
+          it.line = `${event.pusher ?? "Someone"} pushed ${short(event.head)}; ${which}, and the commits after ${goesOn.length > 1 ? "them are reviewed when they end" : "it are reviewed when it ends"}`;
         }
       }
       clearable();
@@ -625,6 +639,24 @@ function liveList(f: Facts | null): Task[] {
 /** Whether run `runId`'s end ends the task's try: the task runs, and the run is its newest (when `newest` was read). */
 const endsTry = (task: Task, runId: number, newest: { id: number } | null | undefined): boolean =>
   task.state === "running" && (newest === undefined || newest?.id === runId);
+
+/**
+ * Whether someone else's push keeps live task `t`: a running review that is not post-merge, whose start head the new head holds
+ * (`kept`, read by the reducer: `keptStarts`).
+ */
+function keptReview(f: Facts | null, t: Task, kept: ReadonlySet<string> | undefined): boolean {
+  if (!kept?.size || t.pushes || t.kind !== "review" || t.scope === "post-merge" || t.headAtStart === null) return false;
+  return kept.has(t.headAtStart) && !!f?.live.readOnly.some((l) => l.task.id === t.id && l.claimed);
+}
+
+/** The start heads, other than `head`, of the running reviews someone else's push to `head` may keep (keptReview), for the git read. */
+function keptStarts(f: Facts, head: string): string[] {
+  const starts = f.live.readOnly.flatMap((l) => {
+    const t = l.task;
+    return l.claimed && !t.pushes && t.kind === "review" && t.scope !== "post-merge" && t.headAtStart !== null && t.headAtStart !== head ? [t.headAtStart] : [];
+  });
+  return [...new Set(starts)];
+}
 
 const cancelMove = (id: number, at: string): TaskMove => ({ id, from: LIVE, patch: { state: "cancelled", at } });
 
@@ -1252,7 +1284,11 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     }
     if (event?.kind === "run-ended") end = (await d.loadRun(db, event.runId))?.end ?? null;
     const stops = task && (event?.kind === "run-ended" || event?.kind === "run-lost") ? await d.taskStops(db, task.id, event.runId) : null;
-    const dropped = event?.kind === "head-moved" && !event.own && original.kind === "pr" ? await d.droppedPushes(db, original, event.head) : null;
+    const theirPush = event?.kind === "head-moved" && !event.own && original.kind === "pr" ? event : null;
+    const dropped = theirPush ? await d.droppedPushes(db, original, theirPush.head) : null;
+    // A running review goes on when the new head holds its own (a push on top of it); a failed read counts as a rewrite.
+    const starts = theirPush ? keptStarts(facts0, theirPush.head) : [];
+    const kept = theirPush && starts.length ? await d.reviewStartsUnder(original, starts, theirPush.head).catch(() => new Set<string>()) : undefined;
     let startAccepted: boolean | undefined;
     if (task?.headAtStart && end?.end === "outcome" && end.outcome === "pushed" && original.kind === "pr") {
       startAccepted = task.headAtStart === original.acceptedHead || (await d.headAccepted(db, original, task.headAtStart));
@@ -1260,7 +1296,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     const q0 = facts0.question;
     const causeTask = event?.kind === "answer" && q0?.id === event.questionId && q0.cause.kind === "failed-twice" ? await d.loadTask(db, q0.cause.taskId) : null;
     const tracked = event?.kind === "command" || event?.kind === "answer" ? await d.trackedRepos(db) : undefined;
-    let it = event ? applyIntent(original, event, { facts: facts0, task, end, newest, startAccepted, stops, causeTask, dropped, fns: d, ...(tracked ? { tracked } : {}) }) : blank(original);
+    let it = event ? applyIntent(original, event, { facts: facts0, task, end, newest, startAccepted, stops, causeTask, dropped, ...(kept ? { kept } : {}), fns: d, ...(tracked ? { tracked } : {}) }) : blank(original);
     let wrote = false;
     if (event?.kind === "answer" && !it.refused) {
       const answered = await d.answer(db, event.questionId, event.by, event.text, event.commands ?? []);

@@ -473,6 +473,14 @@ lib-core = { git = "https://github.com/acme/lib", rev = "${OLD}" }
   assert.equal(await highestNeeded(g, c3, [c3, c1]), c3);
   assert.equal(await highestNeeded(g, c3, [c2, s1]), m, "on two sides of a merge: the merge that joins them");
   assert.equal(await highestNeeded(g, c3, [c2, loose]), null, "a commit off the default branch is not the train's to move");
+
+  // A running review's start head is kept only when the new head holds it; one git cannot place is left out, never thrown.
+  const { gitStartsUnder } = await import("../src/item/facts.ts");
+  const under = gitStartsUnder(join(dir, "root"), () => g);
+  assert.deepEqual([...await under("lib", 1, c3, [c2, s1])].sort(), [c2, s1].sort(), "a push on top of the review's head");
+  assert.deepEqual([...await under("lib", 1, loose, [c3])], [], "a rewrite: the review's head is not under the new one");
+  assert.deepEqual([...await under("lib", 1, c3, ["not-a-commit", c1])], [c1], "a start that is no commit id is left out");
+  assert.deepEqual([...await under("lib", 1, "not-a-commit", [c1])], [], "an unreadable head keeps none");
 });
 
 test("only a line that states a dependency, or a Depends on section's list, holds an item's work: an issue's and a same-repo PR's links hold, prose, quotes and code do not", async () => {
