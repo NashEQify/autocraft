@@ -9,7 +9,7 @@ import {
   loadTaskStates, loadTasks, loadWorkerTask, pruneTaskBatch, QueueFullError, reapStaleTasks, startTasks, StatusError, TaskAccessError, touchTasks, loseTasks,
   LOG_TAIL_BYTES, LOST_AFTER_MS, loadTaskSummary, MAX_CHUNK_BYTES, warmKeyOfRepo,
 } from "../data/build/index.ts";
-import type { ClaimInputs, ClaimPick, NewTask, TaskRecord, TaskState, Warm } from "../data/build/index.ts";
+import type { ClaimInputs, NewTask, TaskRecord, TaskState, Warm } from "../data/build/index.ts";
 import { WARM_TOOLCHAINS } from "../data/build/index.ts";
 import { readConfig, type Config } from "../data/control/index.ts";
 import { removeArtifactDirs } from "./artifacts.ts";

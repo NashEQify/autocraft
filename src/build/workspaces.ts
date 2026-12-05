@@ -261,6 +261,72 @@ async function podExec(api: KubeApi, ns: string, pod: string, argv: string[], op
   }
 }
 
+/**
+ * How long a session tool call's exec into the workspace pod may take to start: the pod check and the exec connection's upgrade.
+ * Past it, the exec is tried once more on a fresh connection (startedHelper). An object so tests can lower it.
+ */
+export const EXEC_START = { ms: 30_000 };
+
+/** A session tool call's exec into the workspace pod that did not start in either of its two tries (startedHelper): the cluster's exec failed. */
+export class ExecStartError extends WorkspaceInfraError {
+  constructor(reason: string) {
+    super(504, `workspace exec could not start: ${reason}`);
+  }
+}
+
+/** One try of an exec that never started, which a second try may get past: the reason, kept apart from the errors that are not retried. */
+class StartFailed extends Error {}
+
+/** `p`, or a StartFailed with `what` once `ms` have passed; `p`'s own failure later is dropped. */
+async function within<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new StartFailed(`${what} took longer than ${Math.round(ms / 1000)} s`)), Math.max(0, ms)); });
+  void p.catch(() => { /* answered by the race */ });
+  try {
+    return await Promise.race([p, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** A helper call's outcome from startedHelper; `retried`: it ran on the second try, after the first did not start in time. */
+export type StartedRaw = WsRaw & { retried?: true };
+
+/** A failure of the cluster API or of the connection to the pod that passes: a try that never started. */
+const startFailed = (e: unknown): never => {
+  throw e instanceof KubeError && passingStatus(e.status) ? new StartFailed(e.message) : e;
+};
+
+/**
+ * Runs `ws <argv>` in the workspace's pod as execHelper does, for a session tool call, with a start deadline: the pod check and
+ * the exec connection together get EXEC_START.ms. A try that did not start in time (the deadline passed, or the cluster API or
+ * the connection to the pod failed in a way that passes) is tried once more on a fresh connection, with the same argv; when
+ * that one does not start either, ExecStartError. A refusal (403, 404) and a pod that is not up are not tried again.
+ */
+export async function startedHelper(db: Db, api: KubeApi, id: number, argv: string[], opts: ExecOptions): Promise<StartedRaw> {
+  let first: string | null = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const until = Date.now() + EXEC_START.ms;
+    try {
+      const { ns, pod } = await within(workspacePod(db, api, id).catch(startFailed), until - Date.now(), "the pod check");
+      // The upgrade's own limit is what is left of the start deadline; the connection is a new one on each try (wsConnect, agent: false).
+      const r = await api.exec(ns, pod, WS_CONTAINER, [WS_POD_PATH, ...argv], { ...opts, connectTimeoutMs: Math.max(1, until - Date.now()) }).catch(startFailed);
+      return {
+        ...splitHeader(r.stdout), stderr: cleanOutput(r.stderr).slice(0, 8192), truncated: r.truncated, ...(r.error !== undefined ? { error: r.error } : {}),
+        ...(r.transport ? { transport: r.transport } : {}), ...(attempt > 0 ? { retried: true as const } : {}),
+      };
+    } catch (e) {
+      if (!(e instanceof StartFailed)) throw e;
+      if (first === null) {
+        first = e.message;
+        continue;
+      }
+      throw new ExecStartError(cleanOutput(Buffer.from(e.message === first ? e.message : `${e.message} (first try: ${first})`)).slice(0, 500));
+    }
+  }
+  throw new ExecStartError(first ?? "no try started");
+}
+
 /** Runs fixed argv in a workspace's pod, after the pod check. For AutoCraft's own commands; session input goes through execWs. */
 export async function execInWorkspace(db: Db, api: KubeApi, id: number, argv: string[], opts: ExecOptions): Promise<ExecResult> {
   const { ns, pod } = await workspacePod(db, api, id);

@@ -1266,6 +1266,22 @@ CREATE TABLE IF NOT EXISTS workspaces (
 );
 CREATE INDEX IF NOT EXISTS workspaces_env ON workspaces(env_id, state);
 
+-- The agent build share (src/build/agent-build-slots.ts): one row per build pod a heavy command of an agent workspace (owner
+-- `agent:<login>`) asks for, waiting in line or granted a slot. Deleted when the command ends, when it never got its pod, and
+-- by the workspace launcher's pass once a granted row's pod ended or never came.
+CREATE TABLE IF NOT EXISTS agent_build_slots (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  workspace_id INTEGER NOT NULL,
+  n INTEGER NOT NULL,                 -- the command's `ws run` call number
+  env_id TEXT NOT NULL,               -- the workspace's environment, whose launcher pass checks the granted rows' pods
+  login TEXT NOT NULL COLLATE NOCASE, -- the workspace's owner
+  state TEXT NOT NULL,                -- waiting | granted
+  created_at TEXT NOT NULL,           -- when the command first asked: its place among its login's commands
+  granted_at TEXT,
+  seen_at TEXT NOT NULL,              -- the waiter's last ask: a waiting row not seen for a minute lost its waiter
+  UNIQUE (workspace_id, n)
+);
+
 -- When each pod of a build task's stages and of a workspace reached each phase, as its status showed (src/build/pod-phases.ts):
 -- written once per pod and phase, read by the self-evaluation's slow-start and slow-build detectors. Pruned with the build tasks.
 CREATE TABLE IF NOT EXISTS pod_phases (

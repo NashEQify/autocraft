@@ -16,7 +16,8 @@ import { warmKeyOf } from "../src/build/tasks.ts";
 import { WARM_COPY_CONTAINER } from "../src/build/warm-mount.ts";
 import { recordWarmBytes } from "../src/build/warm-queue.ts";
 import { WarmStatus } from "../src/build/warm-status.ts";
-import { WARM_FULL_MARK_MS, WARM_NODE_TRIES, WARM_PLACE_MS, workspacePass, WorkspaceState } from "../src/build/workspace-launch.ts";
+import { setGateWorkflow } from "../src/build/gate-settings.ts";
+import { PREPARE_RETRY_MS, PREPARE_TRIES, WARM_FULL_MARK_MS, WARM_NODE_TRIES, WARM_PLACE_MS, workspacePass, WorkspaceState } from "../src/build/workspace-launch.ts";
 import { LAYOUT_CI, WARM_CHANGED_FILES, warmOf, workspaceEnvHash } from "../src/build/workspace-layout.ts";
 import { WS_POD_PATH } from "../src/build/workspace.ts";
 import { createWorkspace, endWorkspace, getWorkspace } from "../src/build/workspaces.ts";
@@ -114,7 +115,14 @@ const statusCm = (node: string): KConfigMap => ({
 });
 const state = new WorkspaceState();
 state.warm = new WarmStatus({ listConfigMaps: async () => warmNodes.map(statusCm) }, { now: () => clock });
-const fetchImpl = (async () => new Response("", { status: 404 })) as unknown as typeof fetch;
+// While `gateDown` is set, every gate read fails as a network error would, and is counted.
+let gateDown = false;
+let gateReads = 0;
+const fetchImpl = (async () => {
+  if (!gateDown) return new Response("", { status: 404 });
+  gateReads++;
+  throw new Error("network unreachable");
+}) as unknown as typeof fetch;
 let listNodes = async (): Promise<KNode[]> => [];
 const capacity = { listNodes: () => listNodes(), listNamespacePods: async () => [], getQuota: async () => [] };
 const deps = { db, api: kube, capacity, defaultImage: null, log: () => {}, now: () => clock, fetchImpl };
@@ -328,4 +336,32 @@ test("a warm node that had no room is passed over while another warm node is fre
   const c = await startOn("nodes");
   assert.equal(await warmNodeOf(c), full, "the expired mark leaves the fewest-workspaces order");
   for (const id of [a, b, c]) await endWorkspace(db, id, clock);
+});
+
+test("a layout-2 workspace's prepare backoff and try count survive another environment's pass", async () => {
+  // Its own environment, with free slots; the other environments run their passes in the same workspacePass.
+  await createEnv(db, { id: "pods-b", label: "Pods B", kind: "kubernetes", slots: 2, settings: { image: "autocraft:test", toolchainImages: { "rust-stable": IMAGE } } }, "op");
+  await setGateWorkflow(db, "storytold/gates/.github/workflows/gate.yml", "op");
+  gateDown = true;
+  gateReads = 0;
+  try {
+    const id = await createWorkspace(db, { repo: REPO, baseSha: BASE, envId: "pods-b", owner: "cli" }, clock);
+    await pass();
+    assert.equal(gateReads, 1);
+    assert.equal((await getWorkspace(db, id))!.state, "requested");
+    await pass();
+    await pass();
+    assert.equal(gateReads, 1, "a failed read waits for its retry time, whatever the other environments' passes do");
+    for (let t = 2; t <= PREPARE_TRIES; t++) {
+      clock += PREPARE_RETRY_MS + 1000;
+      await pass();
+      assert.equal(gateReads, t, "the next read starts once its retry time has come");
+    }
+    const w = (await getWorkspace(db, id))!;
+    assert.equal(w.state, "failed", "the try count reaches its limit");
+    assert.ok(w.error!.includes(`(${PREPARE_TRIES} tries)`), w.error!);
+  } finally {
+    gateDown = false;
+    await setGateWorkflow(db, "none", "op");
+  }
 });

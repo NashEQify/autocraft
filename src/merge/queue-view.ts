@@ -2,7 +2,7 @@
 // the wait the close rule names for the PRs not in a car yet. Read by `merge queue` (src/merge/cli.ts), the dashboard's queue
 // (GET /api/v2/queue) and MCP list_merge_queue. Nothing here writes.
 import type { Db } from "../db/index.ts";
-import { loadCarChecks, loadCarRuns, loadTrain } from "../data/merge/index.ts";
+import { loadCarChecks, loadCarRuns } from "../data/merge/index.ts";
 import { mergeQueueRows } from "../data/item/index.ts";
 import type { BatchState } from "../data/merge/types.ts";
 import type { MergeQueue } from "./adapter.ts";
@@ -61,13 +61,18 @@ export function carPhase(car: Car, runs: readonly CarRun[]): CarPhase {
 
 /** The train's cars as lines; the repo's CI time and the cars' runs are read only when a car's CI runs. */
 export async function carLines(db: Db, train: Train, now: Date): Promise<CarLine[]> {
+  return (await carLinesWithCi(db, train, now, false)).lines;
+}
+
+/** The train's cars as lines and the repo's CI time they were worked out with (`always`: read it even when no car's CI runs). */
+export async function carLinesWithCi(db: Db, train: Train, now: Date, always: boolean): Promise<{ lines: CarLine[]; ciMs: number }> {
   // A car's runs can start with the push of its branch, before its PR opens: they are read from when the car was made.
   const made = train.cars.flatMap((c) => (c.prAt ? [c.createdAt] : []));
   const since = made.length ? made.reduce((a, b) => (b < a ? b : a)) : null;
-  const [ciMs, runs] = since === null ? [0, []] : await Promise.all([loadMetrics(db, train.repo, now).then((m) => m.ciMs), loadCarRuns(db, train.repo, since)]);
+  const [ciMs, runs] = since === null && !always ? [0, []] : await Promise.all([loadMetrics(db, train.repo, now).then((m) => m.ciMs), since === null ? Promise.resolve([]) : loadCarRuns(db, train.repo, since)]);
   const [checks, feeds] = await Promise.all([loadCarChecks(db, train.cars.map((c) => c.id)), carFeeds(db, train.repo, train.cars)]);
   const of = train.cars.length;
-  return train.cars.map((c, i) => {
+  const lines = train.cars.map((c, i) => {
     const phase = carPhase(c, runs.filter((r) => r.car === c.id));
     const mine = [...(checks.get(c.id) ?? [])].sort((a, b) => Number(b.role === "required") - Number(a.role === "required") || Number(a.role === "optional") - Number(b.role === "optional") || a.name.localeCompare(b.name));
     return {
@@ -76,6 +81,7 @@ export async function carLines(db: Db, train: Train, now: Date): Promise<CarLine
       phase, failedJob: c.failedJob, summary: c.summary, openedAt: c.createdAt, ciStartedAt: c.prAt, checks: mine, wait: waitOf(c, phase, mine, ciMs), feed: feeds.get(c.id) ?? [],
     };
   });
+  return { lines, ciMs };
 }
 
 /**

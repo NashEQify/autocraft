@@ -8,11 +8,16 @@
 // its result; the runner's AgentWorkspaceServer, which has the cluster's API, claims those rows and runs them on a
 // WorkspaceSession, the same code a model session's calls run through. The launcher creates, parks, resumes and ends the
 // pod as for any workspace: an idle one parks after IDLE_PARK_MS and the next call resumes it.
+//
+// A build line's heavy command runs in a build pod within the agent build share (src/build/agent-build-slots.ts): while it waits
+// for a slot or for cluster room, the line's progress names the wait (its place in line, the slots in use and who holds them),
+// its step_minutes limit counts from the command's start, and the result says how long each line waited and for what.
 import { WORKSPACE_SLOTS } from "../db/domains.ts";
+import { AGENT_OWNER_PREFIX, agentLoginOf } from "./agent-build-slots.ts";
 import type { Db } from "../db/index.ts";
 import { audit } from "../dash/audit.ts";
 import {
-  addWorkspaceCalls, loadAgentCall, loadAgentCalls, loadCallResult, loadCallsOfTool, loadEnvs, loadOwnedWorkspaceIds, loadQueuedAgentCalls, loadRunningAgentCalls, loadToolCalls, loadWorkspaces,
+  addWorkspaceCalls, loadAgentCall, loadAgentCalls, loadAgentSlots, loadCallResult, loadCallsOfTool, loadEnvs, loadOwnedWorkspaceIds, loadQueuedAgentCalls, loadRunningAgentCalls, loadToolCalls, loadWorkspaces,
   markCalls, refuseAgentCalls,
 } from "../data/build/index.ts";
 import type { WorkspaceCallRow } from "../data/build/index.ts";
@@ -30,10 +35,10 @@ import { SESSION_LIMITS, WorkspaceSession, type ToolImage, type WorkspaceToolRes
 import { capJson, createWorkspace, endWorkspace, getWorkspace, LIVE_STATES, type WorkspaceRow } from "./workspaces.ts";
 import { section } from "../loop-sections.ts";
 
-export const OWNER_PREFIX = "agent:";
+export const OWNER_PREFIX = AGENT_OWNER_PREFIX;
 export const ownerOf = (login: string): string => `${OWNER_PREFIX}${login}`;
 /** The login an agent workspace belongs to, or null for any other workspace. */
-export const agentOf = (w: { owner: string | null }): string | null => (w.owner?.startsWith(OWNER_PREFIX) ? w.owner.slice(OWNER_PREFIX.length) : null);
+export const agentOf = agentLoginOf;
 
 /** The runner's own rows on an agent workspace: applying the caller's patch, and reading the diff. */
 export const SETUP_TOOL = "agent-setup";
@@ -50,6 +55,10 @@ export const HOURS = { min: 1, max: 24, default: 8 } as const;
 /** Longest the dashboard waits for one call before answering that it still runs (workspace_result fetches it later). */
 export const WAIT_SEC = { max: 900, default: 660 } as const;
 const POLL_MS = 1000;
+/** How often a build line whose command has not started looks at its wait (each look is a shell_status row, which counts toward the workspace's calls). */
+const WAIT_LOOK_SEC = 30;
+/** The end of shell_status's answer for a background command whose build pod has not started it (src/build/workspace-tools.ts). */
+const NOT_STARTED = "; the command has not started";
 const SHA = /^[0-9a-f]{40}$/;
 const iso = (): string => new Date().toISOString();
 
@@ -266,9 +275,14 @@ export function parseBuild(raw: Record<string, unknown>): BuildInput {
 
 /** `ok`: exit code 0. `killed`: ended by workspace_shell_kill. `not run`: the workspace ended before the line. */
 export type BuildLineState = "waiting" | "running" | "ok" | "failed" | "timed out" | "killed" | "not run";
-/** One line of a build; `call` is the shell call that runs it (workspace_shell_kill stops it), `log` its whole log in the workspace. */
+/**
+ * One line of a build; `call` is the shell call that runs it (workspace_shell_kill stops it), `log` its whole log in the workspace.
+ * `wait`: what its command waits for while it has not started (a slot of the agent build share, cluster room); `waited`: how long
+ * it waited, in seconds, and for what (the first wait), once it started; `seconds` counts from its start.
+ */
 export type BuildLine = {
   line: number; command: string; state: BuildLineState; exitCode: number | null; seconds: number | null; call: number | null; log: string;
+  wait?: string | null; waited?: { seconds: number; for: string } | null;
   /** Why the line failed without a log to read (a refused or failed start, a failed status), kept so a resumed build still shows it. */
   error?: string;
   /** The line passed its time limit and the runner is killing it, so a resumed build reports `timed out`, not `killed`. */
@@ -287,8 +301,19 @@ export function progressOf(text: string | null): BuildProgress | null {
   }
 }
 
-const lineText = (l: BuildLine): string =>
-  `  ${l.line}. ${l.state}${l.exitCode !== null && l.state !== "ok" ? ` (exit ${l.exitCode})` : ""}${l.seconds !== null ? `, ${l.seconds} s` : ""}${l.call !== null && l.state === "running" ? `, shell call ${l.call}` : ""}: ${l.command}`;
+/** How long a line waited before its command started, e.g. `4 min` or `20 s`. */
+const waitedText = (sec: number): string => (sec >= 120 ? `${Math.round(sec / 60)} min` : `${sec} s`);
+/**
+ * The reason of a wait, without its details: `waiting for an agent build slot: 3rd in line; ...` gives `an agent build slot`,
+ * `waiting for cluster room on k3s-2 (...)` gives `cluster room on k3s-2`; a pod already placed that is starting, `the build pod to start`.
+ */
+export const waitReason = (wait: string): string => (wait.startsWith("waiting for ") ? wait.slice("waiting for ".length).split(/[:(]/, 1)[0]!.trim() : "the build pod to start");
+
+const lineText = (l: BuildLine): string => {
+  const waiting = l.state === "running" && l.wait;
+  const waited = l.waited && l.state !== "running" ? `, waited ${waitedText(l.waited.seconds)} for ${l.waited.for}` : "";
+  return `  ${l.line}. ${waiting ? `waiting (${l.wait})` : l.state}${l.exitCode !== null && l.state !== "ok" ? ` (exit ${l.exitCode})` : ""}${l.seconds !== null ? `, ${l.seconds} s` : ""}${waited}${l.call !== null && l.state === "running" ? `, shell call ${l.call}` : ""}: ${l.command}`;
+};
 
 /** One line on where a build is. */
 export function buildSummary(p: BuildProgress, nowMs: number = Date.now()): string {
@@ -297,6 +322,7 @@ export function buildSummary(p: BuildProgress, nowMs: number = Date.now()): stri
   const elapsed = Math.max(0, Math.round((nowMs - Date.parse(p.startedAt)) / 1000));
   if (p.phase === "files") return `collecting files, ${elapsed} s so far`;
   const running = p.lines.find((l) => l.state === "running");
+  if (running?.wait) return `line ${running.line} of ${p.lines.length} waiting: ${running.wait}; ${elapsed} s so far`;
   return `${running ? `running line ${running.line} of ${p.lines.length}` : "starting"}, ${elapsed} s so far`;
 }
 
@@ -318,6 +344,12 @@ export async function queueBuild(db: Db, w: { id: number; repo: string }, input:
 export async function runningBuild(db: Db, workspaceId: number, call: number): Promise<BuildProgress | null> {
   const c = await loadAgentCall(db, workspaceId, call);
   return c?.tool === BUILD_TOOL && (c.state === "queued" || c.state === "running") ? progressOf(c.progress) : null;
+}
+
+/** What a running call other than a build waits for (a shell command's build pod: a slot of the agent build share, cluster room), or null. */
+export async function runningWait(db: Db, workspaceId: number, call: number): Promise<string | null> {
+  const c = await loadAgentCall(db, workspaceId, call);
+  return c && c.tool !== BUILD_TOOL && (c.state === "queued" || c.state === "running") && c.progress && !c.progress.startsWith("{") ? c.progress : null;
 }
 
 /** Agent workspaces in `repos`, newest first: the live ones, or all; one login's with `login`. */
@@ -368,7 +400,7 @@ export { TOOL_NAMES };
 
 // ---- the runner's side ------------------------------------------------------------
 
-type Session = Pick<WorkspaceSession, "call" | "whenReady">;
+type Session = Pick<WorkspaceSession, "call" | "whenReady"> & Partial<Pick<WorkspaceSession, "resumeBuilds">>;
 type Row = { id: number; workspace_id: number; tool: string; args: string; n?: number | null; agent_login?: string | null; progress?: string | null; parent_id?: number | null };
 /** A single-quoted shell word. */
 const shellWord = (s: string): string => `'${s.replace(/'/g, "'\\''")}'`;
@@ -413,7 +445,7 @@ export class AgentWorkspaceServer {
    * At start: rows an earlier runner left running. A build carries on from its saved progress (#build): its lines' start rows
    * are left to it, and its other rows (a status wait, a kill, a log tail, the file list, a read) are failed, since the build
    * makes them again. Any other shell command the session started is handed back to it (it re-attaches); any other row is failed,
-   * since its outcome is unknown.
+   * since its outcome is unknown. A command that waited for an agent build slot asks again, keeping its place (resumeBuilds).
    */
   async recover(): Promise<void> {
     const left = await loadRunningAgentCalls(this.db);
@@ -428,6 +460,8 @@ export class AgentWorkspaceServer {
       if (r.tool === BUILD_TOOL || (r.n !== null && isToolName(r.tool))) this.#run(r, true);
       else if (await this.#settle(r.id, "failed", { text: "failed: the runner restarted while this call ran, so its outcome is unknown; check the workspace and call it again", isError: true })) await this.db.notify(REPLY_CHANNEL, String(r.id));
     }
+    await Promise.all([...new Set((await loadAgentSlots(this.db)).map((r) => r.workspace_id))].map(async (id) => await this.sessionOf(id).resumeBuilds?.()
+      .catch((e: unknown) => this.log(`agent workspaces: workspace ${id}: its waiting build commands were not resumed: ${(e as Error)?.message ?? e}`))));
   }
 
   /** Drops the sessions of workspaces that are no longer live; a call still running on one keeps its own reference. */
@@ -558,7 +592,8 @@ export class AgentWorkspaceServer {
       const end = await this.#line(r, l, input.stepMinutes * 60_000, save, resume, prior);
       l.state = end.state;
       l.exitCode = end.exitCode;
-      l.seconds = end.seconds ?? Math.max(0, Math.round((Date.now() - end.from) / 1000));
+      l.wait = null;
+      l.seconds = end.seconds ?? Math.max(0, Math.round((Date.now() - end.from) / 1000) - (l.waited?.seconds ?? 0));
       if (end.error) {
         l.error = end.error.slice(0, 2000);
         tails.set(l.line, end.error);
@@ -614,10 +649,12 @@ export class AgentWorkspaceServer {
   }
 
   /**
-   * Runs one build line to its end or its time limit; `from` is when its command started (ms). With `resume` (an earlier
-   * runner started the line before it restarted), a line with a recorded call is followed through that call, timed from its
-   * row's start; one without hands its start row (`prior`) back to the session, which answers or re-attaches it, or starts
-   * the command on that row when the pod never received it, and is timed from that start.
+   * Runs one build line to its end or its time limit; `from` is when its start call was made (ms). With `resume` (an earlier
+   * runner started the line before it restarted), a line with a recorded call is followed through that call, from its row's
+   * start; one without hands its start row (`prior`) back to the session, which answers or re-attaches it, or starts the
+   * command on that row when the pod never received it, and goes from that start. While its command has not started (it waits
+   * for a slot of the agent build share or for cluster room), the line's progress names the wait, looked at every
+   * WAIT_LOOK_SEC, and the time limit counts from the command's start: a wait in line never times a line out.
    */
   async #line(r: Row, l: BuildLine, limitMs: number, save: () => Promise<void>, resume: boolean, prior?: WorkspaceCallRow): Promise<{ state: BuildLineState; exitCode: number | null; error?: string; from: number; seconds?: number }> {
     let from = Date.now();
@@ -631,7 +668,7 @@ export class AgentWorkspaceServer {
       const args = lineStart(l);
       const start = prior ? { id: prior.id, out: await this.sessionOf(r.workspace_id).call("shell", args, prior.id) } : await this.#sub(r, "shell", args);
       if (start.out.isError) return { state: "failed", exitCode: null, error: start.out.text, from };
-      // The limit counts from when the command started: after the session's start call (it may resume a parked workspace and wait for the seed's fetch), and,
+      // The line goes from after the session's start call (it may resume a parked workspace and wait for the seed's fetch), and,
       // for a row the session ran again because the pod never saw the command, from now; only a command the pod still had keeps its row's start.
       from = Date.now();
       if (prior && prior.n !== null) {
@@ -641,12 +678,35 @@ export class AgentWorkspaceServer {
       l.call = call = start.id;
       await save();
     }
-    const until = from + limitMs;
+    let until = Infinity;
+    // A resumed line that was waiting keeps the wait an earlier runner saved.
+    let waitFor: string | null = l.wait ? waitReason(l.wait) : null;
     for (;;) {
-      const wait = Math.max(0, Math.min(300, Math.ceil((until - Date.now()) / 1000)));
+      const wait = until === Infinity ? WAIT_LOOK_SEC : Math.max(0, Math.min(300, Math.ceil((until - Date.now()) / 1000)));
       const st = await this.#sub(r, "shell_status", { id: call, wait_sec: wait });
       if (st.out.isError) return { state: "failed", exitCode: null, error: st.out.text, from };
       const head = st.out.text.split("\n", 1)[0]!;
+      if (head.endsWith(NOT_STARTED)) {
+        const why = head.slice(0, -NOT_STARTED.length);
+        waitFor ??= waitReason(why);
+        if (l.wait !== why) {
+          l.wait = why;
+          await save();
+        }
+        continue;
+      }
+      if (until === Infinity) {
+        // The look that first finds the command started may have blocked for up to WAIT_LOOK_SEC while it ran: the limit counts
+        // from the command's own start, which the status gives as the time it ran.
+        const ran = /^(?:running for|exited \d+ after) ([\d.]+) s/.exec(head);
+        const startedAt = Date.now() - (ran ? Math.round(Number(ran[1]) * 1000) : 0);
+        until = startedAt + limitMs;
+        if (waitFor !== null) {
+          l.waited = { seconds: Math.max(0, Math.round((startedAt - from) / 1000)), for: waitFor };
+          l.wait = null;
+          await save();
+        }
+      }
       // The header's own run time, not the time since `from`: a command that ended while the runner was down did not run through the outage.
       const exited = /^exited (\d+) after (\d+(?:\.\d+)?) s/.exec(head);
       if (exited) return { state: exited[1] === "0" ? "ok" : "failed", exitCode: Number(exited[1]), from, seconds: Math.round(Number(exited[2])) };

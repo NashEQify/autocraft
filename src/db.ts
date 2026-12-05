@@ -28,6 +28,7 @@ import { ownersExplicitSqlite } from "./db/owners-explicit.ts";
 import { repoSeedSql } from "./db/repo-seed.ts";
 import { linksOnRowsSqlite } from "./db/links-on-rows.ts";
 import { weightAutoSqlite } from "./db/weight-auto.ts";
+import { workspacesOffSqlite } from "./db/workspaces-off.ts";
 import { DEFAULT_OPTIONAL_CHECKS } from "./core/rules.ts";
 import { widenTaskKinds } from "./db/task-kinds.ts";
 import { backfillRefusalsSqlite } from "./db/refused-runs.ts";
@@ -417,8 +418,10 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   // shell rows the build runs, the build's own row (src/build/agent-workspaces.ts).
   ["workspace_calls", "progress", "TEXT"],
   ["workspace_calls", "parent_id", "INTEGER"],
-  // The login's workspaces permission, which an operator grants (`access workspaces`): the MCP Connector's workspace tools need it.
+  // 1: an operator granted the login the workspaces permission (`access workspaces`), which the MCP Connector's workspace tools need; operators and maintainers also have it by default (see workspaces_off).
   ["access", "workspaces", "INTEGER NOT NULL DEFAULT 0"],
+  // 1: an operator turned the workspaces permission off for the login, which operators and maintainers otherwise have by default.
+  ["access", "workspaces_off", "INTEGER NOT NULL DEFAULT 0"],
   // The login whose own Task Runners run a try session's model call (src/build/workspace-session.ts).
   ["workspace_sessions", "for_login", "TEXT COLLATE NOCASE"],
   // Maintainer workflow (src/workflow): which model a repo runs (legacy | new, set by `workflow flip`), the parsed answer of a
@@ -494,6 +497,8 @@ const BASE_INDEXES = [
   // The workspace tool hosts look for queued tool calls, and for running ones under another holder's lease (src/build/workspace-host.ts).
   "CREATE INDEX IF NOT EXISTS main.workspace_calls_queued ON workspace_calls(workspace_id) WHERE state = 'queued'",
   "CREATE INDEX IF NOT EXISTS main.workspace_calls_running ON workspace_calls(workspace_id) WHERE state = 'running'",
+  // The health check's count of the last hour's failed tool calls that hit a start deadline (src/data/build/workspace-calls.ts countStartDeadlines).
+  "CREATE INDEX IF NOT EXISTS main.workspace_calls_failed ON workspace_calls(finished_at) WHERE state = 'failed'",
   // Covers the claims' read of the queued remote calls (src/remote/calls.ts queuedCalls) and the room count, so neither walks the overflow pages of each row's bundle.
   // remote_calls_queued, the same index without the pick columns, stays while the previous release may still read it
   // (INDEXED BY) during a rollout: the deploy migrates the database before the old processes restart. The next release drops it.
@@ -745,7 +750,7 @@ export const HISTORY_COPY_SQL = `INSERT INTO main.opus_review_history (repo, num
   WHERE NOT EXISTS (SELECT 1 FROM main.opus_review_history h WHERE h.repo = o.repo AND h.number = o.number AND h.head_oid = o.head_oid AND h.at = o.at)`;
 
 // Bump when migrateValues() or backfill() change what they do.
-const MIGRATION_VERSION = 34;
+const MIGRATION_VERSION = 35;
 
 // Rows written before their column existed.
 function backfill(db: DatabaseSync): void {
@@ -792,6 +797,7 @@ function backfill(db: DatabaseSync): void {
   ownersExplicitSqlite(db);
   linksOnRowsSqlite(db);
   weightAutoSqlite(db);
+  workspacesOffSqlite(db);
   // Reviews made before snapshots existed count as having read everything up to now: no wave of re-reviews.
   const now = new Date().toISOString();
   db.prepare("UPDATE main.opus_reviews SET seen_at = ? WHERE seen_at IS NULL").run(now);
