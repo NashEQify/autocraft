@@ -5,7 +5,7 @@
 // the merge's push goes is chosen before the gate (`pushTarget`): a branch that cannot take it from AutoCraft records why
 // (src/data/landing), and the PR goes on through a merge batch.
 import type { Db } from "../../db/index.ts";
-import { addGateRecord } from "../../data/task/index.ts";
+import { addGateRecord, pinMergedDefault } from "../../data/task/index.ts";
 import { recordRefusal, type RefusalWhy } from "../../data/landing/index.ts";
 import { loadItems, loadRepos, refKey } from "../../data/mirror/index.ts";
 import { InfraError, infraLayerOf } from "../../effects/infra.ts";
@@ -23,8 +23,11 @@ import { TAKEOVER_BEHIND_COMMITS } from "../takeover-text.ts";
 
 /** AutoCraft's clone with the PR head and the default branch head in it. */
 export type MergeSide = { git: Git; head: string; defaultBranch: string; defaultHead: string };
-/** Fetches the two sides of the merge for a task: the PR at the task's head and the default branch as GitHub has it now. */
-export type MergeSource = (db: Db, task: Task) => Promise<MergeSide>;
+/**
+ * Fetches the two sides of the merge for a task: the PR at the task's head and the default branch as GitHub has it now, or the
+ * commit `pin` when given and it can still be fetched (`defaultHeadOf`).
+ */
+export type MergeSource = (db: Db, task: Task, pin?: string) => Promise<MergeSide>;
 /** The harness merge of the default branch into the head: nothing to merge, a clean tree, or a tree with conflict markers. */
 export type Merge =
   | { state: "up-to-date" }
@@ -37,6 +40,8 @@ export type MergeDeps = {
   gate?: GateDeps;
   recordGate?: (db: Db, runId: number, record: GateRecord) => Promise<void>;
   source?: MergeSource;
+  /** Records the default-branch head an open run merged (TaskRun.mergedDefault); `pinMergedDefault` when absent. */
+  pinDefault?: (db: Db, runId: number, sha: string) => Promise<void>;
   /** The author and committer of a merge commit AutoCraft pushes. */
   identity?: (db: Db, repo: string) => Promise<{ name: string; email: string }>;
   /** What the mirror and the identity say of the PR's branch (`branchOf`). */
@@ -112,7 +117,13 @@ function forkRefusal(g: Parameters<typeof deniedPush>[0], b: BranchOf): { why: R
 
 const short = (sha: string): string => sha.slice(0, 8);
 
-export const mergeSource: MergeSource = async (db, task) => {
+/** The default-branch head to merge: the pinned commit while it can be fetched, else the branch's tip as GitHub has it now. */
+export async function defaultHeadOf(g: Pick<Git, "fetchCommit" | "fetchBase">, org: string, repo: string, branch: string, pin?: string): Promise<string> {
+  if (pin && await g.fetchCommit(org, repo, pin)) return pin;
+  return await g.fetchBase(org, repo, branch);
+}
+
+export const mergeSource: MergeSource = async (db, task, pin) => {
   const { repo } = task.item;
   const head = task.headAtStart;
   if (!head) throw new Error(`task ${task.id} (${task.kind}) has no head to merge into`);
@@ -123,7 +134,7 @@ export const mergeSource: MergeSource = async (db, task) => {
   try {
     await g.init();
     if (!await g.fetchCommit(org, repo, head)) throw new InfraError("github", `${repo}@${short(head)} could not be fetched`);
-    return { git: g, head, defaultBranch: branch, defaultHead: await g.fetchBase(org, repo, branch) };
+    return { git: g, head, defaultBranch: branch, defaultHead: await defaultHeadOf(g, org, repo, branch, pin) };
   } catch (e) {
     if (e instanceof InfraError) throw e;
     throw new InfraError("github", (e as Error).message, { cause: e });
@@ -224,10 +235,15 @@ async function behindBy(side: MergeSide): Promise<number> {
  * The update a review takeover starts first (TaskTrigger.takeover) merges only a branch at least TAKEOVER_BEHIND_COMMITS behind
  * the default branch, so the takeover's session works on a current tree; a conflict ends it with nothing to do, and the conflict
  * takes its own course in next().
+ *
+ * An open run merges the same default-branch head on every execution: the first one records it on the run (TaskRun.mergedDefault)
+ * and later ones fetch that commit again, so a run woken from a park makes the same merge and the gate finds the build task it
+ * parked on. A recorded head that can no longer be fetched gives way to the branch's tip, which is recorded instead.
  */
 export async function runUpdate(db: Db, task: Task, run: TaskRun, deps: MergeDeps = {}): Promise<RunEnd> {
   try {
-    const side = await (deps.source ?? mergeSource)(db, task);
+    const side = await (deps.source ?? mergeSource)(db, task, run.mergedDefault);
+    if (side.defaultHead !== run.mergedDefault) await (deps.pinDefault ?? pinMergedDefault)(db, run.id, side.defaultHead);
     const m = await mergeDefault(side);
     if (m.state === "up-to-date") return upToDate(side);
     if (task.trigger.takeover) {

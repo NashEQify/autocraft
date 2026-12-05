@@ -15,13 +15,13 @@ import type { Seed, WorkspaceDeps } from "../src/task/workspace.ts";
 import { resolvedRef, runConflict } from "../src/task/kinds/conflict.ts";
 import { runCiFix } from "../src/task/kinds/ci-fix.ts";
 import type { TreeReader } from "../src/task/protected.ts";
-import { reportEnd, runUpdate, type MergeSide } from "../src/task/kinds/update.ts";
+import { defaultHeadOf, reportEnd, runUpdate, type MergeSide, type MergeSource } from "../src/task/kinds/update.ts";
 import { TAKEOVER_BEHIND_COMMITS } from "../src/task/takeover-text.ts";
 import type { Facts, ItemKey } from "../src/item/contract.ts";
 import { recheckItem, reduceItem, type ReduceDeps } from "../src/item/reduce.ts";
 import { ownEdges, reviewFacts } from "../src/item/facts.ts";
 import { loadItemRow, openQuestion } from "../src/data/item/index.ts";
-import { endsWithoutProgress, insertTask, moveTask, stopsOfRuns, tasksOf, triesAt } from "../src/data/task/index.ts";
+import { endsWithoutProgress, insertRun, insertTask, loadRun, moveTask, stopsOfRuns, tasksOf, triesAt } from "../src/data/task/index.ts";
 import { carFixesAt, loadLanding, resolutionAt } from "../src/data/landing/index.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
@@ -110,6 +110,54 @@ test("a clean update needs no model and pushes a merge commit; a conflict fails 
     assert.ok(denied.end === "outcome" && denied.outcome === "nothing-to-do" && denied.result.landing?.why === "push-denied", "a push a fork's branch refuses for good leaves the merge to a batch");
     const lint = await runUpdate(db, task("update", r.clean), run, { ...deps, gate: { ...deps.gate, lint: async () => [{ step: "lint", code: "clippy", detail: "unused import" }] }, source: async () => r.side(r.clean) });
     assert.ok(lint.end === "outcome" && lint.outcome === "failed" && !lint.own && !lint.cannot);
+  } finally {
+    await t.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an update run merges the default head of its first execution again when it runs again; a pinned head that cannot be fetched falls back to the tip", async () => {
+  const root = mkdtempSync(join(tmpdir(), "merge-kinds-"));
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    const r = await repo(root);
+    await putRepos(db, { name: "demo" });
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(r.clean);
+    await leased(db, "update", r.clean);
+    const open = await insertRun(db, { taskId: 1, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: run.claimedAt });
+    const checked: GateInput[] = [], pushed: GateInput[] = [];
+    const seams = gateSeams(checked, pushed, r.git);
+    const deps = { recordGate: async () => {}, identity: async () => who };
+    const pins: (string | undefined)[] = [];
+    let tip = r.main;
+    const source: MergeSource = async (_db, _task, pin) => { pins.push(pin); return { ...r.side(r.clean), defaultHead: pin ?? tip }; };
+
+    // The first execution stops at the gate (as a park on its build task does) and leaves the run open.
+    const first = await runUpdate(db, task("update", r.clean), open, { ...deps, source, gate: { ...seams, lint: async () => [{ step: "lint", code: "clippy", detail: "waits" }] } });
+    assert.equal(first.end === "outcome" && first.outcome, "failed");
+    assert.equal(pins[0], undefined, "the first execution has no pinned head");
+    assert.equal((await loadRun(db, open.id))?.mergedDefault, r.main, "the first execution records the head it merged");
+
+    // The default branch moves on; the run, woken, merges the head it merged before.
+    const tree = await r.git.withFiles(EMPTY_TREE, [{ path: "a.txt", mode: "100644", content: "ONE\ntwo\nthree\n" }, { path: "b.txt", mode: "100644", content: "x\n" }, { path: "c.txt", mode: "100644", content: "new\n" }], join(root, "index-moved"));
+    tip = await r.git.commitMerge(tree, [r.main], "moved\n", who);
+    const again = await runUpdate(db, task("update", r.clean), (await loadRun(db, open.id))!, { ...deps, source, gate: seams });
+    assert.equal(pins[1], r.main, "a later execution of the open run gets the recorded head");
+    assert.equal(again.end === "outcome" && again.outcome, "pushed");
+    const sha = again.end === "outcome" && again.outcome === "pushed" ? again.pushedHead! : "";
+    assert.deepEqual((await r.git.must(["rev-list", "--parents", "-n1", sha])).trim().split(" ").slice(1), [r.clean, r.main], "the merge is of the recorded head, not the moved tip");
+
+    // A recorded head that cannot be fetched gives way to the tip, and the run records the tip instead.
+    const fetched: string[] = [];
+    const gone = { fetchCommit: async (_o: string, _r: string, sha: string) => { fetched.push(sha); return false; }, fetchBase: async () => tip };
+    assert.equal(await defaultHeadOf(gone, "storytold", "demo", "main", r.main), tip);
+    assert.deepEqual(fetched, [r.main]);
+    const kept = { fetchCommit: async () => true, fetchBase: async () => tip };
+    assert.equal(await defaultHeadOf(kept, "storytold", "demo", "main", r.main), r.main);
+    assert.equal(await defaultHeadOf(kept, "storytold", "demo", "main"), tip, "with no pin the tip is merged");
+    await runUpdate(db, task("update", r.clean), (await loadRun(db, open.id))!, { ...deps, source: async () => ({ ...r.side(r.clean), defaultHead: tip }), gate: seams });
+    assert.equal((await loadRun(db, open.id))?.mergedDefault, tip);
   } finally {
     await t.close();
     rmSync(root, { recursive: true, force: true });

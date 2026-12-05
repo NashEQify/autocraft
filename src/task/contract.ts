@@ -487,6 +487,8 @@ export type TaskRun = {
   /** Turns that reported no cost (a turn its helper stopped); absent when every turn reported one. */
   costUnreported?: number;
   transcript: string | null;
+  /** The default-branch head an update run merged on its first execution, which its later executions merge again; absent until then. */
+  mergedDefault?: string;
 };
 
 /** The retry rule's answer for a failed run, an infra failure, or a nothing-to-do whose trigger still holds (design 3.5). */
