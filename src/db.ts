@@ -202,6 +202,8 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["merge_batches", "fix_task", "INTEGER"],
   // The car CI fixes a car was built with (JSON [car_fixes.id]).
   ["merge_batches", "car_fixes", "TEXT"],
+  // A red car's PRs moved to the top of the train while its failure is diagnosed (src/merge/train/failure.ts moveRed).
+  ["merge_batches", "moved", "INTEGER NOT NULL DEFAULT 0"],
   ["merge_repo_state", "main_sha", "TEXT"],
   ["merge_repo_state", "main_by", "TEXT"],
   ["merge_repo_state", "main_at", "TEXT"],
@@ -693,8 +695,17 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["workspaces", "sched_score", "REAL"],
   // whether the latest lease could be steered (Claim.steer of a protocol 6 claude claim, on a call with stream-json output; lease ends leave it as it was, so read it only while state is leased): its heartbeats carry steer messages (remote_steers).
   ["remote_calls", "steer", "INTEGER NOT NULL DEFAULT 0"],
+  // Why a merge train car of one rides alone (src/merge/train/risk.ts aloneText): its PR was flagged risky when it was packed; null: not so.
+  ["merge_batches", "alone", "TEXT"],
   // The workspace pool size the launcher last derived from cluster capacity (src/build/workspace-launch.ts); NULL: workspaceSlots.
   ["build_envs", "reported_workspace_slots", "INTEGER"],
+  // The default-branch head an update run pinned, which later executions of the open run merge again while the branch holds it (src/task/kinds/update.ts).
+  ["task_runs", "merged_default", "TEXT"],
+  // The saved-state version (src/runner/saved-state.ts) of the build that last parked the job or handed it over because its saved
+  // state was newer than that build: a build older than it does not claim the job. NULL: written before versioning.
+  ["jobs", "saved_version", "INTEGER"],
+  // The saved-state version a journal stage's data and result were written in (src/data/task/stages.ts).
+  ["task_run_stages", "version", "INTEGER NOT NULL DEFAULT 1"],
 ];
 
 const STATE_INDEXES = [
