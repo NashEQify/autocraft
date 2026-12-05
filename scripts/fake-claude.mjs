@@ -13,9 +13,10 @@
 // With none of FAKE_CLAUDE_STEER_WAIT, FAKE_CLAUDE_LINGER and FAKE_CLAUDE_RESULT_AT_EOF set it behaves as claude does with stdin
 // kept open: its main-session assistant events carry `stop_reason: null`, and it holds its result until stdin ends. It prints a
 // text event, a tool_use event and the tool_result, waits FAKE_CLAUDE_TURN_MS (default 0), prints its final text event and reads
-// user messages until stdin ends; the report's `inputEndedEarly` says whether stdin ended before that final text. Then it prints
-// the result of the prompt's turn, and each further user message gets a turn of its own: a text event, FAKE_CLAUDE_LATER_TURN ms
-// of silence when that is set, and a result whose `steered` lists the texts of the further messages up to that one. Then it exits.
+// user messages until stdin ends; the report's `inputEndedEarly` says whether stdin ended before that final text. Each further
+// user message gets a text event as soon as it is read. Once stdin ended it prints the result of the prompt's turn, and for each
+// further message FAKE_CLAUDE_LATER_TURN ms of silence when that is set and a result whose `steered` lists the texts of the
+// further messages up to that one. Then it exits.
 // The assistant events of every mode carry `stop_reason: null` unless they end the turn as above.
 import { readdirSync, readFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
@@ -93,10 +94,13 @@ if (streamed && !process.env.FAKE_CLAUDE_STEER_WAIT && !process.env.FAKE_CLAUDE_
   report.inputEndedEarly = ended;
   main("msg_2", [{ type: "text", text: "Done." }]);
   const further = [];
-  for (let t = await next(); t !== null; t = await next()) further.push(t);
+  for (let t = await next(); t !== null; t = await next()) {
+    // A message read with stdin open starts a turn at once: its text comes now, its result once stdin ends.
+    main(`msg_${3 + further.length}`, [{ type: "text", text: "On the new message." }]);
+    further.push(t);
+  }
   result(report, 1);
   for (let i = 0; i < further.length; i++) {
-    main(`msg_${3 + i}`, [{ type: "text", text: "On the new message." }]);
     if (process.env.FAKE_CLAUDE_LATER_TURN) await pause(Number(process.env.FAKE_CLAUDE_LATER_TURN));
     result({ ...report, steered: further.slice(0, i + 1) }, 2 + i);
   }

@@ -3917,7 +3917,8 @@ function liveSender(lease) {
  * A steerable bundle (`steer`, with an adapter that takes input while it runs) gets its prompt as the first user message and keeps
  * stdin open: each steer message of the heartbeats is written as a further user message, recorded in the transcript as a user line
  * with its sender, and acknowledged; stdin closes at the end of the main session's turn (no tool call open), after a quiet end of it
- * (its text with no tool call, then STEER_TURN_QUIET_MS with no tool call open and no further event of the session) or at the
+ * (its text with no tool call, then STEER_TURN_QUIET_MS with no tool call open and no further assistant or user line, of the main
+ * session or a subagent: system notices and other lines do not count as work) or at the
  * first result line, whichever comes first, and messages after it are never acknowledged. A harness still running STEER_EXIT_GRACE_MS after its
  * result line is stopped without a limit, so its result goes on as an answer. Not so once a steer message was written: the harness
  * may answer it in a further turn after that result, so the progress limit stays on; it counts as one while a later turn runs, and
@@ -4054,6 +4055,8 @@ export function harness(c, b, beat, signal, adapter, root, live = null, capMs = 
       const give = (m) => {
         if (broken || !inputOpen || settled || p.pid === undefined || p.exitCode !== null || p.stdin.destroyed || !p.stdin.writable) return false;
         steered = true;
+        // A written message starts new work: the quiet timer of the turn before it must not close stdin on it.
+        unquiet();
         // Recorded and acknowledged only once the write went through, so the sender is never told of a message the agent did not get.
         p.stdin.write(input.message(m.text), (err) => {
           if (err) { broken = true; return; }

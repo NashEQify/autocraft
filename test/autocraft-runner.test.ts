@@ -715,7 +715,7 @@ test("a later turn answering a steer message written before the quiet close is n
   assert.deepEqual((JSON.parse(reply.text) as { steered?: string[] }).steered, ["one more thing"], "the later turn's result is the answer");
 });
 
-test("a quiet text of the main session may end a steering run's turn, and any session event shows it still at work", () => {
+test("a quiet text of the main session may end a steering run's turn, and any assistant or user line shows it still at work", () => {
   const line = (o: Record<string, unknown>, content: unknown[], stop: string | null = null) => JSON.stringify({ type: "assistant", ...o, message: { role: "assistant", content, stop_reason: stop } });
   const text = [{ type: "text", text: "Done." }];
   const toolResult = JSON.stringify({ type: "user", parent_tool_use_id: null, message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content: "ok" }] } });
