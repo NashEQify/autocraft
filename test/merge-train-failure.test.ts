@@ -12,7 +12,7 @@ import type { BatchGit } from "../src/merge/batch-git.ts";
 import type { MergeEvent } from "../src/merge/train/events.ts";
 import { applyVerdict, decideFailure, handleFailures, splitParts, type RedFacts, type StartInput } from "../src/merge/train/failure.ts";
 import { repinFailed } from "../src/merge/train/pass.ts";
-import type { Car, CarCi, CarCiReading, CarMember, Params, PassCtx, Waiting } from "../src/merge/train/types.ts";
+import type { Car, CarCi, CarCiReading, CarMember, Params, PassCtx, RerunStart, Waiting } from "../src/merge/train/types.ts";
 import { PAUSED_NOTE } from "../src/merge/train/ci.ts";
 import type { CarTriage } from "../src/task/contract.ts";
 import { loadOwners } from "../src/owners.ts";
@@ -38,7 +38,7 @@ function worldOf(db: Db, queue: Waiting[]): World {
   const cancelled: number[] = [];
   const ci = {
     failing: async (car: Car) => failing.get(car.tip) ?? [],
-    rerunFailed: async (_car: Car, ids: readonly number[]) => { reran.push([...ids]); return true; },
+    rerunFailed: async (_car: Car, ids: readonly number[]) => { reran.push([...ids]); return "started" as const; },
     cancel: async (car: Car) => { cancelled.push(car.id); return true; },
     close: async () => {},
     start: async () => ({ ok: true, pr: { number: 900, url: "https://example.test/pr/900" }, fork: `org/${REPO}`, at: LATER }),
@@ -343,7 +343,7 @@ test("a rerun of a car whose runs still go cancels them first and reruns only in
 });
 
 /** A red car of one (#2) on a car of #1, under a car of #3; the car below has a reading, so the red car's failure is read. */
-async function aloneWorld(db: Db, failing: FailingTest[], log: string | null) {
+async function aloneWorld(db: Db, failing: FailingTest[], log: string | null, rerun: RerunStart = "started") {
   const [below, red, above] = await openBurst(db, [
     { repo: REPO, base: "main1", tip: "tipA", below: null, root: "main1", members: [member(1)], state: "open" },
     { repo: REPO, base: "tipA", tip: "tipB", below: null, root: "main1", members: [member(2)], state: "open" },
@@ -351,6 +351,7 @@ async function aloneWorld(db: Db, failing: FailingTest[], log: string | null) {
   ], AT, "test");
   loadOwners(() => ({ rows: [{ name: REPO, owner: "acme" }], home: null }));
   const w = worldOf(db, [waiting(1), waiting(2), waiting(3)]);
+  w.ctx.ci = { ...w.ctx.ci, rerunFailed: async (_car: Car, ids: readonly number[]) => { w.reran.push([...ids]); return rerun; } };
   // The car above fails the same way, which is nothing new against the car below it.
   w.failing.set("tipB", failing);
   // #2 adds the test file the panic names; blame is not available, so the trace goes by the file only it changed.
@@ -388,6 +389,16 @@ test("a red car of one whose failure names no place (a job that timed out) rerun
     assert.ok(!t.w.events.some((e) => e.kind === "ejected" || e.kind === "needs-car-fix") && !t.asked.length, "nobody is ejected and no model is asked");
   } finally {
     await db.close();
+  }
+  // A rerun that cannot start is the rerun used: the car's one PR is ejected in the same pass instead of the rerun being asked forever.
+  const db2 = await migrated();
+  try {
+    const t = await aloneWorld(db2, [{ id: "check:gate / test 4/4", check: "gate / test 4/4" }], null, "used");
+    const ejected = t.w.events.find((e) => e.kind === "ejected");
+    assert.ok(ejected && ejected.item.number === 2, "the car's one PR is ejected");
+    assert.equal(t.w.reran.length, 1, "the rerun is not asked again");
+  } finally {
+    await db2.close();
   }
 });
 

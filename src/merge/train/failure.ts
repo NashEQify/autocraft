@@ -42,7 +42,7 @@ import { flakeConfig, knownFlakesIn, learnFlakes, passedSince } from "../flakes.
 import { queueAuthors } from "./authors.ts";
 import { buildCar, fixesOf, REPIN_BELOW } from "./build.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
-import { CAR_FIX_NOTE, failingOf as storedFailing, PAUSED_NOTE, UNREPORTED_NOTE } from "./ci.ts";
+import { CAR_FIX_NOTE, failingOf as storedFailing, PAUSED_NOTE, RERUN_REFUSED_MAX_MS, UNREPORTED_NOTE } from "./ci.ts";
 import { MAX_SUSPECTS } from "../batch-blame.ts";
 import { culpritAsk, culpritsOf, modelCulpritCalls, traceCulprits, type CulpritCalls } from "./culprit.ts";
 import { rebuildFrom, stackOf, type RebuildOptions } from "./outside.ts";
@@ -104,9 +104,10 @@ const rerunIds = (reading: CarCiReading): number[] => reading.runs.filter((r) =>
  * before the last rerun was asked for is that rerun's, so the car waits for it.
  */
 export function decideFailure(car: Car, reading: CarCiReading, facts: FailureFacts, params: Params): FailureVerdict {
-  // A failure older than the rerun is the rerun's to replace while a run still goes, or GitHub has not started it yet. Once every run
-  // ended past that grace with the old failure, the rerun never ran, and the car is handled without it.
-  const rerunPending = reading.runs.some((r) => r.conclusion === null) || Date.parse(reading.at) - Date.parse(car.ciRerunAt ?? reading.at) < RERUN_START_GRACE_MS;
+  // A failure older than the rerun is the rerun's to replace while a run (or AutoCraft's own CI) still goes, or GitHub has not started
+  // it yet. Once every run ended past that grace with the old failure, the rerun never ran, and the car is handled without it.
+  const rerunPending = reading.runs.some((r) => r.conclusion === null) || reading.ownCiRunning === true
+    || Date.parse(reading.at) - Date.parse(car.ciRerunAt ?? reading.at) < RERUN_START_GRACE_MS;
   if (car.ciRerunAt && (!reading.first || reading.first.at <= car.ciRerunAt) && rerunPending) return { kind: "wait", why: "rerun-running" };
   if (facts.failing === "unread") return { kind: "wait", why: facts.belowRunning ? "below-running" : "log-unread" };
   // Nothing new against the baseline: the car's run counts by the red-main rule, which landing reads.
@@ -621,9 +622,19 @@ export async function applyVerdict(ctx: PassCtx, train: Train, car: Car, reading
         : `its CI failed (${why}); its runs still going could not be cancelled, and its failed jobs are rerun once they ended on their own`);
       return train;
     }
-    if (!await ctx.ci.rerunFailed(car, verdict.runIds)) {
-      await note(`its CI failed (${why}); the rerun of its failed jobs was refused and is asked again`);
+    const started = await ctx.ci.rerunFailed(car, verdict.runIds);
+    if (started === "again") {
+      const until = new Date(Date.parse(car.firstFailedAt ?? at) + RERUN_REFUSED_MAX_MS).toISOString().slice(11, 16);
+      await note(`its CI failed (${why}); the rerun of its failed jobs was refused and is asked again until ${until} UTC, then counts as used`);
       return train;
+    }
+    if (started === "used") {
+      // No rerun can start: the car is decided again as one whose rerun was used (a car of one ejects its PR), in this same pass.
+      const used: Car = { ...car, ciReruns: car.ciReruns + 1, ciRerunAt: null, summary: `its CI failed (${why}); its failed jobs could not be rerun, so its rerun counts as used` };
+      await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { ciReruns: used.ciReruns, ciRerunAt: null, firstFailedAt: car.firstFailedAt, failedJob: car.failedJob, summary: used.summary }, onlyIf: ACTIVE_BATCH }]);
+      ctx.log(`  ${car.branch}: ${used.summary}`);
+      const next = await loadTrain(ctx.db, ctx.repo);
+      return applyVerdict(ctx, next, used, reading, facts, await verdictOf(ctx, next, used, reading, facts, idx), o);
     }
     await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { ciReruns: car.ciReruns + 1, ciRerunAt: at, firstFailedAt: null, failedJob: null, summary: `its CI failed (${why}); its failed jobs are rerun once` }, onlyIf: ACTIVE_BATCH }]);
     ctx.log(`  ${car.branch}: ${why}; reran its failed jobs once`);
