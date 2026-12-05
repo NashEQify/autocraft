@@ -110,7 +110,7 @@ function fakeCi() {
     start: async (car) => { calls.push({ op: "start", car: car.id }); next++; return { ok: true, pr: { number: next, url: `https://github.com/storytold/app/pull/${next}` }, fork: "storytold/app", at: T0 }; },
     read: async () => { throw new Error("not read here"); },
     failing: async () => [],
-    rerunFailed: async () => true,
+    rerunFailed: async () => "started" as const,
     cancel: async (car) => { calls.push({ op: "cancel", car: car.id }); return true; },
     close: async (car) => { calls.push({ op: "close", car: car.id }); },
     tipGreen: async () => ({ green: true }),
