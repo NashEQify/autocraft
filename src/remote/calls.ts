@@ -1190,10 +1190,10 @@ export async function awaitCall(db: Db, id: number, opts: AwaitOptions = {}): Pr
 type AwaitOptions = {
   onProgress?: (line: string) => void; maxWaitMs?: number; log?: (line: string) => void; workspace?: (db: Db, workspaceId: number) => ToolSession;
   /**
-   * Asked on each poll while the call is queued: a reason withdraws it, tells `gaveBack` the withdrawn call's id, and throws a
-   * GivenBackError (its bound runner can no longer take it).
+   * Asked on each poll while the call is queued, with the call's time in the queue so far: a reason withdraws it, tells
+   * `gaveBack` the withdrawn call's id, and throws a GivenBackError (its bound runner can no longer take it).
    */
-  giveBack?: ((nowMs: number) => Promise<string | null>) & { gaveBack?: (callId: number, nowMs: number) => Promise<void> };
+  giveBack?: ((nowMs: number, queuedMs?: number) => Promise<string | null>) & { gaveBack?: (callId: number, nowMs: number) => Promise<void> };
   /**
    * False: a follow-up waits for its session's connected helper as long as `maxWaitMs` and `giveBack` let any call, with no
    * STICKY_CAP_MS (an item session's turn, whose fallback is bound to the same runner and would wait as long). Default true.
@@ -1281,7 +1281,9 @@ async function pollCall(db: Db, id: number, opts: AwaitOptions, ws: WorkspaceSer
           if (await withdrawCall(db, id, `${runners.SESSION_FALLBACK_PREFIX}${why}`, ["queued"])) return { state: "unclaimed", why };
           continue;
         }
-        const back = opts.giveBack ? await opts.giveBack(nowMs) : null;
+        // Only time in the queue counts; a helper running the call is not waiting.
+        const inQueue = queued.queuedMs + (queued.queuedSince === null ? 0 : nowMs - queued.queuedSince);
+        const back = opts.giveBack ? await opts.giveBack(nowMs, inQueue) : null;
         if (back !== null) {
           if (await withdrawCall(db, id, `given back: ${back}`, ["queued"])) {
             // The give-back stands whether or not its count toward a cool-off is stored.
@@ -1290,8 +1292,6 @@ async function pollCall(db: Db, id: number, opts: AwaitOptions, ws: WorkspaceSer
           }
           continue;
         }
-        // Only time in the queue counts; a helper running the call is not waiting.
-        const inQueue = queued.queuedMs + (queued.queuedSince === null ? 0 : nowMs - queued.queuedSince);
         if (opts.maxWaitMs !== undefined && inQueue >= opts.maxWaitMs) {
           if (await withdrawCall(db, id, "no helper took the call in time", ["queued"])) throw new WaitLimitError(CALL_WAIT_LIMIT);
           continue;

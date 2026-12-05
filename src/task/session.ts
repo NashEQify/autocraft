@@ -653,9 +653,12 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     const cut = new Map<string, string>();
     const own = run.runner?.login ?? null;
     let router: ReturnType<typeof loadPassRouter> | null = null;
+    // No runner that takes the pass has room and the review's own runner cannot take calls (passRouter): the pass is given back at
+    // once, so no call is queued for a runner that would give it back.
     const routed = async (as: TurnAs, fresh: boolean): Promise<{ login: string; as: TurnAs } | null> => {
       if (fresh || !router) router = loadPassRouter(db, task, own, await placedQueued());
       const p = (await router)(tierOfModel(as.model));
+      if (!p && own) throw new InfraError("runner", `${GIVEN_BACK} no Task Runner can take the pass now, and ${own}'s Task Runner cannot take calls`);
       return p && { login: p.login, as: p.tier === tierOfModel(as.model) ? as : { ...as, model: TIER_MODEL[p.tier] } };
     };
     return {
@@ -1378,21 +1381,22 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
     return n;
   };
   let id: number, out: CallOutcome;
-  // A turn whose runner can no longer take it goes back, so the task is bound again to a runner that can (core-route.ts). A
-  // sibling pass waits for room on its runner however long the queue is: a busy runner is a wait, not a failure.
-  const giveBack = giveBackCheck(db, login, o.task.item.repo, tier, lane);
+  // A turn whose runner can no longer take it goes back, so the task is bound again to a runner that can (core-route.ts); one
+  // whose runner refreshes its login or holds for its reserve until a known time within TURN_QUEUE_WAIT_MS of queueing waits for
+  // it instead. A sibling pass waits for room on its runner however long the queue is: a busy runner is a wait, not a failure.
+  const giveBack = giveBackCheck(db, login, o.task.item.repo, tier, lane, TURN_QUEUE_WAIT_MS);
   // A follow-up waits for its session's runner while that runner is connected, as long as a fresh call would: the fresh call is
   // bound to the same runner.
   // While the call waits for a Task Runner, or one runs it, its job may park (src/runner/park.ts): the call's end, its return to the
   // queue, or the task's stop wakes it, and the resumed run adopts the call (cutOff, or a pass's record). A queued call does not park
-  // while the bound runner may be giving it back.
+  // while the bound runner may be giving it back; it does while it waits for the known end of its runner's hold (giveBack.holding).
   const wait = (callId: number) => {
     const check = parkPoint([wakeKey.call(callId), wakeKey.task(o.task.id)]);
     return {
       log: () => {}, ...(!o.sibling && { maxWaitMs: TURN_QUEUE_WAIT_MS }), giveBack, stickyCap: false,
       ...(check && { park: async (due: number, leased?: boolean) => {
         if (leased) await check(Date.now() + PARK_LEASED_RECHECK_MS);
-        else if (!giveBack.unable()) await check(Math.min(due, Date.now() + PARK_RECHECK_MS));
+        else if (!giveBack.unable() || giveBack.holding()) await check(Math.min(due, Date.now() + PARK_RECHECK_MS));
       } }),
     };
   };

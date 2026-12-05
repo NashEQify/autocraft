@@ -22,6 +22,7 @@ import { allocation } from "../src/agents/call.ts";
 import { awaitCall, claimCall, submitCall } from "../src/remote/calls.ts";
 import { PROTOCOL_VERSION } from "../src/remote/protocol.ts";
 import { createToken } from "../src/dash/mcp/tokens.ts";
+import { parseStatus, storeStatus } from "../src/remote/helpers.ts";
 import { endJob, recoverJobs, RUNNER_STOPPED } from "../src/runner/lifecycle.ts";
 import { taskStep } from "../src/runner/core-steps.ts";
 import { claimJob, markSavedVersion } from "../src/data/jobs/index.ts";
@@ -270,6 +271,11 @@ test("a review cut off while its passes run takes back their calls, asks none ag
     end: (_t, r) => ({ end: "outcome", outcome: r.outcome, result: { summary: r.summary, findings: (r as SessionReport & { findings?: unknown[] }).findings } }) as never,
   };
   const review: KindModule = { ...base, passes: async (d, c) => await reviewPasses(d, c, base) };
+  // The review's own Task Runner is ready and claiming, so its passes go to it (passRouter).
+  await db.run(db.k.insertInto("access").values({ login: "maintainer", role: "maintainer" }));
+  const tokenId = (await createToken(db, "maintainer", "helper", { kind: "runner" })).row.id;
+  await storeStatus(db, tokenId, "maintainer", parseStatus({ readiness: "ready", slots: 4, busy: 0, harness: "claude", models: { top: "opus", mid: "sonnet", small: "haiku" }, reserve: { fiveHour: 0, weekly: 0 } }));
+  await db.run(db.k.updateTable("remote_helpers").set({ idle_claim_at: Date.now() }).where("token_id", "=", tokenId));
   const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, CLAIMED);
   const running = async (): Promise<Task> => ({ ...(await loadTask(db, task.id))!, state: "running" });
   const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maintainer", helper: null }, callId: null, workspaceId: null, claimedAt: CLAIMED });
