@@ -18,6 +18,7 @@ import { toolchainImage } from "./pods.ts";
 import { chooseTasks, claimConfigKeys, satisfies, type ChooseOptions, type Chosen, type ClaimFit, type FitTask } from "./choose.ts";
 import { knownOwners, slugOf } from "../owners.ts";
 import { checkoutsOf, NO_GATE, type GateConfig } from "../worker/ext-checkouts.ts";
+import { SOURCE_REFUSED } from "../worker/tarball.ts";
 import { gateConfig } from "./gate-settings.ts";
 import { autocraftVersion, warmMinInterval, WARM_PRODUCER_REV } from "./warm-queue.ts";
 import type { Db } from "../db/index.ts";
@@ -231,6 +232,19 @@ export async function cancelIds(db: Db, envId: string): Promise<number[]> {
 }
 
 const sourceUrl = (repo: string, head: string): string => `https://codeload.github.com/${slugOf(repo)}/tar.gz/${head}`;
+
+/** A build task's source (the commit at `headSha`, which its patch is applied on) refused for good, and what the build layer said. */
+export type SourceRefusal = { commit: string; detail: string };
+
+/**
+ * Why the build layer refused a task's source for good (its summary begins SOURCE_REFUSED: GitHub has no such commit, or its tree
+ * breaks the unpack rules), when the task ended before any step ran; null for any other end. A failed or cut-short download is
+ * no refusal. The source is the commit alone: a patch the task could not apply is reported apart.
+ */
+export function sourceRefusalOf(t: Pick<TaskRecord, "headSha" | "results" | "summary">): SourceRefusal | null {
+  if (t.results.length || !t.summary?.startsWith(SOURCE_REFUSED)) return null;
+  return { commit: t.headSha, detail: t.summary.slice(SOURCE_REFUSED.length).trim() };
+}
 
 /**
  * What an environment with `free` slots would claim now, and the tasks no environment can run (their `fail` summaries): the
