@@ -46,29 +46,49 @@ export function mergedReferences(issues: readonly { number: number; createdAt: s
 /** Issues one timeline query reads. */
 export const TIMELINE_BATCH = 25;
 
-/** The commit references in the timelines of `issues`: one aliased field per issue. */
-export const timelineQuery = (issues: readonly number[]) => `query($owner: String!, $name: String!) {
+/** Events one timeline page reads, and pages read per issue (so a timeline of more than TIMELINE_PAGES * 100 events is read in part). */
+export const TIMELINE_PAGE = 100;
+export const TIMELINE_PAGES = 50;
+
+/**
+ * The commit references in the timelines of `issues`: one aliased field per issue, the page after the cursor `after` has for it.
+ * Only the first 5 pull requests of a commit are read: they serve to recognise a commit of a pull request that is a reference
+ * already, so a commit with more of them at worst shows once more beside those references.
+ */
+export const timelineQuery = (issues: readonly number[], after: ReadonlyMap<number, string> = new Map()) => `query($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {${issues.map((n) => `
-    i${n}: issue(number: ${n}) { timelineItems(first: 100, itemTypes: [REFERENCED_EVENT]) { nodes { ... on ReferencedEvent { createdAt isCrossRepository commit { oid messageHeadline associatedPullRequests(first: 5) { nodes { number } } } } } } }`).join("")}
+    i${n}: issue(number: ${n}) { timelineItems(first: ${TIMELINE_PAGE}${after.has(n) ? `, after: ${JSON.stringify(after.get(n))}` : ""}, itemTypes: [REFERENCED_EVENT]) { pageInfo { hasNextPage endCursor } nodes { ... on ReferencedEvent { createdAt isCrossRepository commit { oid messageHeadline associatedPullRequests(first: 5) { nodes { number } } } } } } }`).join("")}
   }
 }`;
 
 /** A commit an issue's timeline shows referring to it, with the pull requests GitHub associates with the commit. */
 export type TimelineCommit = { sha: string; at: string; title: string; prs: number[] };
 
-type TimelineData = { repository?: Record<string, { timelineItems?: { nodes?: ({ createdAt?: string; isCrossRepository?: boolean; commit?: { oid?: string; messageHeadline?: string; associatedPullRequests?: { nodes?: ({ number?: number } | null)[] } } | null } | null)[] } } | null> };
+type TimelineNode = { createdAt?: string; isCrossRepository?: boolean; commit?: { oid?: string; messageHeadline?: string; associatedPullRequests?: { nodes?: ({ number?: number } | null)[] } } | null } | null;
+type TimelineData = { repository?: Record<string, { timelineItems?: { pageInfo?: { hasNextPage?: boolean; endCursor?: string | null } | null; nodes?: TimelineNode[] } } | null> };
 
-/** The same-repository commits of each issue's timeline, first reference of each commit only. */
-export function parseTimeline(data: unknown, issues: readonly number[]): Map<number, TimelineCommit[]> {
+/** The cursor of the next page of each issue's timeline that has one. */
+export function nextPages(data: unknown, issues: readonly number[]): Map<number, string> {
+  const repo = (data as TimelineData | null)?.repository ?? {};
+  const out = new Map<number, string>();
+  for (const n of issues) {
+    const page = repo[`i${n}`]?.timelineItems?.pageInfo;
+    if (page?.hasNextPage && page.endCursor) out.set(n, page.endCursor);
+  }
+  return out;
+}
+
+/** The same-repository commits of each issue's timeline page, first reference of each commit only (`seen`: commits of earlier pages). */
+export function parseTimeline(data: unknown, issues: readonly number[], seen: ReadonlyMap<number, ReadonlySet<string>> = new Map()): Map<number, TimelineCommit[]> {
   const repo = (data as TimelineData | null)?.repository ?? {};
   const out = new Map<number, TimelineCommit[]>();
   for (const n of issues) {
-    const seen = new Set<string>();
+    const known = new Set(seen.get(n) ?? []);
     const list: TimelineCommit[] = [];
     for (const e of repo[`i${n}`]?.timelineItems?.nodes ?? []) {
       const sha = e?.commit?.oid;
-      if (!e || e.isCrossRepository || !sha || !/^[0-9a-f]{40}$/.test(sha) || seen.has(sha)) continue;
-      seen.add(sha);
+      if (!e || e.isCrossRepository || !sha || !/^[0-9a-f]{40}$/.test(sha) || known.has(sha)) continue;
+      known.add(sha);
       list.push({ sha, at: e.createdAt ?? "", title: e.commit?.messageHeadline ?? "", prs: (e.commit?.associatedPullRequests?.nodes ?? []).flatMap((p) => (Number.isInteger(p?.number) ? [p!.number!] : [])) });
     }
     if (list.length) out.set(n, list);
@@ -76,12 +96,21 @@ export function parseTimeline(data: unknown, issues: readonly number[]): Map<num
   return out;
 }
 
-/** Reads the commit references of `issues` in batches of TIMELINE_BATCH. */
+/** Reads the commit references of `issues` in batches of TIMELINE_BATCH, following each timeline's pages. */
 export async function readTimelines(q: Querier, repo: string, issues: readonly number[]): Promise<Map<number, TimelineCommit[]>> {
   const out = new Map<number, TimelineCommit[]>();
   for (let i = 0; i < issues.length; i += TIMELINE_BATCH) {
-    const part = issues.slice(i, i + TIMELINE_BATCH);
-    for (const [n, list] of parseTimeline(await q.query(timelineQuery(part), { owner: ownerOf(repo), name: repo }), part)) out.set(n, list);
+    let part: readonly number[] = issues.slice(i, i + TIMELINE_BATCH);
+    let after = new Map<number, string>();
+    for (let page = 0; part.length && page < TIMELINE_PAGES; page++) {
+      const data = await q.query(timelineQuery(part, after), { owner: ownerOf(repo), name: repo });
+      for (const [n, list] of parseTimeline(data, part, new Map([...out].map(([k, v]) => [k, new Set(v.map((c) => c.sha))])))) out.set(n, [...(out.get(n) ?? []), ...list]);
+      const next = nextPages(data, part);
+      // A cursor that did not move ends that timeline, so a repeating answer cannot loop.
+      for (const [n, c] of next) if (after.get(n) === c) next.delete(n);
+      part = [...next.keys()];
+      after = next;
+    }
   }
   return out;
 }

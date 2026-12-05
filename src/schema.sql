@@ -3636,24 +3636,27 @@ CREATE TABLE IF NOT EXISTS groom_refs (
   repo TEXT NOT NULL,
   number INTEGER NOT NULL,
   ref_key TEXT NOT NULL,              -- pr:<number> | commit:<sha>
-  ref_at TEXT,                        -- when it landed: the PR's merge, or when the reference was seen
+  ref_at TEXT,                        -- a pull request's merge time; for a commit, when GitHub recorded its reference to the issue
+  title TEXT NOT NULL DEFAULT '',     -- the pull request's or the commit's title, as it was when the reference was found
   found_at TEXT NOT NULL,
   checked_at TEXT,                    -- the check that judged it; NULL: due
   verdict TEXT,                       -- done | partly | not-done
   evidence TEXT,                      -- JSON [{path, line, change}]
   missing TEXT,                       -- JSON [text], partly only
   model TEXT,
-  failures INTEGER NOT NULL DEFAULT 0, -- checks in a row without a valid answer; GROOM_MAX_FAILURES stop them until a new reference
+  failures INTEGER NOT NULL DEFAULT 0, -- checks in a row without a valid answer, or writes of a verdict that failed; GROOM_MAX_FAILURES stop them until a new reference
   acted TEXT NOT NULL DEFAULT 'none', -- none | commented | closed
   comment_url TEXT,
   PRIMARY KEY (repo, number, ref_key)
 ) WITHOUT ROWID;
 -- Per repo: when the grooming last read the timelines of its own open issues for commit references (the daily sweep), and the
--- latest merge time of a pull request into the default branch its last run saw (a later merge makes the next run due).
+-- latest merge time of a pull request into the default branch its last run saw and how many such pull requests the mirror held
+-- then (a later merge, or one the mirror syncs late with an older merge time, makes the next run due).
 CREATE TABLE IF NOT EXISTS groom_marks (
   repo TEXT PRIMARY KEY,
   swept_at TEXT,
-  merged_seen TEXT
+  merged_seen TEXT,
+  merged_count INTEGER
 ) WITHOUT ROWID;
 
 -- The issue reviews a maintainer asked for (`review` on an issue, src/issuereview): one row per review of an issue's workflow.

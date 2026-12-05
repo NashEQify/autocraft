@@ -11,7 +11,7 @@ import { GROOM_BODY_CHARS, GROOM_DIFF_CHARS, type GroomInput, type GroomInputRef
 /** A reference with what the prompt shows of it. */
 export type ShownRef = Reference & { title: string };
 
-/** The diff a reference landed, or why it could not be read (shown to the model in its place). */
+/** The diff a reference landed, or why it could not be read. */
 export type DiffOf = (repo: string, ref: Reference) => Promise<{ ok: true; text: string } | { ok: false; error: string }>;
 
 /** The diff of a merged pull request (base to head, src/task/review/diff.ts ghDiff) or of one commit. */
@@ -23,8 +23,12 @@ export function ghDiffOf(gh: GhRead, prDiff: (repo: string, n: number) => Promis
   };
 }
 
-/** The input of one check: the issue and its references, each diff cut at an equal share of GROOM_DIFF_CHARS. */
-export async function confirmInput(repo: string, issue: GroomIssue, refs: readonly ShownRef[], diffOf: DiffOf): Promise<GroomInput> {
+/**
+ * The input of one check: the issue and its references, each diff cut at an equal share of GROOM_DIFF_CHARS. `unavailable`: the
+ * references whose diff could not be read: the caller makes no call on that input.
+ */
+export async function confirmInput(repo: string, issue: GroomIssue, refs: readonly ShownRef[], diffOf: DiffOf): Promise<{ input: GroomInput; unavailable: string[] }> {
+  const unavailable: string[] = [];
   const share = Math.floor(GROOM_DIFF_CHARS / Math.max(1, refs.length));
   const references: GroomInputRef[] = [];
   for (const r of refs) {
@@ -32,16 +36,21 @@ export async function confirmInput(repo: string, issue: GroomIssue, refs: readon
     try {
       const d = await diffOf(repo, r);
       diff = d.ok ? (d.text.length > share ? `${d.text.slice(0, share)}\n[diff cut]` : d.text) : `[diff unavailable: ${d.error}]`;
+      if (!d.ok) unavailable.push(r.pr !== undefined ? `#${r.pr}` : r.sha!.slice(0, 12));
     } catch (e) {
+      unavailable.push(r.pr !== undefined ? `#${r.pr}` : r.sha!.slice(0, 12));
       diff = `[diff unavailable: ${String((e as Error).message ?? e).slice(0, 300)}]`;
     }
     references.push({ ref: r.pr !== undefined ? `#${r.pr}` : r.sha!, kind: r.pr !== undefined ? "pull request" : "commit", title: r.title, landed: r.at, diff });
   }
   const body = withoutBotBlocks(issue.body);
   return {
-    ref: `${repo}#${issue.number}`,
-    issue: { title: issue.title, body: body.length > GROOM_BODY_CHARS ? `${body.slice(0, GROOM_BODY_CHARS)}\n[cut]` : body, opened: issue.createdAt },
-    references,
+    input: {
+      ref: `${repo}#${issue.number}`,
+      issue: { title: issue.title, body: body.length > GROOM_BODY_CHARS ? `${body.slice(0, GROOM_BODY_CHARS)}\n[cut]` : body, opened: issue.createdAt },
+      references,
+    },
+    unavailable,
   };
 }
 

@@ -1,6 +1,6 @@
 // The grooming of AutoCraft's own open issues (src/groom): the mirror rows it reads (open issues, merged pull requests) and its
 // own tables, groom_refs (one row per issue and reference that landed on the default branch) and
-// groom_sweeps (when a repo's timelines were last read).
+// groom_marks (per repo: when its timelines were last read, and the merges its last run saw).
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
@@ -11,7 +11,7 @@ export type GroomEvidence = { path: string; line: number; change: string };
 
 /** One reference of an issue as stored. */
 export type GroomRef = {
-  repo: string; number: number; key: string; refAt: string | null; foundAt: string;
+  repo: string; number: number; key: string; refAt: string | null; title: string; foundAt: string;
   checkedAt: string | null; verdict: GroomVerdictName | null; evidence: GroomEvidence[]; missing: string[]; model: string | null;
   failures: number; acted: GroomActed; commentUrl: string | null;
 };
@@ -20,6 +20,9 @@ export type GroomRef = {
 export type GroomIssue = { number: number; author: string | null; createdAt: string | null; title: string; body: string };
 /** A pull request merged into the repo's default branch, with what it names. */
 export type MergedPr = { number: number; mergedAt: string; title: string | null; closingIssues: string | null; textRefs: string | null; body: string | null };
+
+/** The states of an item_state row that make the grooming leave the issue to the item core. */
+const HELD_STATES = ["working", "waiting", "asking", "parked"];
 
 const parse = <T,>(s: string | null, dflt: T): T => { try { return s === null ? dflt : JSON.parse(s) as T; } catch { return dflt; } };
 
@@ -31,7 +34,7 @@ export async function loadGroomIssues(db: Db, repo: string): Promise<{ issues: G
   const q = queryDb(db);
   const [rows, held] = await db.together(() => Promise.all([
     q.all(q.k.selectFrom("items").select(["number", "author", "created_at", "title", "body"]).where("repo", "=", repo).where("kind", "=", "issue").where("state", "=", "OPEN")),
-    q.all(q.k.selectFrom("item_state").select("number").where("repo", "=", repo).where("kind", "=", "issue").where(kx.inList(db, "state", ["working", "waiting", "asking", "parked"]))),
+    q.all(q.k.selectFrom("item_state").select("number").where("repo", "=", repo).where("kind", "=", "issue").where(kx.inList(db, "state", HELD_STATES))),
   ]));
   return {
     issues: rows.map((r) => ({ number: Number(r.number), author: r.author, createdAt: r.created_at, title: r.title ?? "", body: r.body ?? "" })),
@@ -48,12 +51,18 @@ export async function loadMergedPrs(db: Db, repo: string, branch: string, since:
   return rows.flatMap((r) => (r.merged_at ? [{ number: Number(r.number), mergedAt: r.merged_at, title: r.title, closingIssues: r.closing_issues, textRefs: r.text_refs, body: r.body ?? null }] : []));
 }
 
-/** The latest merge time of a pull request into `branch`, or null. */
-export async function loadLatestMerge(db: Db, repo: string, branch: string): Promise<string | null> {
+/** Whether the item core is working on the issue or a person parked it now (see loadGroomIssues). */
+export async function isGroomHeld(db: Db, repo: string, number: number): Promise<boolean> {
   const q = queryDb(db);
-  const r = await q.get(q.k.selectFrom("items").select((eb) => eb.fn.max("merged_at").as("at"))
+  return !!await q.get(q.k.selectFrom("item_state").select("number").where("repo", "=", repo).where("number", "=", number).where("kind", "=", "issue").where(kx.inList(db, "state", HELD_STATES)).limit(1));
+}
+
+/** The pull requests merged into `branch`: the latest merge time (null: none) and how many there are. */
+export async function loadMergeState(db: Db, repo: string, branch: string): Promise<{ latest: string | null; count: number }> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("items").select((eb) => [eb.fn.max("merged_at").as("at"), eb.fn.countAll().as("n")])
     .where("repo", "=", repo).where("kind", "=", "pr").where("state", "=", "MERGED").where("base_ref", "=", branch));
-  return (r?.at as string | null | undefined) ?? null;
+  return { latest: (r?.at as string | null | undefined) ?? null, count: Number(r?.n ?? 0) };
 }
 
 /**
@@ -77,11 +86,11 @@ export async function loadDefaultBranch(db: Db, repo: string): Promise<string | 
 }
 
 type Raw = {
-  repo: string; number: number | string; ref_key: string; ref_at: string | null; found_at: string; checked_at: string | null; verdict: string | null;
+  repo: string; number: number | string; ref_key: string; ref_at: string | null; title: string | null; found_at: string; checked_at: string | null; verdict: string | null;
   evidence: string | null; missing: string | null; model: string | null; failures: number | string; acted: string; comment_url: string | null;
 };
 const refOf = (r: Raw): GroomRef => ({
-  repo: r.repo, number: Number(r.number), key: r.ref_key, refAt: r.ref_at, foundAt: r.found_at, checkedAt: r.checked_at,
+  repo: r.repo, number: Number(r.number), key: r.ref_key, refAt: r.ref_at, title: r.title ?? "", foundAt: r.found_at, checkedAt: r.checked_at,
   verdict: r.verdict as GroomVerdictName | null, evidence: parse<GroomEvidence[]>(r.evidence, []), missing: parse<string[]>(r.missing, []), model: r.model,
   failures: Number(r.failures ?? 0), acted: (r.acted || "none") as GroomActed, commentUrl: r.comment_url,
 });
@@ -100,12 +109,12 @@ export async function loadGroomRefs(db: Db, repo: string, numbers?: readonly num
 }
 
 /** Stores new references (due for a check); a reference already stored for the issue is left as it is. */
-export async function addGroomRefs(db: Db, rows: readonly { repo: string; number: number; key: string; refAt: string | null; foundAt: string }[]): Promise<void> {
+export async function addGroomRefs(db: Db, rows: readonly { repo: string; number: number; key: string; refAt: string | null; title: string; foundAt: string }[]): Promise<void> {
   if (!rows.length) return;
   const q = queryDb(db);
   await db.write(async () => {
     for (const part of kx.batches(rows)) {
-      await q.run(q.k.insertInto("main.groom_refs").values(part.map((r) => ({ repo: r.repo, number: r.number, ref_key: r.key, ref_at: r.refAt, found_at: r.foundAt })))
+      await q.run(q.k.insertInto("main.groom_refs").values(part.map((r) => ({ repo: r.repo, number: r.number, ref_key: r.key, ref_at: r.refAt, title: r.title, found_at: r.foundAt })))
         .onConflict((oc) => oc.columns(["repo", "number", "ref_key"]).doNothing()));
     }
   });
@@ -136,41 +145,53 @@ export async function saveGroomActed(db: Db, repo: string, number: number, keys:
     .where("repo", "=", repo).where("number", "=", number).where(kx.inList(db, "ref_key", keys))));
 }
 
-/** Per repo: when its timelines were last read (null: never) and the latest merge into its default branch its last run saw. */
-export type GroomMark = { sweptAt: string | null; mergedSeen: string | null };
+/** Per repo: when its timelines were last read (null: never), and the latest merge into its default branch and the number of merges its last run saw. */
+export type GroomMark = { sweptAt: string | null; mergedSeen: string | null; mergedCount: number | null };
 
 /** The marks of every repo that has them, by repo. */
 export async function loadGroomMarks(db: Db): Promise<Map<string, GroomMark>> {
   const q = queryDb(db);
-  return new Map((await q.all(q.k.selectFrom("groom_marks").select(["repo", "swept_at", "merged_seen"]))).map((r) => [r.repo, { sweptAt: r.swept_at, mergedSeen: r.merged_seen }]));
+  return new Map((await q.all(q.k.selectFrom("groom_marks").select(["repo", "swept_at", "merged_seen", "merged_count"]))).map((r) => [r.repo, { sweptAt: r.swept_at, mergedSeen: r.merged_seen, mergedCount: r.merged_count === null ? null : Number(r.merged_count) }]));
 }
 
 /** Moves the repo's marks: a field left out keeps its value. */
 export async function saveGroomMark(db: Db, repo: string, m: Partial<GroomMark>): Promise<void> {
   const q = queryDb(db);
-  const set = { ...(m.sweptAt !== undefined && { swept_at: m.sweptAt }), ...(m.mergedSeen !== undefined && { merged_seen: m.mergedSeen }) };
+  const set = { ...(m.sweptAt !== undefined && { swept_at: m.sweptAt }), ...(m.mergedSeen !== undefined && { merged_seen: m.mergedSeen }), ...(m.mergedCount !== undefined && { merged_count: m.mergedCount }) };
   if (!Object.keys(set).length) return;
   await db.write(() => q.run(q.k.insertInto("main.groom_marks").values({ repo, ...set }).onConflict((oc) => oc.column("repo").doUpdateSet(set))));
 }
 
 /**
- * Repos among `repos` with a pull request merged into their default branch after their mark's `merged_seen` (any, without a
- * mark): the merges a grooming run has not seen yet.
+ * Repos among `repos` with merges their mark does not cover: a pull request merged into their default branch after their mark's
+ * `merged_seen`, or a different number of such pull requests than the mark's `merged_count` (a merge the mirror synced late, with a
+ * merge time older than `merged_seen`, changes the count). Without a mark, any merge.
  */
 export async function loadReposWithNewMerges(db: Db, repos: readonly string[], marks: ReadonlyMap<string, GroomMark>): Promise<Set<string>> {
   const q = queryDb(db);
   const out = new Set<string>();
   for (const repo of repos) {
-    const seen = marks.get(repo)?.mergedSeen ?? "";
-    const r = await q.get(q.k.selectFrom("items as i").innerJoin("repos as r", "r.name", "i.repo").select("i.number")
-      .where("i.repo", "=", repo).where("i.kind", "=", "pr").where("i.state", "=", "MERGED").whereRef("i.base_ref", "=", "r.default_branch").where("i.merged_at", ">", seen).limit(1));
-    if (r) out.add(repo);
+    const mark = marks.get(repo);
+    const r = await q.get(q.k.selectFrom("items as i").innerJoin("repos as r", "r.name", "i.repo").select((eb) => [eb.fn.max("i.merged_at").as("at"), eb.fn.countAll().as("n")])
+      .where("i.repo", "=", repo).where("i.kind", "=", "pr").where("i.state", "=", "MERGED").whereRef("i.base_ref", "=", "r.default_branch"));
+    const n = Number(r?.n ?? 0);
+    if (n !== (mark?.mergedCount ?? 0) || ((r?.at as string | null | undefined) ?? "") > (mark?.mergedSeen ?? "")) out.add(repo);
   }
   return out;
 }
 
-/** Repos with a stored reference not checked yet whose failures are below `maxFailures`. */
+/**
+ * Repos with a stored reference not checked yet whose failures are below `maxFailures`, leaving out references of issues the item
+ * core holds (see loadGroomIssues): the grooming does not check those, so they must not keep the repo due.
+ */
 export async function loadReposWithDueRefs(db: Db, maxFailures: number): Promise<Set<string>> {
   const q = queryDb(db);
-  return new Set((await q.all(q.k.selectFrom("groom_refs").select("repo").distinct().where("checked_at", "is", null).where("failures", "<", maxFailures))).map((r) => r.repo));
+  const due = await q.all(q.k.selectFrom("groom_refs").select(["repo", "number"]).distinct().where("checked_at", "is", null).where("failures", "<", maxFailures));
+  if (!due.length) return new Set();
+  const repos = [...new Set(due.map((r) => r.repo))];
+  const held = new Set<string>();
+  for (const part of kx.chunks(repos)) {
+    for (const r of await q.all(q.k.selectFrom("item_state").select(["repo", "number"]).where("kind", "=", "issue").where(kx.inList(db, "repo", part)).where(kx.inList(db, "state", HELD_STATES)))) held.add(`${r.repo}\n${Number(r.number)}`);
+  }
+  return new Set(due.filter((r) => !held.has(`${r.repo}\n${Number(r.number)}`)).map((r) => r.repo));
 }

@@ -6,10 +6,13 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { writeSetting } from "../src/data/control/index.ts";
+import { loadGroomMarks, loadGroomRefs, loadReposWithDueRefs, loadReposWithNewMerges, saveGroomMark } from "../src/data/groom/index.ts";
 import type { Exec } from "../src/github/git.ts";
-import type { GhRead } from "../src/groom/candidates.ts";
+import { BOT_FILED_MARK } from "../src/discord/limits.ts";
+import { readTimelines, type GhRead } from "../src/groom/candidates.ts";
 import { runGroom, type GroomDeps } from "../src/groom/index.ts";
 import type { GroomInput, GroomReply } from "../src/groom/prompt.ts";
+import { GROOM_MAX_FAILURES } from "../src/groom/schedule.ts";
 import type { Querier } from "../src/mirror.ts";
 import { OPERATOR, T0, T1, tmpdir, world, type World } from "./world-db.ts";
 
@@ -170,4 +173,154 @@ test("on the sweep, a timeline commit the default branch contains is a reference
   assert.deepEqual(compared.sort(), [SHA_ON, SHA_OFF].sort());
   assert.deepEqual(f.asked.map((i) => [i.ref, i.references.map((r) => r.ref)]), [["app#5", [SHA_ON]]]);
   assert.deepEqual(w.gh.writesOf("close").map((x) => x.number), [5]);
+});
+
+test("an issue the app filed for a Discord reporter is never a candidate", async () => {
+  const w = await setup();
+  await issue(w, 5);
+  await w.db.prepare("UPDATE items SET body = body || ? WHERE repo = 'app' AND number = 5").run(`\n\nReported on Discord by \`@mira\`. ${BOT_FILED_MARK}`);
+  await pr(w, 20, { state: "MERGED", closes: [5] });
+  const f = fake(w, () => DONE);
+
+  const s = await run(w, f);
+  assert.equal(s.issues, 0);
+  assert.deepEqual(f.asked, []);
+  assert.deepEqual(w.gh.writes, []);
+});
+
+test("a sweep is recorded for a repo with no issue of its own, and when the timelines were read", async () => {
+  const w = await setup();
+  await issue(w, 5, { author: "someone" });
+  const f = fake(w, () => DONE);
+  const s = await run(w, f, true);
+  assert.ok(s.swept);
+  assert.equal((await loadGroomMarks(w.db)).get("app")?.sweptAt, NOW.toISOString());
+});
+
+test("a failed confirm call counts against its issue only; the other issues are still checked", async () => {
+  const w = await setup();
+  await issue(w, 5);
+  await issue(w, 6);
+  await pr(w, 20, { state: "MERGED", closes: [5, 6] });
+  const f = fake(w, () => DONE);
+  const ok = f.deps.confirm!;
+  f.deps.confirm = async (input) => { if (input.ref === "app#5") throw new Error("boom"); return ok(input); };
+
+  const s = await run(w, f);
+  assert.equal(s.noAnswer, 1);
+  assert.deepEqual(w.gh.writesOf("close").map((x) => x.number), [6]);
+  assert.deepEqual((await loadGroomRefs(w.db, "app", [5])).map((r) => [r.failures, r.checkedAt]), [[1, null]]);
+});
+
+test("a reference whose diff cannot be read is not judged; the check is made again", async () => {
+  const w = await setup();
+  await issue(w, 5);
+  await pr(w, 20, { state: "MERGED", closes: [5] });
+  const f = fake(w, () => DONE);
+  let up = false;
+  f.deps.diffOf = async () => (up ? { ok: true, text: "diff --git a/src/table.rs b/src/table.rs\n" } : { ok: false, error: "HTTP 502" });
+
+  await run(w, f);
+  assert.equal(f.asked.length, 0);
+  assert.deepEqual((await loadGroomRefs(w.db, "app", [5])).map((r) => r.checkedAt), [null]);
+  up = true;
+  await run(w, f);
+  assert.deepEqual(f.asked.map((i) => i.ref), ["app#5"]);
+  assert.deepEqual(w.gh.writesOf("close").map((x) => x.number), [5]);
+});
+
+test("a comment whose record was lost is not posted again", async () => {
+  const w = await setup();
+  await issue(w, 5);
+  await pr(w, 20, { state: "MERGED", body: "Part of #5" });
+  const f = fake(w, () => ({ verdict: "partly", evidence: DONE.evidence, missing: ["A test"] }));
+  await run(w, f);
+  assert.equal(f.comments.length, 1);
+
+  await w.db.prepare("UPDATE groom_refs SET acted = 'none', comment_url = NULL").run();
+  await run(w, f);
+  assert.equal(f.comments.length, 1, "the write layer knows the comment");
+  assert.deepEqual((await loadGroomRefs(w.db, "app", [5])).map((r) => r.acted), ["commented"]);
+});
+
+test("a comment GitHub keeps refusing is tried a few times, then left until a new reference", async () => {
+  const w = await setup();
+  await issue(w, 5);
+  await pr(w, 20, { state: "MERGED", closes: [5] });
+  const f = fake(w, () => DONE);
+  let tries = 0;
+  f.deps.exec = async () => { tries++; return { code: 1, stdout: "", stderr: "issue is locked" }; };
+
+  for (let i = 0; i < GROOM_MAX_FAILURES + 3; i++) await run(w, f);
+  assert.equal(tries, GROOM_MAX_FAILURES);
+  assert.deepEqual(w.gh.writesOf("close"), []);
+});
+
+test("an issue the item core took up while the check ran is not commented or closed", async () => {
+  const w = await setup();
+  await issue(w, 5);
+  await pr(w, 20, { state: "MERGED", closes: [5] });
+  const f = fake(w, () => DONE);
+  const ok = f.deps.confirm!;
+  f.deps.confirm = async (input) => {
+    await w.db.prepare("INSERT INTO item_state (repo, number, kind, state, goal, started_by, started_at, started_via, updated_at) VALUES ('app', 5, 'issue', 'working', 'implement', 'op', ?, 'test', ?)").run(T0, T0);
+    return ok(input);
+  };
+
+  await run(w, f);
+  assert.deepEqual(f.comments, []);
+  assert.deepEqual(w.gh.writes, []);
+});
+
+test("a due reference of an issue the item core holds does not make the repo due", async () => {
+  const w = await setup();
+  await issue(w, 5);
+  await pr(w, 20, { state: "MERGED", closes: [5] });
+  await w.db.prepare("INSERT INTO groom_refs (repo, number, ref_key, found_at) VALUES ('app', 5, 'pr:20', ?)").run(T0);
+  assert.deepEqual([...await loadReposWithDueRefs(w.db, GROOM_MAX_FAILURES)], ["app"]);
+  await w.db.prepare("INSERT INTO item_state (repo, number, kind, state, goal, started_by, started_at, started_via, updated_at) VALUES ('app', 5, 'issue', 'working', 'implement', 'op', ?, 'test', ?)").run(T0, T0);
+  assert.deepEqual([...await loadReposWithDueRefs(w.db, GROOM_MAX_FAILURES)], []);
+});
+
+test("a merge the mirror syncs late, older than the last one seen, makes the repo due", async () => {
+  const w = await setup();
+  await pr(w, 20, { state: "MERGED", mergedAt: "2026-01-05T00:00:00Z" });
+  await saveGroomMark(w.db, "app", { mergedSeen: "2026-01-05T00:00:00Z", mergedCount: 1 });
+  const due = async () => [...await loadReposWithNewMerges(w.db, ["app"], await loadGroomMarks(w.db))];
+  assert.deepEqual(await due(), []);
+  await pr(w, 21, { state: "MERGED", mergedAt: "2026-01-02T00:00:00Z" });
+  assert.deepEqual(await due(), ["app"]);
+});
+
+test("the timeline of an issue is read page by page", async () => {
+  const sha = (n: number) => n.toString(16).padStart(40, "0");
+  const node = (n: number) => ({ createdAt: T1, isCrossRepository: false, commit: { oid: sha(n), messageHeadline: `c${n}`, associatedPullRequests: { nodes: [] } } });
+  const afters: (string | null)[] = [];
+  const querier: Querier = {
+    spent: 0, remaining: 5000,
+    query: async (q) => {
+      const after = /after: "([^"]+)"/.exec(q)?.[1] ?? null;
+      afters.push(after);
+      return { repository: { i5: after ? { timelineItems: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [node(2), node(1)] } } : { timelineItems: { pageInfo: { hasNextPage: true, endCursor: "CUR1" }, nodes: [node(1)] } } } };
+    },
+  };
+  const got = await readTimelines(querier, "app", [5]);
+  assert.deepEqual(afters, [null, "CUR1"]);
+  assert.deepEqual(got.get(5)!.map((c) => c.sha), [sha(1), sha(2)], "a commit on two pages counts once");
+});
+
+test("a commit found on an earlier sweep keeps its title when a new reference asks again", async () => {
+  const w = await setup();
+  await issue(w, 5);
+  const node = { createdAt: T1, isCrossRepository: false, commit: { oid: SHA_ON, messageHeadline: "Return None on empty", associatedPullRequests: { nodes: [] } } };
+  const querier: Querier = {
+    spent: 0, remaining: 5000,
+    query: async (q, v) => (q.includes("timelineItems") ? { repository: { i5: { timelineItems: { nodes: [node] } } } } : w.gh.querier.query(q, v)),
+  };
+  const gh: GhRead = async () => ({ code: 0, out: "behind\n", err: "" });
+  const f = fake(w, () => ({ verdict: "partly", evidence: DONE.evidence, missing: ["A test"] }), { querier, gh });
+  await run(w, f, true);
+  await pr(w, 22, { state: "MERGED", closes: [5], mergedAt: "2026-01-03T00:00:00Z" });
+  await run(w, f);
+  assert.deepEqual(f.asked[1]!.references.map((r) => r.title).sort(), ["PR 22", "Return None on empty"]);
 });

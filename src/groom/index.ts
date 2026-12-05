@@ -8,7 +8,7 @@
 //   3. Act (src/groom/act.ts): done closes the issue as completed with a comment naming the references; partly comments what is
 //      missing, once per new reference; not done writes nothing.
 // Writes go through src/github/write.ts under a repo grant for comments: the repo's switch and the global switch hold for the
-// pipeline's own runs. Issues people opened are never candidates.
+// pipeline's own runs. Issues people opened are never candidates, nor are those the GitHub App filed for a Discord reporter.
 // The command line is src/groom/cli.ts.
 import { createHash } from "node:crypto";
 import { isHalt, poolRoom } from "../agents/call.ts";
@@ -16,9 +16,10 @@ import { runModelStep } from "../agents/step.ts";
 import { GROOM_CONFIRM } from "../agents/steps.ts";
 import { pool } from "../classify/run.ts";
 import {
-  addGroomFailure, addGroomRefs, loadDefaultBranch, loadGroomIssues, loadGroomRefs, loadLatestMerge, loadMergedPrs,
+  addGroomFailure, addGroomRefs, loadDefaultBranch, loadGroomIssues, loadGroomRefs, loadMergedPrs, loadMergeState,
   saveGroomCheck, saveGroomMark, settleGoneRefs, type GroomIssue, type GroomRef,
 } from "../data/groom/index.ts";
+import { BOT_FILED_MARK } from "../discord/limits.ts";
 import type { Db } from "../db/index.ts";
 import type { Exec } from "../github/git.ts";
 import { guardRepo, type By, type GuardedRepo } from "../github/guard.ts";
@@ -31,7 +32,7 @@ import { actOnVerdict, GROOM_ACTOR, refName, type ActCtx } from "./act.ts";
 import { commitKey, mergedReferences, onDefaultBranch, readTimelines, type GhRead, type Reference } from "./candidates.ts";
 import { confirmInput, evidenceHolds, type DiffOf, type ShownRef } from "./confirm.ts";
 import type { GroomInput, GroomReply } from "./prompt.ts";
-import { GROOM_MAX_FAILURES } from "./schedule.ts";
+import { GROOM_MAX_CHECKS, GROOM_MAX_FAILURES } from "./schedule.ts";
 
 const PROMPT = CLAUDE_PROMPTS["groom.confirm"];
 
@@ -105,8 +106,9 @@ export async function runGroom(db: Db, p: GroomParams, log: (l: string) => void 
 
   // 1. Candidates.
   const isOwn = await ownLoginTest(db, repo);
-  const [{ issues, held }, latest] = await Promise.all([loadGroomIssues(db, repo), loadLatestMerge(db, repo, branch)]);
-  const own = issues.filter((i) => isOwn(i.author) && !held.has(i.number));
+  const [{ issues, held }, merges] = await Promise.all([loadGroomIssues(db, repo), loadMergeState(db, repo, branch)]);
+  // An issue the GitHub App filed for a Discord reporter ("Submit for me") is the reporter's, though its author is an own login.
+  const own = issues.filter((i) => isOwn(i.author) && !held.has(i.number) && !i.body.includes(BOT_FILED_MARK));
   const ownBy = new Map(own.map((i) => [i.number, i]));
   s.issues = own.length;
   const since = own.reduce((m, i) => (i.createdAt && i.createdAt < m ? i.createdAt : m), nowIso);
@@ -115,7 +117,9 @@ export async function runGroom(db: Db, p: GroomParams, log: (l: string) => void 
   const found = mergedReferences(own, prs);
   const stored = await loadGroomRefs(db, repo);
   const storedKeys = new Set(stored.map((r) => `${r.number}\n${r.key}`));
-  if (p.sweep && own.length) {
+  // A sweep with no own issue has no timeline to read and is done; one whose timelines could not be read runs again next time.
+  if (p.sweep && !own.length) s.swept = true;
+  else if (p.sweep) {
     try {
       const timelines = await readTimelines(d.querier, repo, own.map((i) => i.number));
       for (const [n, commits] of timelines) {
@@ -135,12 +139,12 @@ export async function runGroom(db: Db, p: GroomParams, log: (l: string) => void 
       log(`groom ${repo}: timelines not read: ${oneLine(e)}; the sweep runs again next time`);
     }
   }
-  const fresh = [...found].flatMap(([number, refs]) => refs.filter((r) => !storedKeys.has(`${number}\n${r.key}`)).map((r) => ({ repo, number, key: r.key, refAt: r.at, foundAt: nowIso })));
+  const fresh = [...found].flatMap(([number, refs]) => refs.filter((r) => !storedKeys.has(`${number}\n${r.key}`)).map((r) => ({ repo, number, key: r.key, refAt: r.at, title: titles.get(r.key) ?? "", foundAt: nowIso })));
   s.newRefs = fresh.length;
   if (p.dryRun) return dryRunLines(s, own, found, stored, fresh, log);
 
   await addGroomRefs(db, fresh);
-  await saveGroomMark(db, repo, { mergedSeen: latest ?? "", ...(s.swept && { sweptAt: nowIso }) });
+  await saveGroomMark(db, repo, { mergedSeen: merges.latest ?? "", mergedCount: merges.count, ...(s.swept && { sweptAt: nowIso }) });
   // Due references of issues that are no longer open are settled, so a reopened issue is not judged again on them.
   const openNumbers = new Set(issues.map((i) => i.number));
   await settleGoneRefs(db, repo, [...new Set(stored.filter((r) => r.checkedAt === null && !openNumbers.has(r.number)).map((r) => r.number))], nowIso);
@@ -150,7 +154,7 @@ export async function runGroom(db: Db, p: GroomParams, log: (l: string) => void 
   for (const r of rows) (byIssue.get(r.number) ?? byIssue.set(r.number, []).get(r.number)!).push(r);
   s.candidates = byIssue.size;
   const x: ActCtx = { db, w: { db, login: GROOM_ACTOR }, g: g!, q: d.querier, exec: d.exec, repo, branch, log };
-  const refOf = (r: GroomRef): ShownRef => ({ key: r.key, at: r.refAt, title: titles.get(r.key) ?? "", ...(r.key.startsWith("pr:") ? { pr: Number(r.key.slice(3)) } : { sha: r.key.slice("commit:".length) }) });
+  const refOf = (r: GroomRef): ShownRef => ({ key: r.key, at: r.refAt, title: titles.get(r.key) || r.title, ...(r.key.startsWith("pr:") ? { pr: Number(r.key.slice(3)) } : { sha: r.key.slice("commit:".length) }) });
 
   // A verdict an earlier run could not write in full (a failed write, a stop between comment and close) is written first.
   for (const [n, list] of byIssue) {
@@ -160,7 +164,10 @@ export async function runGroom(db: Db, p: GroomParams, log: (l: string) => void 
   }
 
   // 2. Confirm, then 3. act, one issue at a time per Task Runner slot.
-  const todo = [...byIssue].filter(([, list]) => list.some(due)).map(([n, list]) => ({ issue: ownBy.get(n)!, list }));
+  const dueAll = [...byIssue].filter(([, list]) => list.some(due)).map(([n, list]) => ({ issue: ownBy.get(n)!, list }));
+  // At most GROOM_MAX_CHECKS checks per run, which is what the job's deadline allows for (src/runner/deadlines.ts); the rest stay due.
+  const todo = dueAll.slice(0, GROOM_MAX_CHECKS);
+  s.waiting += dueAll.length - todo.length;
   if (todo.length) {
     const dir = await d.checkout(db, repo).catch((e: unknown) => { log(`groom ${repo}: checkout failed: ${oneLine(e)}`); return null; });
     if (!dir) {
@@ -172,7 +179,14 @@ export async function runGroom(db: Db, p: GroomParams, log: (l: string) => void 
         if (await p.stopping?.()) { s.waiting++; return; }
         const keys = list.filter(due).map((r) => r.key);
         const got = await confirmOne(db, d, dir, runId, repo, issue, list.map(refOf), log);
-        if (got === "halt") { s.waiting++; return; }
+        if (got === "halt" || got === "lost") { s.waiting++; return; }
+        if (got === "unread") {
+          // A diff that could not be read is no ground for a verdict that is kept; the check is made again (a count, so a diff that never reads stops).
+          s.waiting++;
+          await addGroomFailure(db, repo, issue.number, keys);
+          await jobItem(db, repo, issue.number, "groom: a diff could not be read; checked again on the next run", log);
+          return;
+        }
         p.onHandled?.(++handled);
         s.checked++;
         if (!got) {
@@ -202,9 +216,18 @@ function count(s: GroomSummary, r: Awaited<ReturnType<typeof actOnVerdict>>): vo
   else if (r === "failed") s.failed++;
 }
 
-/** One confirm call: the reply when it is valid and its evidence holds, null when not, "halt" when no Task Runner took it or the job stops. */
-async function confirmOne(db: Db, d: GroomDeps, dir: string, runId: string, repo: string, issue: GroomIssue, refs: ShownRef[], log: (l: string) => void): Promise<{ value: GroomReply; model: string } | null | "halt"> {
-  const input = { ...await confirmInput(repo, issue, refs, d.diffOf), repo_dir: REPO_PATH };
+/**
+ * One confirm call: the reply when it is valid and its evidence holds; null when not, or when the call failed (the issue counts the
+ * failure, the others go on); "halt" when no Task Runner took it or the job stops; "lost" when the call was lost in transit (the
+ * model never judged, so it is not counted); "unread" when a diff the call needs could not be read (no call is made).
+ */
+async function confirmOne(db: Db, d: GroomDeps, dir: string, runId: string, repo: string, issue: GroomIssue, refs: ShownRef[], log: (l: string) => void): Promise<{ value: GroomReply; model: string } | null | "halt" | "lost" | "unread"> {
+  const shown = await confirmInput(repo, issue, refs, d.diffOf);
+  if (shown.unavailable.length) {
+    log(`  #${issue.number}: no diff of ${shown.unavailable.join(", ")}; it waits for the next run`);
+    return "unread";
+  }
+  const input = { ...shown.input, repo_dir: REPO_PATH };
   try {
     if (d.confirm) {
       const r = await d.confirm(input);
@@ -214,11 +237,18 @@ async function confirmOne(db: Db, d: GroomDeps, dir: string, runId: string, repo
       model: PROMPT.models[0]!, checkout: dir, ctx: { holds: (reply) => evidenceHolds(dir, reply) },
       usage: { run: runId, agent: `groom-${createHash("sha1").update(`${repo}#${issue.number}`).digest("hex").slice(0, 10)}`, stage: "groom", items: (ok) => (ok ? 1 : 0) },
     });
+    if (!r.ok && r.lost) {
+      log(`  #${issue.number}: the check call was lost; it waits for the next run`);
+      return "lost";
+    }
     return r.ok ? { value: r.value, model: r.model || PROMPT.models[0]! } : null;
   } catch (e) {
-    if (!isHalt(e)) throw e;
-    log(`  #${issue.number}: no Task Runner took the check; it waits for the next run`);
-    return "halt";
+    if (isHalt(e)) {
+      log(`  #${issue.number}: no Task Runner took the check; it waits for the next run`);
+      return "halt";
+    }
+    log(`  #${issue.number}: the check failed: ${oneLine(e)}`);
+    return null;
   }
 }
 

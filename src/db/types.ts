@@ -1213,6 +1213,7 @@ export interface GroomMarks {
   repo: string;
   swept_at: string | null;
   merged_seen: string | null;
+  merged_count: number | null;
 }
 
 export interface GroomRefs {
@@ -1220,6 +1221,7 @@ export interface GroomRefs {
   number: number;
   ref_key: string;
   ref_at: string | null;
+  title: Generated<string>;
   found_at: string;
   checked_at: string | null;
   verdict: string | null;
@@ -4111,8 +4113,8 @@ export const COLUMNS = {
   github_commands: ["comment_id", "repo", "number", "pr", "command", "weight", "login", "github_id", "created_at", "requested_at", "state", "result", "done_at", "tried_at", "retries", "allowed", "reply", "ref_repo", "ref_number", "ref_branch", "parsed", "model"],
   github_link_nudges: ["login", "at"],
   github_setup_links: ["id", "org", "created_by", "hash", "created_at", "expires_at", "revoked_at", "used_at", "used_by", "installation_id"],
-  groom_marks: ["repo", "swept_at", "merged_seen"],
-  groom_refs: ["repo", "number", "ref_key", "ref_at", "found_at", "checked_at", "verdict", "evidence", "missing", "model", "failures", "acted", "comment_url"],
+  groom_marks: ["repo", "swept_at", "merged_seen", "merged_count"],
+  groom_refs: ["repo", "number", "ref_key", "ref_at", "title", "found_at", "checked_at", "verdict", "evidence", "missing", "model", "failures", "acted", "comment_url"],
   held_followups: ["id", "card_id", "choice_id", "decision_id", "answer_seq", "preapproval_id", "repo", "number", "issue_repo", "title", "body", "by", "at", "state", "issue_number", "url", "reason", "attempts", "updated_at", "workflow_id", "approved_at"],
   implementation_rounds: ["id", "implementation_id", "kind", "call_id", "result", "at"],
   implementations: ["id", "repo", "number", "queued_by", "state", "attempt", "text_hash", "base_sha", "workspace_id", "plan_json", "plan_md", "plan_call_id", "session_call_id", "report_json", "diff_hash", "diff_stat", "branch", "pr_number", "pr_url", "decision_id", "reason", "created_at", "updated_at"],

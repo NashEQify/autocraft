@@ -95,7 +95,7 @@ const BUILT: Record<string, string[]> = {
   "labels/github.ts": [repoLabelsQuery(), nodeIdsQuery([1, 2])],
   "github/write.ts": [addLabelsMutation(3)],
   "dupes/compare.ts": [liveQuery([1, 2])],
-  "groom/candidates.ts": [timelineQuery([1, 2])],
+  "groom/candidates.ts": [timelineQuery([1, 2]), timelineQuery([1, 2], new Map([[2, "Y3Vyc29yOjEwMA"]]))],
   "author-ids.ts": [authorIdsQuery(1), authorIdsQuery(3)],
   "github/aliased.ts": [
     aliasedQuery([visibilityField("a/b"), visibilityField("c/d")]).query, aliasedQuery([lockField("a", "b", "0123abcd"), lockField("a", "c", "4567ef01")]).query,

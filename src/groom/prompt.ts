@@ -32,7 +32,7 @@ export type GroomInput = {
 /** The reply as kept. not-done carries no evidence and no missing points. */
 export type GroomReply = { verdict: GroomVerdictName; evidence: GroomEvidence[]; missing: string[] };
 
-export const GROOM_FIELDS = `ref (the issue as repo#number), issue (title, body cut at ${GROOM_BODY_CHARS.toLocaleString("en-US")} characters, opened) and references (each pull request merged into the default branch or commit on it that refers to the issue: ref (#number or the commit id), kind, title, landed (when it merged, or null) and diff, all diffs together cut at ${GROOM_DIFF_CHARS.toLocaleString("en-US")} characters in equal shares)`;
+export const GROOM_FIELDS = `ref (the issue as repo#number), issue (title, body cut at ${GROOM_BODY_CHARS.toLocaleString("en-US")} characters, opened) and references (each pull request merged into the default branch or commit on it that refers to the issue: ref (#number or the commit id), kind, title, landed (when a pull request merged, or for a commit when GitHub recorded its reference to the issue; or null) and diff, all diffs together cut at ${GROOM_DIFF_CHARS.toLocaleString("en-US")} characters in equal shares)`;
 
 export const GROOM_TEMPLATE = `AutoCraft filed the GitHub issue below itself, as follow-up work. Since then, pull requests merged into the repository's default branch, or commits on it, refer to the issue. Decide whether the default branch now does everything the issue asks for.
 

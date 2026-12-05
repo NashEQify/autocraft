@@ -2,14 +2,16 @@
 // comment naming the references and the evidence, then a close as completed; for partly one comment listing what is missing.
 // Each write is recorded
 // on the issue's groom_refs rows as soon as it is made, so a run that stopped between the comment and the close closes without
-// commenting again.
-import { saveGroomActed, type GroomRef } from "../data/groom/index.ts";
+// commenting again (and the write layer knows the comment by the references it names, so it is not posted twice even when that
+// record was lost). A write GitHub keeps refusing is tried again GROOM_MAX_FAILURES times, then left until a new reference.
+import { addGroomFailure, isGroomHeld, saveGroomActed, type GroomRef } from "../data/groom/index.ts";
 import type { Db } from "../db/index.ts";
 import type { Exec } from "../github/git.ts";
 import type { GuardedRepo } from "../github/guard.ts";
 import { readLive } from "../github/live.ts";
 import { closeItem, ghComment, type Writer } from "../github/write.ts";
 import type { Querier } from "../mirror.ts";
+import { GROOM_MAX_FAILURES } from "./schedule.ts";
 
 /** The audit login of the grooming's writes. */
 export const GROOM_ACTOR = "groom";
@@ -46,6 +48,13 @@ async function openNow(x: ActCtx, number: number): Promise<string | null> {
   return live.id;
 }
 
+/** Whether the item core works on the issue or a person parked it now: the set the run read at its start can be out of date by a write. */
+async function held(x: ActCtx, number: number): Promise<boolean> {
+  if (!await isGroomHeld(x.db, x.repo, number)) return false;
+  x.log(`  #${number}: the item core has taken it up; nothing more written`);
+  return true;
+}
+
 /**
  * Writes what the verdict of the issue's latest check asks for. `rows`: the issue's references that check judged (same verdict),
  * with what was written for them so far; `keys`: every reference the comment names.
@@ -56,9 +65,12 @@ export async function actOnVerdict(x: ActCtx, number: number, rows: readonly Gro
   const rowKeys = rows.map((r) => r.key);
   const commented = rows.some((r) => r.acted === "commented" || r.acted === "closed");
   if (rows.every((r) => r.acted === "closed") || (first.verdict === "partly" && commented)) return "skipped";
+  // Writes that failed GROOM_MAX_FAILURES times in a row wait for a new reference (its check starts the count again).
+  if (rows.some((r) => r.failures >= GROOM_MAX_FAILURES)) return "skipped";
   try {
     const id = await openNow(x, number);
     if (!id) return "skipped";
+    if (await held(x, number)) return "skipped";
     if (!commented) {
       const text = first.verdict === "done" ? doneText(x.branch, keys, first) : partlyText(x.branch, keys, first);
       const r = await ghComment(x.w, x.g, x.exec, GROOM_COMMENT, { repo: x.repo, number, pr: false }, { by: "model", kind: "comment", model: first.model }, text, { groom: rowKeys.join(" "), verdict: first.verdict });
@@ -67,12 +79,15 @@ export async function actOnVerdict(x: ActCtx, number: number, rows: readonly Gro
       x.log(`  #${number}: commented (${first.verdict})`);
       if (first.verdict === "partly") return "commented";
     }
+    // The item core may have taken the issue up while the comment was written.
+    if (await held(x, number)) return "skipped";
     await closeItem(x.w, x.g, x.q, { repo: x.repo, number, id, pr: false }, { groom: rowKeys.join(" ") }, "COMPLETED");
     await saveGroomActed(x.db, x.repo, number, rowKeys, "closed");
     x.log(`  #${number}: closed as completed`);
     return "closed";
   } catch (e) {
-    x.log(`  #${number}: ${first.verdict === "done" ? "comment and close" : "comment"} failed: ${oneLine(e)}`);
+    x.log(`  #${number}: ${first.verdict === "done" ? "comment and close" : "comment"} failed: ${oneLine(e)}${rows.every((r) => r.failures + 1 >= GROOM_MAX_FAILURES) ? "; not tried again until a new reference" : ""}`);
+    await addGroomFailure(x.db, x.repo, number, rowKeys).catch((err: unknown) => x.log(`  #${number}: the failure was not recorded: ${oneLine(err)}`));
     return "failed";
   }
 }
