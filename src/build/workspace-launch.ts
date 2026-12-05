@@ -1,6 +1,8 @@
 // The workspace half of the pod launcher: one pass every PASS_MS, per kubernetes environment, after the build-task pass.
 //
-//   requested  → starting  volume and pod created when a workspace slot is free
+//   requested  → starting  volume and pod created when a workspace slot is free, item sessions' workspaces first; any other
+//                          one also leaves free the slots that claims promised to runs whose workspace is not requested yet
+//                          (src/build/slot-promises.ts)
 //   starting   → seeding   the pod runs and its container is ready; the node is recorded
 //   seeding    → ready     `git archive <base_sha>` from AutoCraft's clone streamed into `ws untar`, which commits it
 //                          and, when the tree needs its dependencies fetched, records that fetch before ready and starts
@@ -63,7 +65,8 @@ import { gateConfig } from "./gate-settings.ts";
 import { EXT_ARCHIVE_MAX_BYTES, gateStepEnv } from "../worker/environment.ts";
 import { CARGO_MARK_FILE, changedFrom, parseLsTree, type CopyMark } from "../worker/warm-copy.ts";
 import { launchOrder } from "./launch-order.ts";
-import { describeHeader, endWorkspace, execInWorkspace, execWs, getCheckpoint, getWorkspace, itemSessionOf, limitsOf, LIVE_STATES, moveWorkspace, POD_STATES, RESUME_TRIES, resumeWorkspace, type WorkspaceRow, type WorkspaceStateName, type WsCallResult } from "./workspaces.ts";
+import { describeHeader, endWorkspace, execInWorkspace, execWs, getCheckpoint, getWorkspace, itemSessionOf, limitsOf, LIVE_STATES, moveWorkspace, POD_STATES, RESUME_TRIES, resumeWorkspace, WorkspaceInfraError, type WorkspaceRow, type WorkspaceStateName, type WsCallResult } from "./workspaces.ts";
+import { infraOf } from "../github/push-error.ts";
 import { effect } from "../db/effects.ts";
 import { liveSessions, liveTasks, liveTasksMany } from "../data/task/index.ts";
 import { loadOpenTasks, workspaceInUse } from "../data/build/index.ts";
@@ -73,6 +76,7 @@ import { itemId, type ItemKey } from "../item/contract.ts";
 import { workspaceFreed, workspaceReady } from "./core-events.ts";
 import { backgroundRunning, boundCall, callRunning, idleReady, lastActive } from "./workspace-idle.ts";
 import { syncAgentBuildSlots } from "./agent-build-slots.ts";
+import { loadPromisedSlots, sessionEnvs } from "./slot-promises.ts";
 
 export const SEED_LIMIT_MS = 10 * 60_000;
 export const IDLE_PARK_MS = 30 * 60_000;
@@ -103,6 +107,13 @@ export const PREPARE_TRIES = 3;
 const PREPARE_RETRY_MS = 30_000;
 /** A pod pinned to a warm node that the scheduler cannot place there for this long starts again on another warm node, or cold on any node. */
 export const WARM_PLACE_MS = 3 * 60_000;
+/**
+ * WARM_PLACE_MS when the scheduler says the warm node lacks the CPU or memory requested: workspaces never preempt, so a
+ * full node rarely frees up soon.
+ */
+export const WARM_FULL_MS = 30_000;
+/** How long a warm node the scheduler found without the CPU or memory requested is passed over for new warm starts. */
+export const WARM_FULL_MARK_MS = 5 * 60_000;
 /** Warm nodes a start tries before it goes cold: each takes WARM_PLACE_MS of the READY_LIMIT_MS a session waits. */
 export const WARM_NODE_TRIES = 3;
 /**
@@ -134,6 +145,8 @@ export class WorkspaceState {
   counts = new Map<string, string>();
   /** Failed reads of each requested workspace's CI gate: how many, and when the next may start. */
   prepareTries = new Map<number, { tries: number; next: number }>();
+  /** Seeds of each seeding workspace that failed in a way that passes (seedPasses): how many, when the next may start, and its environment. */
+  seedTries = new Map<number, { tries: number; next: number; env: string }>();
   /** The idle ready workspaces being parked for a requested one that waits for their slot. */
   yielding = new Set<number>();
   /** Per workspace, the pod resize the kubelet reported it cannot apply now that the log already has. */
@@ -142,6 +155,11 @@ export class WorkspaceState {
   lowerFailed = new Map<number, string>();
   /** Why the nodes could not be read for the warm choice, logged when it changes. */
   nodesError: string | null = null;
+  /**
+   * Warm nodes a pinned workspace pod found without the CPU or memory it requests, until when (WARM_FULL_MARK_MS). The runner
+   * reads only its own namespace's pods, so the scheduler's answer is the one view of the room other namespaces' pods take.
+   */
+  fullUntil = new Map<string, number>();
   /** The nodes' warm status, shared with the build-task launcher (it refreshes it); null: no workspace starts warm. */
   warm: WarmStatus | null = null;
   /** Resolves when nothing runs in the background (tests). */
@@ -169,6 +187,8 @@ type Release = { kind: "ended" } | { kind: "idle"; item: ItemKey };
  */
 type WaitPark = { graceMs: number; when: "pool" | "pool-or-long"; pressure: boolean; items: Map<number, ItemKey>; gate: Map<string, { since: number; queued: boolean }> };
 type Ctx = { d: LauncherDeps; state: WorkspaceState; api: KubeApi; env: EnvRow; s: KubeSettings; now: () => number; pass: WorkspacePass; release: Map<number, Release>; waitPark: WaitPark | null;
+  /** The environment is the one item sessions run in, whose slots the item core promises to claimed runs (src/build/slot-promises.ts). */
+  promises: boolean;
   /** The pass's unusableNodes, once read. */
   unusable: Promise<ReadonlyMap<string, string>> | null };
 
@@ -191,11 +211,13 @@ export async function workspacePass(d: LauncherDeps, state: WorkspaceState): Pro
   const api = d.api;
   if (!api) return;
   const envs = (await loadEnvPass(d.db, "workspace")).envs;
+  const session = sessionEnvs(envs);
+  const sessionEnv = session.length === 1 ? session[0]!.id : null;
   for (const env of envs) {
     const s = envSettings(env);
     if (s.warmWriter) continue;
     try {
-      await envPass({ d, state, api, env, s, now: d.now ?? Date.now, pass: { rows: [], calls: new Map(), bound: new Map(), queuedSince: new Map() }, release: new Map(), waitPark: null, unusable: null });
+      await envPass({ d, state, api, env, s, now: d.now ?? Date.now, pass: { rows: [], calls: new Map(), bound: new Map(), queuedSince: new Map() }, release: new Map(), waitPark: null, promises: env.id === sessionEnv, unusable: null });
     } catch (e) {
       d.log(`workspace launcher: ${env.id}: ${(e as Error).stack ?? e}`);
     }
@@ -217,6 +239,7 @@ async function envPass(c: Ctx): Promise<void> {
   // The agent build share: slots whose build pod ended or never came go back, and pods waiting for a node hold the build launcher.
   await syncAgentBuildSlots(c.d.db, c.env.id, pods, c.now()).catch((e: unknown) => c.d.log(`workspace launcher: ${c.env.id}: agent build slots: ${errText(e)}`));
   c.pass = await loadWorkspacePass(c.d.db, c.env.id, c.now());
+  markFull(c, pods);
   c.release = await sessionRelease(c);
   c.waitPark = await waitParkOf(c);
   for (const w of c.pass.rows) if (!c.state.busy.has(w.id)) await advance(c, w, pods, pvcs);
@@ -226,18 +249,29 @@ async function envPass(c: Ctx): Promise<void> {
   if (c.env.enabled && !(back && back > c.now())) {
     const rows = await liveRows(c);
     let active = rows.filter((w) => POD_STATES.includes(w.state as WorkspaceStateName)).length;
-    const order = launchOrder(rows, c.waitPark ? (w) => boundCall(c.pass, w) : null);
+    const order = launchOrder(rows, c.waitPark ? (w) => boundCall(c.pass, w) : null, (w) => itemSessionOf(w) !== null);
     // The requested workspaces left without a slot, a CI layout whose gate is still unread included: it starts once one is free.
     let waiting = 0;
+    // The item sessions' requested workspaces this pass leaves requested, which keep their slots from the other rows.
+    let sessionLeft = 0;
+    // The slots the other rows may not take: those claims promised to runs whose workspace is not requested yet, and sessionLeft.
+    // Read once, at the first other row while a slot is free, after every item session's row had its turn.
+    let held: number | null = null;
     for (const w of order) {
       if (w.state !== "requested") continue;
-      if (active >= s.workspaceSlots) {
+      const session = itemSessionOf(w) !== null;
+      if (!session && held === null && active < s.workspaceSlots) held = sessionLeft + (c.promises ? await loadPromisedSlots(c.d.db, rows.filter((r) => r.state === "requested" || POD_STATES.includes(r.state as WorkspaceStateName))) : 0);
+      if (active + (session ? 0 : held ?? 0) >= s.workspaceSlots) {
         waiting++;
         continue;
       }
-      if (c.state.busy.has(w.id)) continue;
+      if (c.state.busy.has(w.id)) {
+        if (session) sessionLeft++;
+        continue;
+      }
       if (w.layout === LAYOUT_CI && w.prepared === null) {
         if ((c.state.prepareTries.get(w.id)?.next ?? 0) <= c.now()) background(c, w.id, () => prepare(c, w.id));
+        if (session) sessionLeft++;
         continue;
       }
       if (!await start(c, w)) break;
@@ -256,6 +290,8 @@ async function envPass(c: Ctx): Promise<void> {
   for (const p of pods) if (!kept(p) && !p.metadata.deletionTimestamp) await api.deletePod(ns, p.metadata.name).catch((e: Error) => c.d.log(`workspace launcher: delete pod ${p.metadata.name}: ${e.message}`));
   for (const v of pvcs) if (!pvcNames.has(v.metadata.name)) await api.deletePvc(ns, v.metadata.name).catch((e: Error) => c.d.log(`workspace launcher: delete volume ${v.metadata.name}: ${e.message}`));
   for (const m of [c.state.unknownSince, c.state.checkpointTried, c.state.prepareTries, c.state.resizeNoted, c.state.lowerFailed]) for (const id of m.keys()) if (!owned.some((w) => w.id === id)) m.delete(id);
+  // The state is shared by every environment's pass: each takes back only its own workspaces' entries.
+  for (const [id, t] of c.state.seedTries) if (t.env === c.env.id && !owned.some((w) => w.id === id)) c.state.seedTries.delete(id);
 
   const n = (st: string) => owned.filter((w) => w.state === st).length;
   const line = `${n("starting") + n("seeding") + n("ready")}/${s.workspaceSlots} running (${n("ready")} ready), ${n("parked")} parked, ${n("requested")} waiting`;
@@ -556,7 +592,26 @@ function unusableNodes(c: Ctx): Promise<ReadonlyMap<string, string>> {
   })();
 }
 
-/** The warm choice for a fresh volume, without the nodes that take no pods and those this start has `tried`. */
+/** The scheduler's message when it cannot place the pod for lack of CPU or memory on the node it may go to, else null. */
+function fullMessage(pod: KPod | undefined): string | null {
+  const sched = pod?.status?.conditions?.find((x) => x.type === "PodScheduled");
+  return sched?.status === "False" && /Insufficient (cpu|memory)/.test(sched.message ?? "") ? sched.message! : null;
+}
+
+/** Marks the warm nodes this pass's pinned pods were refused on for lack of room (fullUntil), and drops expired marks. */
+function markFull(c: Ctx, pods: readonly KPod[]): void {
+  const now = c.now();
+  for (const [n, until] of c.state.fullUntil) if (until <= now) c.state.fullUntil.delete(n);
+  for (const w of c.pass.rows) {
+    const node = w.state === "starting" && w.volume_fresh === 1 ? warmOf(w)?.use?.node : undefined;
+    if (node && fullMessage(pods.find((p) => p.metadata.name === w.pod))) c.state.fullUntil.set(node, now + WARM_FULL_MARK_MS);
+  }
+}
+
+/**
+ * The warm choice for a fresh volume, without the nodes that take no pods and those this start has `tried`. Nodes marked full
+ * are passed over while a warm choice remains without them.
+ */
 async function pickWarm(c: Ctx, w: WorkspaceRow, target: WarmTarget, image: string, prepared: WorkspacePrepared, checkout: string, tried: readonly string[] = []): Promise<ReturnType<typeof chooseWarm>> {
   const key = warmKeyOf(w.repo);
   const nodes = c.state.warm?.warmNodesFor(key) ?? [];
@@ -567,9 +622,17 @@ async function pickWarm(c: Ctx, w: WorkspaceRow, target: WarmTarget, image: stri
     const n = r.node ?? warmOf(r)?.use?.node;
     if (n && r.id !== w.id) load.set(n, (load.get(n) ?? 0) + 1);
   }
-  return chooseWarm({
+  const choice = (skip: ReadonlyMap<string, string>) => chooseWarm({
     target, key, image, toolchain: c.state.warm?.toolchainOf(image) ?? null, prepared, checkout, nodes, skip, load, memoryLimitBytes: quantity(c.s.workspaceMemoryLimit),
   });
+  const now = c.now();
+  const full = new Map(skip);
+  for (const n of nodes) if ((c.state.fullUntil.get(n.node) ?? 0) > now && !full.has(n.node)) full.set(n.node, "had no room recently");
+  if (full.size > skip.size) {
+    const d = choice(full);
+    if (d.use) return d;
+  }
+  return choice(skip);
 }
 
 /**
@@ -752,8 +815,10 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[], pvcs: KPvc[]): Pro
     }
     const sched = pod.status?.conditions?.find((x) => x.type === "PodScheduled");
     const warm = warmOf(w);
-    if (warm?.use && w.volume_fresh === 1 && sched?.status === "False" && now - Date.parse(w.pod_created_at ?? w.state_at) > WARM_PLACE_MS) {
-      return warmElsewhere(c, w, warm, warm.use, clean(sched.message ?? sched.reason ?? "not scheduled"));
+    if (warm?.use && w.volume_fresh === 1 && sched?.status === "False") {
+      if (now - Date.parse(w.pod_created_at ?? w.state_at) > (fullMessage(pod) ? WARM_FULL_MS : WARM_PLACE_MS)) {
+        return warmElsewhere(c, w, warm, warm.use, clean(sched.message ?? sched.reason ?? "not scheduled"));
+      }
     }
     // A resume onto a kept volume, which local-path pins to its node (`node`): a pod that cannot go there may mean the node is gone.
     if (w.volume_fresh === 0 && w.node !== null && sched?.status === "False" && now - Date.parse(w.pod_created_at ?? w.state_at) > RESUME_PENDING_MS) {
@@ -772,8 +837,9 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[], pvcs: KPvc[]): Pro
     return;
   }
   if (w.state === "seeding") {
-    // Nothing in flight for a seeding row: the runner restarted while it seeded.
+    // Nothing in flight for a seeding row: the runner restarted while it seeded, or its last seed failed in a way that passes.
     if (age > SEED_LIMIT_MS) return giveUp(c, w, `Seeding took longer than ${SEED_LIMIT_MS / 60_000} min`);
+    if ((c.state.seedTries.get(w.id)?.next ?? 0) > now) return;
     background(c, w.id, () => seed(c, w.id));
     return;
   }
@@ -958,19 +1024,37 @@ export async function warmChanges(repo: string, warmCommit: string, base: string
  * Whether the Cargo.lock files of `to` differ from those of `from`, read in AutoCraft's clone; with `from` null, whether `to` has
  * any. A clone that cannot tell counts as a difference.
  */
-export async function cargoLocksDiffer(repo: string, from: string | null, to: string): Promise<boolean> {
+export const cargoLocksDiffer = async (repo: string, from: string | null, to: string): Promise<boolean> => (await compareCargoLocks(repo, from, to)) ?? true;
+
+/** As cargoLocksDiffer, but null when the clone cannot tell. */
+export async function compareCargoLocks(repo: string, from: string | null, to: string): Promise<boolean | null> {
   try {
     const g = await cloneWith(repo, to);
     if (from === null) return (await g.must(["ls-tree", "-r", "-z", "--name-only", to])).split("\0").some((p) => p === "Cargo.lock" || p.endsWith("/Cargo.lock"));
     if ((await g.git(["cat-file", "-e", `${from}^{commit}`])).code !== 0) await cloneWith(repo, from, "warm");
-    return (await g.git(["diff", "--quiet", from, to, "--", "Cargo.lock", ":(glob)**/Cargo.lock"])).code !== 0;
+    const r = await g.git(["diff", "--quiet", from, to, "--", "Cargo.lock", ":(glob)**/Cargo.lock"]);
+    return r.code === 0 ? false : r.code === 1 ? true : null;
   } catch {
-    return true;
+    return null;
   }
 }
 
 /** The base commit `ws untar` made, or null when it failed. */
 const untarCommit = (r: WsCallResult): string | null => (r.header?.kind === "ok" && /^[0-9a-f]{40}$/.test(r.header.fields[0] ?? "") ? r.header.fields[0]! : null);
+
+/** Seeds of one workspace start, the first included, when the earlier ones failed in a way that passes; the next starts SEED_RETRY_MS after a failure. */
+const SEED_TRIES = 2;
+const SEED_RETRY_MS = 15_000;
+
+/**
+ * A seed failure that passes: a git command of AutoCraft's clone ended by its time limit (a stalled share; the same command
+ * normally takes a second), the exec connection to the pod failing (WorkspaceInfraError, a cluster API error that passes), or
+ * a network failure (push-error.ts infraOf).
+ */
+const seedPasses = (e: unknown): boolean => infraOf(e) !== null || /killed by SIG[A-Z]+|error dialing backend|\bEOF\b/.test(errText(e));
+
+/** The error of a `ws` call that failed: a WorkspaceInfraError when the exec connection failed before the command's exit status. */
+const wsFailure = (r: WsCallResult, message: string): Error => (r.transport ? new WorkspaceInfraError(502, message) : new Error(message));
 
 async function seed(c: Ctx, id: number): Promise<void> {
   const { db } = c.d;
@@ -994,7 +1078,7 @@ async function seed(c: Ctx, id: number): Promise<void> {
       r = await untar();
     }
     const commit = untarCommit(r);
-    if (!commit) throw new Error(`ws untar: ${r.error ?? describeHeader(r.header)}${r.stderr ? `: ${r.stderr.trim().split("\n").pop()}` : ""}`);
+    if (!commit) throw wsFailure(r, `ws untar: ${r.error ?? describeHeader(r.header)}${r.stderr ? `: ${r.stderr.trim().split("\n").pop()}` : ""}`);
     // Before the checkpoint: the files it changes get newer mtimes when it applies.
     const ci = w.layout === LAYOUT_CI ? await seedCi(c, w, deadline) : {};
     const checkpoint = w.base_commit ? await applyCheckpoint(c, id) : null;
@@ -1016,8 +1100,17 @@ async function seed(c: Ctx, id: number): Promise<void> {
       c.d.log(`workspace launcher: workspace ${id} ${w.base_commit ? `rebuilt from base and ${applied ? `the checkpoint of ${w.checkpoint_at}` : "no checkpoint"}${fetching ? "; its dependencies are being fetched" : ""}` : `ready${fetching ? "; its dependencies are being fetched" : ""}`} (base ${commit.slice(0, 8)})`);
       await workspaceReady(db, w.repo);
     }
+    c.state.seedTries.delete(id);
   } catch (e) {
-    await giveUp(c, w, `Seeding failed: ${errText(e)}`);
+    // One that passes is tried again by a later pass while the row stays seeding (within SEED_LIMIT_MS of its start).
+    const tries = (c.state.seedTries.get(id)?.tries ?? 0) + 1;
+    if (tries < SEED_TRIES && seedPasses(e) && c.now() + SEED_RETRY_MS < deadline) {
+      c.state.seedTries.set(id, { tries, next: c.now() + SEED_RETRY_MS, env: c.env.id });
+      c.d.log(`workspace launcher: workspace ${id}: seeding failed in a way that passes (${errText(e)}); trying again in ${SEED_RETRY_MS / 1000} s (try ${tries + 1} of ${SEED_TRIES})`);
+      return;
+    }
+    c.state.seedTries.delete(id);
+    await giveUp(c, w, `Seeding failed${tries > 1 ? ` in ${tries} tries` : ""}: ${errText(e)}`);
   } finally {
     // The workspace did not become ready on this seed: no call waits for a fetch that will not run.
     if (fetchRow !== null) await (await import("./workspace-fetch.ts")).dropSeedFetch(db, fetchRow, "the workspace did not become ready on this seed", { now: c.now }).catch((e: unknown) => c.d.log(`workspace launcher: workspace ${id}: ${errText(e)}`));

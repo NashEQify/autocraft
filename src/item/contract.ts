@@ -423,7 +423,7 @@ export type StandingReview = { id: string; login: string; at: string };
  * The writers whose changes-requested review holds a PR (MergeFacts.changesRequested). The rest is the review takeover's
  * (src/task/takeover.ts), absent on facts that do not read it: `reviews`, the standing reviews with their node ids (empty while a
  * stored reading has none); `clock`, the latest of those reviews and the author's last activity; `takeoverAt`, when AutoCraft takes
- * them over, null when it does not (an item outside the workflow, the repo's review_takeover_days at 0, a review with no id); and
+ * them over, null when it does not (an item outside the workflow, the repo's review_takeover_hours at 0, a review with no id); and
  * `takeover`, what ran for these reviews at this clock: the takeover's update of the branch, and the takeover task itself.
  */
 export type ChangesRequested = {

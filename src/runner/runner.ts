@@ -45,6 +45,8 @@ import { admission, admissionIdle, admit, admitted, roomGated, stalledTaskJobs, 
 import { readIdle, type AdmissionIdle } from "../sched/idle-read.ts";
 import type { IdleReading } from "../sched/idle.ts";
 import { pendingPodAges } from "../build/launcher.ts";
+import { schedPass } from "../sched/pass.ts";
+import { baseOf, bandOfScore, DEFAULT_SCORE_CTX } from "../sched/score.ts";
 
 /** A scale mark carries the last idle-while-waiting reading only while it is at most this old. */
 const IDLE_KEEP_MS = 2 * SCALE_EVERY_MS;
@@ -90,6 +92,11 @@ const CLI = fileURLToPath(new URL("../cli.ts", import.meta.url));
 export const DEFAULT_MAX_JOBS = 32;
 /** How often the runner looks for the item core's due jobs. */
 export const CORE_EVERY_MS = 5_000;
+/** The scheduler's pass runs again this soon after an event (SCHED_EVENT_TOPICS) at the earliest. */
+const SCHED_EVENT_GAP_MS = 1_000;
+/** What frees a unit or moves a queue: a job ending (its slot), a build task ending, a model call queued or leased. */
+const SCHED_EVENT_TOPICS = ["job-ends", "task-ends", "remote-queue"];
+const SCHED_PART = "sched pass";
 /** How often the tick wakes parked jobs whose time has come (src/runner/park.ts). */
 const WAKE_EVERY_MS = 5_000;
 /** How often the tick takes back running jobs whose lease ran out (src/runner/lifecycle.ts reclaimExpired). */
@@ -415,6 +422,7 @@ export class Runner {
     this.workerUpdateTick();
     await section("plan-apply", () => this.autopilot(read));
     await section("core", () => this.coreTick(read));
+    await section("sched", () => this.schedTick(read));
     if (await section("expired", () => this.reclaimTick())) read.stale = true;
     if (await section("parked", () => this.wakeParked(read))) read.stale = true;
     await section("start", () => this.startJobs(read));
@@ -454,6 +462,33 @@ export class Runner {
       if (n) read.stale = true;
       this.passed("core");
     } catch (e) { this.fault("core", e); }
+  }
+
+  private schedAt = 0;
+  private schedSeen = "";
+  /** The last scheduler pass's score of each live task (src/sched/pass.ts): startJobs orders task jobs by it. */
+  private schedScores: ReadonlyMap<number, number> = new Map();
+  /** The last pass's people-first split (sched_strict_people_first), which the order of tasks it has not scored follows. */
+  private schedStrict = DEFAULT_SCORE_CTX.strict;
+
+  /**
+   * The scheduler's leader pass (src/sched/pass.ts): every CORE_EVERY_MS, and sooner, at most once per SCHED_EVENT_GAP_MS, when the
+   * tick's wave saw a job or build task end or the model queue move. A pass over its budget is logged by the pass.
+   */
+  private async schedTick(read: TickReads): Promise<void> {
+    const t = Date.now();
+    const s = read.wave?.seqs;
+    const seen = s ? SCHED_EVENT_TOPICS.map((k) => s[k] ?? 0).join(",") : this.schedSeen;
+    const due = t - this.schedAt >= CORE_EVERY_MS || (seen !== this.schedSeen && t - this.schedAt >= SCHED_EVENT_GAP_MS);
+    this.schedSeen = seen;
+    if (!due) return;
+    this.schedAt = t;
+    try {
+      const pass = await schedPass(this.db, t, { log: this.o.log });
+      this.schedScores = pass.scores;
+      this.schedStrict = pass.strict;
+      this.passed(SCHED_PART);
+    } catch (e) { this.fault(SCHED_PART, e); }
   }
 
   /** The part ran and did not fail. */
@@ -769,25 +804,30 @@ export class Runner {
     // share. With the pool's host such a job needs no head start: it only adopts its call and parks again.
     const leased = (await toolHostMode(this.db)) === "job"
       ? await jobsWithLeasedCalls(this.db, tick.queued.filter((q) => q.step === "task" && q.resumes > 0).map((q) => q.id)) : new Set<number>();
-    // Task jobs start in the routing's claim order (src/runner/core-route.ts claimOrder): the merge path first (onMergePath), then
-    // in each a run already under way, people's work before automatic work, the heaviest item first. Their ids only tell when the
-    // schedule queued them.
-    const items = await taskJobItems(this.db, tick.queued.flatMap((q) => {
+    // Task jobs start by the scheduler's score (src/sched/score.ts, as the routing's claim order): its band first (a red main's
+    // work, then the merge path), then in each a run already under way, then the score of the last scheduler pass. A task the pass
+    // has not scored yet counts by its band (a red-main PR's, the merge path, the rest), the people-first split, its item's weight
+    // tier and its weight. Their ids only tell when the schedule queued them.
+    const taskJobs = tick.queued.flatMap((q) => {
       if (q.step !== "task" || !q.repo) return [];
       try {
         const p = JSON.parse(q.params) as { number?: unknown; task?: unknown };
         return typeof p.number === "number" ? [{ id: q.id, repo: q.repo, number: p.number, task: typeof p.task === "number" ? p.task : null }] : [];
       } catch { return []; }
-    }), AUTO_RULE);
+    });
+    const items = await taskJobItems(this.db, taskJobs, AUTO_RULE);
+    const scores = new Map(taskJobs.map((j) => {
+      const s = j.task === null ? undefined : this.schedScores.get(j.task), it = items.get(j.id);
+      return [j.id, s ?? (it ? baseOf(it.redMain ? 2 : it.mergePath ? 1 : 0, it.weight, it.person, this.schedStrict) + it.weight : 0)] as const;
+    }));
     // Within a priority class the other jobs come before the task jobs, so the order is a total one (sort needs that) and the
     // core's short jobs never queue behind task jobs, which leave the other share free anyway.
     const claim = (a: QueuedJob, b: QueuedJob): number => {
       const ta = a.step === "task", tb = b.step === "task";
       if (ta !== tb) return Number(ta) - Number(tb);
       if (!ta) return 0;
-      const x = items.get(a.id), y = items.get(b.id);
-      return Number(y?.mergePath ?? false) - Number(x?.mergePath ?? false) || Number(b.resumes > 0) - Number(a.resumes > 0)
-        || Number(y?.person ?? false) - Number(x?.person ?? false) || (y?.weight ?? 0) - (x?.weight ?? 0);
+      const sa = scores.get(a.id) ?? 0, sb = scores.get(b.id) ?? 0;
+      return bandOfScore(sb) - bandOfScore(sa) || Number(b.resumes > 0) - Number(a.resumes > 0) || sb - sa;
     };
     const queued = tick.queued.sort((a, b) => Number(leased.has(b.id)) - Number(leased.has(a.id)) || (steps.get(b.step)?.priority ?? 0) - (steps.get(a.step)?.priority ?? 0) || claim(a, b) || a.id - b.id);
     this.jobsWaited = queued.length > 0;

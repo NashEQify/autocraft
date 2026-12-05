@@ -22,13 +22,13 @@ export const WAIT_RESOURCES = ["runner", "call", "build", "workspace", "github"]
 export type WaitResource = (typeof WAIT_RESOURCES)[number];
 
 /**
- * What the dispatcher orders the queue by, as data (the order key until scheduler 3's score parts). `route`: claim class
- * (core-route.ts claimClass) and item weight; `call`: the class the call ranks with (claim-class.ts), `gating` a running step waits
- * on it; `build`: the task's priority; `launch`: a requested workspace in id order, `leased` (with workspace_wait_park on, else null)
+ * What the dispatcher orders the queue by, as data. `route`: the scheduler's score the routing orders by (src/sched/score.ts,
+ * absent from a pass that has none), with the claim class (core-route.ts claimClass) and item weight it comes from; `call`: the class the call ranks with (claim-class.ts), `gating` a running step waits
+ * on it; `build`: the task's priority; `launch`: a requested workspace, item sessions' first, in id order, `leased` (with workspace_wait_park on, else null)
  * whether its call is leased, which starts first; `claim`: a freed workspace slot goes to the first item re-checked (repo, then number) that may take it; `github`: the next try.
  */
 export type WaitOrder =
-  | { kind: "route"; cls: number; weight: number }
+  | { kind: "route"; cls: number; weight: number; score?: number }
   | { kind: "call"; cls: number; gating: boolean }
   | { kind: "build"; priority: number }
   | { kind: "launch"; leased: boolean | null }
@@ -75,7 +75,7 @@ export function routeRoom(v: RouteView): WaitRoom | null {
 /** A task waiting for a Task Runner: its item's first queued task in the routing pass. `since`: when the item's wait began (ms). */
 export function routeRecord(a: AheadView, item: ItemKey, since: number | null): WaitRecord | null {
   const p = placeIn(a, itemId(item));
-  return p && { resource: "runner", place: p.place, of: p.of, room: routeRoom(a.view), freesAt: null, since, order: { kind: "route", cls: p.rank, weight: p.weight } };
+  return p && { resource: "runner", place: p.place, of: p.of, room: routeRoom(a.view), freesAt: null, since, order: { kind: "route", cls: p.rank, weight: p.weight, ...(p.score !== undefined && { score: p.score }) } };
 }
 
 /** The ready runners' slots for a call of `tier`: their slots within Max calls at once, and those not free. Pure. */
@@ -108,8 +108,8 @@ export function buildRecord(tasks: readonly WaitBuildTask[], item: ItemKey, room
   };
 }
 
-/** A live workspace row as the launcher orders it. */
-export type LaunchRow = { id: number; state: string; stateAt: string };
+/** A live workspace row as the launcher orders it; `session`: it is an item session's workspace (src/build/workspaces.ts itemSessionOf). */
+export type LaunchRow = { id: number; state: string; stateAt: string; session: boolean };
 
 /**
  * A running task's requested workspace in the launcher's start order (launchOrder) among the requested rows of its environment.
@@ -117,7 +117,7 @@ export type LaunchRow = { id: number; state: string; stateAt: string };
  * and the rows holding a pod.
  */
 export function launchRecord(rows: readonly LaunchRow[], workspaceId: number, bound: ((w: LaunchRow) => "queued" | "leased" | null) | null, room: { busy: number; total: number } | null): WaitRecord | null {
-  const requested = launchOrder(rows, bound).filter((w) => w.state === "requested");
+  const requested = launchOrder(rows, bound, (w) => w.session).filter((w) => w.state === "requested");
   const p = placeOf(requested, (w) => w.id === workspaceId);
   return p && { resource: "workspace", place: p.place, of: p.of, room, freesAt: null, since: msOf(p.at.stateAt), order: { kind: "launch", leased: bound ? bound(p.at) === "leased" : null } };
 }
@@ -198,12 +198,15 @@ const ROUTE_CLASS = (cls: number): string => {
   }
 };
 
+/** A score as the line shows it: three significant digits, so it reads the same between two passes of the same order. */
+const scoreText = (s: number): string => (s >= 1000 ? String(Math.round(s)) : Number(s.toPrecision(3)).toString());
+
 function orderParts(o: WaitOrder): string[] {
   switch (o.kind) {
-    case "route": return [ROUTE_CLASS(o.cls), t("weight {w}", { w: o.weight })];
+    case "route": return [ROUTE_CLASS(o.cls), ...(o.score !== undefined ? [t("score {n}", { n: scoreText(o.score) })] : []), t("weight {w}", { w: o.weight })];
     case "call": return [o.gating ? t("a running step waits on it") : t("class {n}", { n: o.cls })];
     case "build": return [t("priority {n}", { n: o.priority })];
-    case "launch": return [o.leased === null ? t("oldest request first") : o.leased ? t("its call is leased, which starts first") : t("workspaces whose call is leased start first")];
+    case "launch": return [t("item sessions' workspaces start first"), o.leased === null ? t("oldest request first within each group") : o.leased ? t("its call is leased, which starts first within its group") : t("workspaces whose call is leased start first within each group")];
     case "claim": return [t("a freed slot goes to the first item re-checked that may take it")];
     case "github": return [t("next try at {time} UTC", { time: hhmm(o.nextAt) })];
   }

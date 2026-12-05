@@ -15,8 +15,11 @@
 // command while the setting workspace_build_pods is off, in a workspace pod whose helper predates build pods, and when the
 // session passes in_workspace.
 //
-// Placement on another node from a snapshot of the tree (a temporary commit checked out over that node's warm cache) is not
-// here: startBuildPod is where it would choose the node.
+// A build pod that cannot start on the workspace's node (Unschedulable for a minute, or the node cordoned or not ready when the
+// command starts) may run on another node instead: workspace-move.ts copies a snapshot of the working tree into a pod pinned to
+// a node that holds the repository's warm cache and copies the call's files back, for commands that only read the tree.
+// AutoCraft picks that node because the warm cache's claim pins every pod that mounts it to its node. startBuildPod starts the
+// watch of each pod it makes; the waits it names show in the call's progress like the waits for the workspace's node.
 import type { Db } from "../db/index.ts";
 import { envVar } from "../env.ts";
 import { loadEnvs } from "../data/build/index.ts";
@@ -30,7 +33,8 @@ import { repoSizing } from "./sizing.ts";
 import { WS_POD_PATH } from "./workspace.ts";
 import { heavyCpuM, isHeavyCommand } from "./workspace-cpu.ts";
 import { ciLayoutOf, workspaceImages } from "./workspace-launch.ts";
-import { BUILD_CALL_LABEL, BUILD_CONTAINER, buildPodName, buildReseeds, buildSelector, workspaceBuildPodSpec, WORKSPACE_PRIORITY, type BuildPodSize } from "./workspace-pods.ts";
+import { haltMove, finishMoved, moveNote, moveWait, watchBuild, watched } from "./workspace-move.ts";
+import { BUILD_CALL_LABEL, BUILD_CONTAINER, buildPodName, buildReseeds, buildSelector, MOVED_LABEL, workspaceBuildPodSpec, WORKSPACE_CLASS, type BuildPodSize } from "./workspace-pods.ts";
 import { agentLoginOf, keepAgentBuildSlot, releaseAgentBuildSlot, slotWaitText, takeAgentBuildSlot } from "./agent-build-slots.ts";
 import { cleanOutput, execHelper, getWorkspace, splitHeader, type WsRaw } from "./workspaces.ts";
 
@@ -91,12 +95,20 @@ async function where(io: BuildIo) {
   return { w, s, ns: s.namespace };
 }
 
-/** The build pod of call `n` of the workspace, or null (none, or one being deleted). */
+/**
+ * The build pod of call `n` of the workspace, or null (none, or one being deleted): its moved pod (workspace-move.ts) when it
+ * has one, which takes over from the on-node pod.
+ */
 export async function buildPodOf(io: BuildIo, n: number): Promise<{ ns: string; pod: KPod; node: string | null } | null> {
   const at = await where(io);
   if (!at) return null;
-  const pod = (await io.api.listPods(at.ns, buildSelector(io.workspaceId, n))).find((p) => !p.metadata.deletionTimestamp);
-  return pod ? { ns: at.ns, pod, node: pod.spec?.nodeName ?? at.w.node } : null;
+  const pods = (await io.api.listPods(at.ns, buildSelector(io.workspaceId, n))).filter((p) => !p.metadata.deletionTimestamp);
+  // A live moved pod has taken over; an ended one has not when the on-node pod still waits.
+  const ended = (p: KPod) => p.status?.phase === "Succeeded" || p.status?.phase === "Failed";
+  const moved = pods.find((p) => p.metadata.labels?.[MOVED_LABEL]);
+  const onNode = pods.find((p) => !p.metadata.labels?.[MOVED_LABEL]);
+  const pod = (moved && !ended(moved) ? moved : onNode) ?? moved;
+  return pod ? { ns: at.ns, pod, node: pod.spec?.nodeName ?? pod.metadata.labels?.[MOVED_LABEL] ?? at.w.node } : null;
 }
 
 /** What a build pod that has not started its command waits for, or null once its main container runs or it ended. */
@@ -108,6 +120,30 @@ export function buildWait(p: KPod, node: string | null): string | null {
     return `waiting for cluster room on ${node ?? "the workspace's node"}${why}`;
   }
   return `the build pod is starting on ${p.spec?.nodeName ?? node ?? "the workspace's node"}`;
+}
+
+/**
+ * What call `n` waits for while its build pod `found` has not started it, or null once it runs: the move's wait for a moved
+ * pod, else buildWait, with why the command does not move when it waits for the workspace's node.
+ */
+export function buildCallWait(io: BuildIo, n: number, found: { pod: KPod; node: string | null }): string | null {
+  const moving = moveWait(io, n, found.pod);
+  if (moving !== undefined) return moving;
+  const why = buildWait(found.pod, found.node);
+  const note = moveNote(io, n);
+  return why && note ? `${why}; not moved to another node: ${note}` : why;
+}
+
+/** Starts the mover of call `n` again when `pod` is its moved pod and no mover in this process follows it (it gave up, or the job restarted). */
+export function keepMoving(io: BuildIo, n: number, pod: KPod | undefined): void {
+  if (pod?.metadata.labels?.[MOVED_LABEL] && !watched(io, n)) watchBuild(io, n);
+}
+
+/** For call `n` whose files show it running: a moved pod no mover in this process follows (the job restarted) gets one, so its files keep being copied back. */
+export async function resumeMoved(io: BuildIo, n: number): Promise<void> {
+  if (watched(io, n)) return;
+  const found = await buildPodOf(io, n).catch(() => null);
+  if (found?.pod.metadata.labels?.[MOVED_LABEL]) watchBuild(io, n);
 }
 
 // One heavy command of a workspace at a time: the cluster check in startBuildPod, the lane that keeps this process's check and
@@ -172,7 +208,7 @@ export async function startBuildPod(io: BuildIo, c: BuildCommand, onWait: OnWait
       await io.api.createPod(ns, spec);
     } catch (e) {
       if (agent === null || !noPriorityClass(e)) throw e;
-      await io.api.createPod(ns, { ...spec, spec: { ...spec.spec, priorityClassName: WORKSPACE_PRIORITY } });
+      await io.api.createPod(ns, { ...spec, spec: { ...spec.spec, priorityClassName: WORKSPACE_CLASS } });
     }
   };
   const made = (): BuildStarted => ({ ns, name, ...(agent !== null && { slot: true as const }) });
@@ -196,7 +232,7 @@ export async function startBuildPod(io: BuildIo, c: BuildCommand, onWait: OnWait
         step = await inLane(w.id, async (): Promise<typeof step> => {
           const pods = await io.api.listPods(ns, buildSelector(w.id));
           if ((buildReseeds.get(w.id) ?? 0) !== reseed) return { text: "not run: the workspace was set to a new commit before the command's build pod was made", isError: true };
-          if (pods.some((p) => p.metadata.name === name && !p.metadata.deletionTimestamp)) return made();
+          if (pods.some((p) => (p.metadata.name === name || p.metadata.labels?.[BUILD_CALL_LABEL] === String(c.n)) && !p.metadata.deletionTimestamp)) return made();
           const held = quotaHeld.get(w.id);
           const others = pods.filter((p) => live(p) && p.metadata.name !== name).map((p) => Number(p.metadata.labels?.[BUILD_CALL_LABEL]));
           if (held !== undefined && held !== c.n) others.push(held);
@@ -266,6 +302,7 @@ export async function startBuildPod(io: BuildIo, c: BuildCommand, onWait: OnWait
       await releaseAgentBuildSlot(io.db, w.id, c.n).catch((e: unknown) => console.error(`workspace ${w.id} command ${c.n}: the agent build slot was not given back (the launcher's pass does): ${errText(e)}`));
     }
   }
+  if (out && "name" in out) watchBuild(io, c.n);
   return out;
 }
 
@@ -294,16 +331,17 @@ export async function awaitBuildStart(io: BuildIo, n: number, onWait: OnWait, un
       continue;
     }
     if (!found) return failed("the build pod is gone before the command started (the workspace was parked or ended, or the pod was deleted)");
-    const why = buildWait(found.pod, found.node);
+    const why = buildCallWait(io, n, found);
     if (why === null) return { waitedMs: lastWait === null ? 0 : now() - from, lastWait };
     const pull = [...(found.pod.status?.initContainerStatuses ?? []), ...(found.pod.status?.containerStatuses ?? [])].find((x) => PULL_REASONS.has(x.state?.waiting?.reason ?? ""));
     const startedAt = Date.parse(found.pod.status?.startTime ?? "");
-    if (pull && Number.isFinite(startedAt) && now() - startedAt > PULL_LIMIT_MS) {
-      await io.api.deletePod(found.ns, found.pod.metadata.name).catch(() => {});
+    // A moved pod's pulls are its mover's to judge: it falls back to the on-node pod or the next node.
+    if (pull && !found.pod.metadata.labels?.[MOVED_LABEL] && Number.isFinite(startedAt) && now() - startedAt > PULL_LIMIT_MS) {
+      await deleteCallPods(io, found.ns, n);
       return failed(`the build pod's container ${pull.name} could not start: ${pull.state!.waiting!.reason}`);
     }
     if (w?.state !== "ready" || !w.pod || !found.pod.metadata.name.startsWith(`${w.pod}-build-`)) {
-      await io.api.deletePod(found.ns, found.pod.metadata.name).catch(() => {});
+      await deleteCallPods(io, found.ns, n);
       return failed(`the workspace was ${w?.state ?? "removed"} while the command waited for its build pod`);
     }
     lastWait = why;
@@ -311,6 +349,12 @@ export async function awaitBuildStart(io: BuildIo, n: number, onWait: OnWait, un
     await onWait(why);
     await pause(POLL_MS);
   }
+}
+
+/** Deletes every pod of call `n` (its on-node and moved pods). */
+async function deleteCallPods(io: BuildIo, ns: string, n: number): Promise<void> {
+  const pods = await io.api.listPods(ns, buildSelector(io.workspaceId, n)).catch(() => [] as KPod[]);
+  for (const p of pods) await io.api.deletePod(ns, p.metadata.name).catch(() => {});
 }
 
 /** Why build pod `p` ended or is ending, for a command it did not finish. */
@@ -326,24 +370,32 @@ export async function markKilled(io: BuildIo, n: number): Promise<WsRaw> {
 }
 
 /**
- * Stops the command of call `n` in its build pod: `ws kill` there while the pod runs. When the pod still waits, or its helper
- * gives no status (the call not started yet, a lost exec), the pod is deleted at once and the call marked killed on the volume,
- * so it never runs on and its status says so. "none": the call has no live build pod.
+ * Stops the command of call `n` in its build pod: `ws kill` there while the pod runs (a moved pod's call end is then copied
+ * back to the workspace, and any other pod of the call deleted). When the pod still waits, or its helper gives no status (the
+ * call not started yet, a lost exec), every pod of the call is deleted at once and the call marked killed on the volume, so it
+ * never runs on and its status says so. "none": the call has no live build pod. A move under way stops first.
  */
 export async function stopBuildCall(io: BuildIo, n: number): Promise<WsRaw | "none"> {
-  const found = await buildPodOf(io, n);
-  if (!found || !live(found.pod)) return "none";
-  if (found.pod.status?.phase === "Running") {
+  await haltMove(io, n);
+  const at = await where(io);
+  if (!at) return "none";
+  const pods = (await io.api.listPods(at.ns, buildSelector(io.workspaceId, n))).filter((p) => !p.metadata.deletionTimestamp && live(p));
+  if (!pods.length) return "none";
+  const running = pods.find((p) => p.metadata.labels?.[MOVED_LABEL] && p.status?.phase === "Running") ?? pods.find((p) => p.status?.phase === "Running");
+  if (running) {
     try {
-      const r = await io.api.exec(found.ns, found.pod.metadata.name, BUILD_CONTAINER, [WS_POD_PATH, "kill", String(n)], { maxOut: 64 * 1024, timeoutMs: 30_000 });
+      const r = await io.api.exec(at.ns, running.metadata.name, BUILD_CONTAINER, [WS_POD_PATH, "kill", String(n)], { maxOut: 64 * 1024, timeoutMs: 30_000 });
       const raw: WsRaw = { ...splitHeader(r.stdout), stderr: cleanOutput(r.stderr).slice(0, 8192), truncated: r.truncated, ...(r.error !== undefined ? { error: r.error } : {}) };
-      if (raw.header?.kind === "status") return raw;
+      if (raw.header?.kind === "status" && (!running.metadata.labels?.[MOVED_LABEL] || await finishMoved(io, at.ns, running, n))) {
+        for (const p of pods) if (p !== running) await io.api.deletePod(at.ns, p.metadata.name, { graceSec: 1 }).catch(() => {});
+        return raw;
+      }
     } catch {
       // Deleted below.
     }
   }
   // One second of grace: the pod object stays until its containers have stopped, so it is gone only when the command is.
-  await io.api.deletePod(found.ns, found.pod.metadata.name, { graceSec: 1 });
+  for (const p of pods) await io.api.deletePod(at.ns, p.metadata.name, { graceSec: 1 });
   return await markKilled(io, n);
 }
 

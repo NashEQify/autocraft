@@ -37,18 +37,21 @@ test("a build task's place has before it exactly the tasks the claim takes first
   }
 });
 
-test("a requested workspace starts after older requests; with workspace_wait_park, after every one whose call is leased", () => {
+test("a requested workspace starts after item sessions' ones and older requests of its kind; with workspace_wait_park, also after every one of its kind whose call is leased", () => {
   for (let seed = 1; seed <= 200; seed++) {
     const r = rng(seed);
-    const rows: LaunchRow[] = Array.from({ length: 1 + r(12) }, (_, i) => ({ id: 100 - i * 3, state: ["requested", "requested", "ready", "starting"][r(4)]!, stateAt: ago(i) }));
+    const rows: LaunchRow[] = Array.from({ length: 1 + r(12) }, (_, i) => ({ id: 100 - i * 3, state: ["requested", "requested", "ready", "starting"][r(4)]!, stateAt: ago(i), session: r(3) !== 0 }));
     const leased = new Set(rows.filter(() => r(2) === 0).map((w) => w.id));
     const bound = (w: LaunchRow) => (leased.has(w.id) ? "leased" as const : "queued" as const);
     const requested = rows.filter((w) => w.state === "requested");
     for (const w of requested) {
+      // An item session's workspace comes before any other; within each kind, the order is as before.
+      const before = (x: LaunchRow) => x.session && !w.session;
+      const kind = requested.filter((x) => x.session === w.session);
       const plain = launchRecord(rows, w.id, null, null)!;
-      assert.equal(plain.place, requested.filter((x) => x.id < w.id).length + 1, `seed ${seed}`);
+      assert.equal(plain.place, requested.filter(before).length + kind.filter((x) => x.id < w.id).length + 1, `seed ${seed}`);
       const park = launchRecord(rows, w.id, bound, null)!;
-      const ahead = requested.filter((x) => (leased.has(x.id) && !leased.has(w.id)) || (leased.has(x.id) === leased.has(w.id) && x.id < w.id));
+      const ahead = [...requested.filter(before), ...kind.filter((x) => (leased.has(x.id) && !leased.has(w.id)) || (leased.has(x.id) === leased.has(w.id) && x.id < w.id))];
       assert.equal(park.place, ahead.length + 1, `seed ${seed}`);
       assert.equal(park.of, requested.length);
     }

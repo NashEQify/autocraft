@@ -144,8 +144,9 @@ export async function syncAgentBuildSlots(db: Db, envId: string, pods: readonly 
   await db.write(async () => {
     const rows = (await loadAgentSlots(db, { envId })).filter((r) => r.state === "granted");
     const gone = rows.filter((r) => {
-      const p = pods.find((x) => x.metadata.labels?.[BUILD_LABEL] === String(r.workspace_id) && x.metadata.labels?.[BUILD_CALL_LABEL] === String(r.n));
-      return p ? ended(p) : Date.parse(r.seen_at) < now - GRANT_GRACE_MS;
+      // A command may have two pods, its on-node one and a moved one (workspace-move.ts): all of them must have ended.
+      const mine = pods.filter((x) => x.metadata.labels?.[BUILD_LABEL] === String(r.workspace_id) && x.metadata.labels?.[BUILD_CALL_LABEL] === String(r.n));
+      return mine.length ? mine.every(ended) : Date.parse(r.seen_at) < now - GRANT_GRACE_MS;
     });
     await dropAgentSlotIds(db, gone.map((r) => r.id));
   }, { locks: [AGENT_BUILD_SLOTS] });

@@ -186,6 +186,14 @@ test("a build pod that is being deleted keeps its slot until it is gone", async 
   assert.equal((await db.all(db.k.selectFrom("agent_build_slots").select("id"))).length, 1);
 });
 
+test("a command with a moved build pod keeps its slot while either of its pods has not ended", async () => {
+  await setCaps(8, 8);
+  const t0 = Date.parse(at(0));
+  assert.ok((await takeAgentBuildSlot(db, { workspaceId: 1, n: 1, envId: "pods", login: "alice" }, t0)).granted);
+  await syncAgentBuildSlots(db, "pods", [pod(1, 1, "Failed"), pod(1, 1, "Running")], t0 + 10 * GRANT_GRACE_MS);
+  assert.equal((await db.all(db.k.selectFrom("agent_build_slots").select("id"))).length, 1);
+});
+
 test("an agent build pod that waits for a node holds the build launcher of its environment, and only for a while", () => {
   forgetAgentBuildPods();
   const waiting = { ...pod(9, 1, "Pending"), status: { phase: "Pending", conditions: [{ type: "PodScheduled", status: "False" }] } } as KPod;

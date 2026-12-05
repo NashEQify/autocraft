@@ -30,6 +30,8 @@ import { fixRedMainCovers } from "../remote/fix-red-main.ts";
 import { skipsIn, taskChoiceOf } from "../remote/my-tasks.ts";
 import { questionSlotsOf } from "../remote/interactive-slots.ts";
 import { outsideJob } from "./job-scope.ts";
+import { bandOfScore, DEFAULT_SCORE_CTX, score, taskInput, type ScoreCtx } from "../sched/score.ts";
+import { loadScoreContext, withRunnerUnits } from "../sched/score-read.ts";
 
 const lower = (s: string) => s.toLowerCase();
 const person = (login: string | undefined | null): login is string => !!login && login !== AUTO_RULE;
@@ -40,8 +42,9 @@ const firstLogin = (row: Pick<ItemRow, "approved" | "started">): string | null =
 /**
  * What the routing reads: the runners, the accepted model families, and the core runs each login holds that are about to make a
  * call without a lease yet, in its slots (`pending`) and on its Interactive slots (`interactivePending`: other people's questions).
+ * `score`: what the scheduler's score reads beside the task (src/sched/score.ts), which orders the claims; absent: its defaults.
  */
-export type RouteView = { snapshot: RunnerSnapshot; accepted: Record<Tier, string[]>; pending: Map<string, number>; interactivePending: Map<string, number>; now: number };
+export type RouteView = { snapshot: RunnerSnapshot; accepted: Record<Tier, string[]>; pending: Map<string, number>; interactivePending: Map<string, number>; now: number; score?: ScoreCtx };
 
 /**
  * The runners, the accepted models and the runs about to take a slot of each login: a live run whose current call is queued and not
@@ -51,13 +54,14 @@ export type RouteView = { snapshot: RunnerSnapshot; accepted: Record<Tier, strin
  * and takes no slot.
  */
 export async function loadRouteView(db: Db, nowMs: number): Promise<RouteView> {
-  const [snapshot, accepted, runs] = await db.together(() => Promise.all([
+  const [snapshot, accepted, runs, , score] = await db.together(() => Promise.all([
     loadRunnerSnapshot(db, nowMs, { started: async () => ({ live: [], prs: [] }), denials: loadPermissionDenials }),
     acceptedModels(db),
     liveRunLanes(db, nowMs),
     ensurePrompts(db),
+    loadScoreContext(db, nowMs),
   ]));
-  return { snapshot, accepted, ...pendingOf(runs), now: nowMs };
+  return { snapshot, accepted, ...pendingOf(runs), now: nowMs, score: withRunnerUnits(db, score, snapshot, nowMs) };
 }
 
 /** A live run as the routing counts it (liveRunLanes). */
@@ -414,20 +418,25 @@ function optedInRoute(v: RouteView, task: Task, row: RouteRow, tiers: readonly T
 }
 
 /**
- * The claim class of a task: 0 the merge path of people's work (onMergePath: what carries a PR approved for merge into the
- * default branch), 1 the merge path of the automatic merge rule's, 2 the rest of people's work (personsTask), 3 the rest of the
- * automatic work. Lower classes are claimed first.
+ * The claim class of a task, as the wait line names it: 0 the merge path of people's work (onMergePath: what carries a PR approved
+ * for merge into the default branch), 1 the merge path of the automatic merge rule's, 2 the rest of people's work (personsTask), 3
+ * the rest of the automatic work. The claim order is the score's (claimOrder); with `sched_strict_people_first` on it keeps these
+ * classes in each band.
  */
 export const claimClass = (task: Task, row: RouteRow): number => (onMergePath(task, row) ? 0 : 2) + (personsTask(task, row) ? 0 : 1);
 
+/** The scheduler's score of a queued task (src/sched/score.ts) under `ctx` at `nowMs`. */
+export const claimScore = (c: RouteCand, ctx: ScoreCtx = DEFAULT_SCORE_CTX, nowMs: number = Date.now()): number => score(taskInput(c.task, c.row, c.sched), ctx, nowMs);
+
 /**
- * Queued tasks in claim order: the merge path first (the conflict resolutions, CI fixes, fix-ups and checks that get approved PRs
- * merged, so the PR backlog clears before new work takes the runners), people's work before automatic work in each (claimClass),
- * and in each class the order given (heaviest item first, then the oldest task: queuedCands). Stable.
+ * Queued tasks in claim order: the scheduler's score, highest first (src/sched/score.ts: a red main's work, then the merge path —
+ * the conflict resolutions, CI fixes, fix-ups and checks that get approved PRs merged, so the PR backlog clears before new work
+ * takes the runners — then the rest; in each band weight × merge odds × urgency, growing with the time waited, over the remaining
+ * cost), then the oldest task.
  */
-export function claimOrder<C extends RouteCand>(tasks: readonly C[]): C[] {
-  const cls = new Map(tasks.map((c) => [c, claimClass(c.task, c.row)]));
-  return [...tasks].sort((a, b) => cls.get(a)! - cls.get(b)!);
+export function claimOrder<C extends RouteCand>(tasks: readonly C[], ctx: ScoreCtx = DEFAULT_SCORE_CTX, nowMs: number = Date.now()): C[] {
+  const s = new Map(tasks.map((c) => [c, claimScore(c, ctx, nowMs)]));
+  return [...tasks].sort((a, b) => s.get(b)! - s.get(a)! || a.task.id - b.task.id);
 }
 
 /**
@@ -439,7 +448,7 @@ export function claimOrder<C extends RouteCand>(tasks: readonly C[]): C[] {
  */
 export function routeTasks(v: RouteView, tasks: readonly RouteCand[]): Map<number, Route> {
   const out = new Map<number, Route>();
-  for (const { task, row, quiet } of claimOrder(tasks)) {
+  for (const { task, row, quiet } of claimOrder(tasks, v.score, v.now)) {
     const own = doRoute(v, task, row, quiet ?? false);
     if (own === "none") continue;
     const r = own ?? (personsTask(task, row) ? optedInRoute(v, task, row) ?? ownRoute(v, task, row) : optedInRoute(v, task, row));
@@ -448,12 +457,14 @@ export function routeTasks(v: RouteView, tasks: readonly RouteCand[]): Map<numbe
   return out;
 }
 
-/** A queued task with its item's row, as routeTasks reads it. */
-export type RouteCand = { task: Task; row: RouteRow; /** A quiet pull request's. */ quiet?: boolean };
+/**
+ * A queued task with its item's row, as routeTasks reads it. `sched`: the item's rank score (item_rank) and whether the task's
+ * session keeps a workspace, which the score reads (absent: unrated, none kept).
+ */
+export type RouteCand = { task: Task; row: RouteRow; /** A quiet pull request's. */ quiet?: boolean; sched?: { rank: number | null; kept: boolean } };
 
 /**
- * The queued model tasks a routing pass considers, heaviest item first, then the oldest task (the order inside each claim class,
- * claimOrder): none in its backoff,
+ * The queued model tasks a routing pass considers, heaviest item first, then the oldest task (claimOrder sorts them by score): none in its backoff,
  * none a switch pauses (automatic work nobody asked for while the pipeline or the repo is off: src/item/facts.ts pausesOf), and a
  * pushing task only on an item that works or waits for a runner. Each question on a pull request carries whether it is quiet
  * (asksElsewhere).
@@ -473,16 +484,20 @@ export async function queuedCands(db: Db, now: string): Promise<RouteCand[]> {
 
 /**
  * The routing view as an item's facts read it: one routing pass over the queued tasks whose item works or waits for a runner as
- * last reduced, in claim order (`order`: claimOrder, as routeTasks binds; `rank` is the entry's claimClass), with the runner each
- * was bound to. An item reads the runners' room after the claims of the tasks ahead of it only, so a task the
- * pass binds reads room on its runner, and one it leaves out reads the hold that left it out (every slot in use, or Max calls at
- * once reached), which its line names.
+ * last reduced, in claim order (`order`: claimOrder, as routeTasks binds; `rank` is the entry's claimClass, `score` its score and
+ * `band` that score's band, `person` whether it is people's work), with the runner each was bound to. An item reads the runners'
+ * room after the claims of the tasks ahead of it only, so a task the pass binds reads room on its runner, and one it leaves out
+ * reads the hold that left it out (every slot in use, or Max calls at once reached), which its line names.
  */
-export type AheadView = { view: RouteView; order: readonly { item: string; rank: number; weight: number; route: Route | null }[] };
+export type AheadView = { view: RouteView; order: readonly AheadEntry[] };
+export type AheadEntry = { item: string; rank: number; weight: number; route: Route | null; band?: number; score?: number; person?: boolean };
 
 /** The AheadView of a routing pass's tasks (`cands`, in claim order) and the routes it bound. Pure. */
 function aheadFrom(v: RouteView, cands: readonly RouteCand[], routes: ReadonlyMap<number, Route>): AheadView {
-  const order = claimOrder(cands).map(({ task, row }) => ({ item: itemId(task.item), rank: claimClass(task, row), weight: row.weight, route: routes.get(task.id) ?? null }));
+  const order = claimOrder(cands, v.score, v.now).map((c) => {
+    const s = claimScore(c, v.score, v.now);
+    return { item: itemId(c.task.item), rank: claimClass(c.task, c.row), weight: c.row.weight, route: routes.get(c.task.id) ?? null, band: bandOfScore(s), score: s, person: personsTask(c.task, c.row) };
+  });
   return { view: { ...v, pending: new Map(v.pending), interactivePending: new Map(v.interactivePending) }, order };
 }
 
@@ -495,15 +510,16 @@ export function aheadOf(v: RouteView, cands: readonly RouteCand[]): AheadView {
 /**
  * An item's place in a routing pass (AheadView `order`, the order routeTasks binds in, one entry per queued task): the place of its
  * first queued task from 1 among the items (each counted once, at its first entry), of how many items, with that entry's claim
- * class and weight; null when the pass has no task of the item. Pure.
+ * class, weight and score (absent from a pass that has none); null when the pass has no task of the item. Pure.
  */
-export function placeIn(a: AheadView, item: string): { place: number; of: number; rank: number; weight: number } | null {
+export function placeIn(a: AheadView, item: string): { place: number; of: number; rank: number; weight: number; score?: number } | null {
   const first = new Map<string, number>();
   a.order.forEach((e, i) => { if (!first.has(e.item)) first.set(e.item, i); });
   const at = first.get(item);
   if (at === undefined) return null;
   const place = [...first.values()].filter((i) => i < at).length + 1;
-  return { place, of: first.size, rank: a.order[at]!.rank, weight: a.order[at]!.weight };
+  const e = a.order[at]!;
+  return { place, of: first.size, rank: e.rank, weight: e.weight, ...(e.score !== undefined && { score: e.score }) };
 }
 
 /** How long a process's facts reuse the last routing pass (cachedAhead) instead of routing again. */
@@ -538,16 +554,25 @@ export async function primeAhead(db: Db, nowMs: number): Promise<void> {
 
 /**
  * The view one item's facts read (AheadView): the claims of the tasks ahead of the item's first queued task; for an item with no
- * task in the pass, of every task that would bind before work of its row: a lower claim class (the row's is the merge path's for a
- * PR approved for merge, whose next tasks are on it), then heavier or as heavy. Pure.
+ * task in the pass, of every task that would bind before work of its row: a higher band (the row's is 2 for a red-main PR, 1 for a
+ * PR approved for merge, whose next tasks are on the merge path, else 0), then in the band — people's work first when
+ * `sched_strict_people_first` is on — heavier or as heavy. Pure.
  */
-export function viewFor(a: AheadView, item: string, row: Pick<ItemRow, "kind" | "goal" | "approved" | "started" | "weight"> & { requests?: ItemRow["requests"] }): RouteView {
+export function viewFor(a: AheadView, item: string, row: Pick<ItemRow, "kind" | "goal" | "approved" | "started" | "weight"> & { requests?: ItemRow["requests"]; redMain?: ItemRow["redMain"] }): RouteView {
   const v: RouteView = { ...a.view, pending: new Map(a.view.pending), interactivePending: new Map(a.view.interactivePending) };
   let at = a.order.findIndex((e) => e.item === item);
   if (at < 0) {
     const mine = firstLogin(row) !== null || (row.requests ?? []).some((r) => person(r.requestedBy?.login));
-    const rank = (mergeApproved(row) ? 0 : 2) + (mine ? 0 : 1);
-    at = a.order.filter((e) => e.rank < rank || (e.rank === rank && e.weight >= row.weight)).length;
+    const band = row.redMain ? 2 : mergeApproved(row) ? 1 : 0;
+    const strict = a.view.score?.strict ?? false;
+    const bandOf = (e: AheadEntry): number => e.band ?? (e.rank < 2 ? 1 : 0);
+    const personOfEntry = (e: AheadEntry): boolean => e.person ?? e.rank % 2 === 0;
+    const ahead = (e: AheadEntry): boolean => {
+      if (bandOf(e) !== band) return bandOf(e) > band;
+      if (strict && personOfEntry(e) !== mine) return personOfEntry(e);
+      return e.weight >= row.weight;
+    };
+    at = a.order.filter(ahead).length;
   }
   for (const { route } of a.order.slice(0, at)) {
     if (!route) continue;
@@ -567,7 +592,7 @@ export function viewFor(a: AheadView, item: string, row: Pick<ItemRow, "kind" | 
  * bound task is known to wait for a runner. Counts the claims in `v`; `keep` gets the pass's AheadView, for the facts.
  */
 export async function routeRunnable<C extends RouteCand>(v: RouteView, tasks: readonly C[], runnable: (batch: readonly C[]) => Promise<ReadonlySet<number>>, keep?: (ahead: AheadView) => void): Promise<Map<number, Route>> {
-  const order = claimOrder(tasks);
+  const order = claimOrder(tasks, v.score, v.now);
   const known = new Map<number, boolean>();
   for (;;) {
     const pass: RouteView = { ...v, pending: new Map(v.pending), interactivePending: new Map(v.interactivePending) };

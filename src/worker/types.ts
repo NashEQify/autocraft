@@ -29,6 +29,8 @@ export type TaskStep = {
   bare?: boolean;
   /** A Postgres server runs beside the step; only build pods provide one, so the container runtime refuses it. */
   postgres?: boolean;
+  /** A test runner that sets its concurrency from the pod's CPU request (Node test scripts), so build pods size it from its CPU-seconds. */
+  cpuFromRequest?: boolean;
 };
 
 export type StepResult = { step: string; exitCode: number | null; durationMs: number; timedOut: boolean; peakMemBytes?: number; oomKilled?: boolean };

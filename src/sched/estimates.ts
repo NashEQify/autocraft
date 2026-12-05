@@ -7,9 +7,14 @@
 //   build              a done gate build's start to its end, with its average cores and peak memory (TaskResult cpuMs, peakMemBytes)
 //   github             the done GitHub writes of an ended task's jobs (audit rows by jobId), zeros included
 // External CI has no source yet. The reader (src/data/sched/estimates.ts estimateOf) falls back from the repo's row to the kind's
-// to DEFAULT_ESTIMATES, taking a row only with AUTO_MIN_BUILDS samples.
+// to DEFAULT_ESTIMATES, taking a row only with AUTO_MIN_BUILDS samples. The same job replaces merge_odds: of the pull request tasks
+// that ended in the window on items merged or closed by now, per merge stage of the score (src/sched/score.ts), how many merged.
 import type { Db } from "../db/index.ts";
-import { ANY_REPO, forgetEstimates, loadEstimateSamples, replaceEstimates, type EstimateRow, type EstimateSamples } from "../data/sched/index.ts";
+import {
+  ANY_REPO, forgetEstimates, forgetMergeOdds, loadEstimateSamples, loadMergeOddsSamples, replaceEstimates, replaceMergeOdds,
+  type EstimateRow, type EstimateSamples, type MergeOddsRow, type MergeOddsSample,
+} from "../data/sched/index.ts";
+import type { MergeStage } from "./score.ts";
 import { KIND_STAGES, type StageResource, type TaskKind } from "../task/contract.ts";
 import type { TaskResult } from "../../web/src/api/types.ts";
 
@@ -101,11 +106,39 @@ export function estimateRows(s: EstimateSamples): EstimateRow[] {
   });
 }
 
-/** Measures the last ESTIMATE_DAYS days and replaces resource_estimates, then drops this process's cached table; returns the row count. */
+/**
+ * The merge stage (src/sched/score.ts MergeStage) a pull request task was at when it was made: an approval for merge before it (a
+ * pushing task or a review), else a start before it, else none. The item's approval and start as they stand now: one withdrawn
+ * since counts as never made.
+ */
+export function oddsStageOf(s: Pick<MergeOddsSample, "pushes" | "createdAt" | "approvedAt" | "startedAt">): MergeStage {
+  if (s.approvedAt !== null && s.approvedAt <= s.createdAt) return s.pushes ? "approved-push" : "approved-review";
+  return s.startedAt !== null && s.startedAt <= s.createdAt ? "started-pr" : "unstarted-pr";
+}
+
+/** The rows of merge_odds from the samples: per merge stage with samples, how many and how many of them merged. */
+export function mergeOddsRows(samples: readonly MergeOddsSample[]): MergeOddsRow[] {
+  const by = new Map<MergeStage, MergeOddsRow>();
+  for (const s of samples) {
+    const stage = oddsStageOf(s);
+    const r = by.get(stage) ?? by.set(stage, { stage, n: 0, merged: 0 }).get(stage)!;
+    r.n++;
+    if (s.merged) r.merged++;
+  }
+  return [...by.values()];
+}
+
+/**
+ * Measures the last ESTIMATE_DAYS days and replaces resource_estimates and merge_odds, then drops this process's cached tables;
+ * returns the estimate row count.
+ */
 export async function refreshEstimates(db: Db, nowMs: number = Date.now()): Promise<number> {
-  const samples = await loadEstimateSamples(db, { since: new Date(nowMs - ESTIMATE_DAYS * 86400_000).toISOString(), buildSteps: BUILD_STAGES });
+  const since = new Date(nowMs - ESTIMATE_DAYS * 86400_000).toISOString(), at = new Date(nowMs).toISOString();
+  const [samples, odds] = await Promise.all([loadEstimateSamples(db, { since, buildSteps: BUILD_STAGES }), loadMergeOddsSamples(db, { since })]);
   const rows = estimateRows(samples);
-  await replaceEstimates(db, rows, new Date(nowMs).toISOString());
+  await replaceEstimates(db, rows, at);
+  await replaceMergeOdds(db, mergeOddsRows(odds), at);
   forgetEstimates(db);
+  forgetMergeOdds(db);
   return rows.length;
 }
