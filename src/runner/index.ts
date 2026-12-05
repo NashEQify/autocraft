@@ -111,13 +111,16 @@ async function serve(): Promise<void> {
   stalls.step("the worker API start");
   // A single-process install (SQLite, or AUTOCRAFT_JOB_WORKER=inline) runs the job worker in this process, on the runner's database
   // handle, so job_host `workers` runs the same code as the worker pods; it claims only while job_host is `workers`.
-  const worker = db.dialect === "sqlite" || envVar("JOB_WORKER") === "inline" ? await inlineJobWorker(db) : null;
+  // The two share a holder id, so each leaves the other's jobs alone when it takes back expired leases.
+  const worker = db.dialect === "sqlite" || envVar("JOB_WORKER") === "inline" ? await inlineJobWorker(db, (id) => runner.runs(id)) : null;
   const runner = new Runner({ db, lockFile: lock, maxJobs: Number(envVar("RUNNER_JOBS")) || DEFAULT_MAX_JOBS, ...(worker && { alsoMine: (id: number) => worker.host.mine(id) }) });
   // Fencing: a leader that lost its lease starts nothing more, kills its jobs and exits at once, so its container restarts
   // as a standby. Its writes already fail (src/db/fence.ts); the new leader resumes the jobs as after a crash. GitHub and
   // Kubernetes calls already in flight finish; the pod launcher checks the fence before each Kubernetes change.
   const fenced = () => {
     runner.abandon();
+    // The in-process worker's jobs too: its isolated ones have process groups of their own, which this process's exit would leave running.
+    void worker?.host.abandon();
     stalls.check();
     writeSync(2, `runner: lost the leader lease (${String((lease.lost.reason as Error | undefined)?.message ?? "")}); jobs killed, exiting\n`);
     process.exit(LOST_LEADER_EXIT);
@@ -198,10 +201,10 @@ async function serve(): Promise<void> {
 }
 
 /** The job worker of a single-process install (src/jobworker/main.ts), with each in-process job's output in its own log. */
-async function inlineJobWorker(db: Awaited<ReturnType<typeof openDb>>): Promise<import("../jobworker/main.ts").JobWorker> {
+async function inlineJobWorker(db: Awaited<ReturnType<typeof openDb>>, alsoMine: (id: number) => boolean): Promise<import("../jobworker/main.ts").JobWorker> {
   const [{ JobWorker }, { routeConsoleToJobs }, { logsDir }] = await Promise.all([import("../jobworker/main.ts"), import("./job-scope.ts"), import("./job-log.ts")]);
   routeConsoleToJobs();
-  const worker = new JobWorker({ db, dbTarget: dbTarget(), logs: logsDir() });
+  const worker = new JobWorker({ db, dbTarget: dbTarget(), logs: logsDir(), alsoMine });
   console.log(`runner: job worker in this process as ${worker.holder}, ${worker.room} jobs at once`);
   return worker;
 }
@@ -247,6 +250,7 @@ async function toolHost(args: string[]): Promise<void> {
   const { SETTINGS, readConfig, saveSettings } = await import("../data/control/index.ts");
   const db = await openDb();
   const key = SETTINGS.workspaceToolHost.name;
+  if (to === "job" && (await readConfig(db, [SETTINGS.jobHost.name])).jobHost === "workers") die("job_host is workers: job workers serve workspace tool calls only while the pool does; run `runner job-host runner` first");
   if (to === "job" && (await readConfig(db, [SETTINGS.runnerPark.name])).runnerPark) die("runner_park is on: jobs park only while the pool serves workspace tool calls; run `runner park off` and `runner unpark` first");
   if (to === "job") {
     const { loadScaleCounts } = await import("../data/jobs/index.ts");
@@ -284,6 +288,7 @@ async function park(args: string[]): Promise<void> {
   const { SETTINGS, readConfig, saveSettings } = await import("../data/control/index.ts");
   const db = await openDb();
   const key = SETTINGS.runnerPark.name;
+  if (to === "off" && (await readConfig(db, [SETTINGS.jobHost.name])).jobHost === "workers") die("job_host is workers: a waiting job would hold a job worker's room; run `runner job-host runner` first");
   if (to === "on" && (await readConfig(db, [SETTINGS.workspaceToolHost.name])).workspaceToolHost !== "pool") die("workspace_tool_host is not pool: a job serving its own calls' tools cannot park; run `runner tool-host pool` first");
   if (to !== undefined) await saveSettings(db, [{ key, value: to === "on" ? "1" : null }], "cli", { action: "runner-park", target: key, details: { park: to } });
   console.log(`runner_park is ${(await readConfig(db, [key])).runnerPark ? "on" : "off"}${to === "off" ? "; `runner unpark` wakes the jobs parked now" : ""}`);

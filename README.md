@@ -155,7 +155,7 @@ autocraft-server dash serve
 Sign in at the base URL. Further users are added on the Access page or with `autocraft-server access add <login> [--maintainer]`. Then, on the dashboard:
 
 1. Repos page: approve each repo for the writes you want (labels, comments, fixing, pushing, merging) and switch its pipeline on.
-2. Run the runner: `autocraft-server runner serve`. It is the only process that runs steps.
+2. Run the runner: `autocraft-server runner serve`. It runs the pipeline steps, unless the setting `job_host` is `workers`: then it dispatches them to the job workers, which run them ([Job workers](docs/operations.md#job-workers)).
 3. Pipeline page: turn the pipeline on, or `autocraft-server pipeline on`. Set daily limits with `autocraft-server pipeline limit <step> --per-day N`.
 
 `AUTOCRAFT_DEV_AUTH=1 autocraft-server dash serve` starts a local server with a fake GitHub sign-in on `127.0.0.1:8994`, with no secrets file.

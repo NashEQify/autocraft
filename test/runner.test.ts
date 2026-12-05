@@ -392,7 +392,10 @@ describe("runner", () => {
       const dispatched = async () => (await rows()).filter((r) => r.dispatched_at !== null);
       await w.tick();
       assert.deepEqual(await dispatched(), [], "with no job worker running nothing is dispatched");
-      const beat = (room: number) => beatJobWorker(wDb, { id: "pod-x:1", version: "v", saved_version: 1, started_at: now(), beat_at: now(), active: 0, room, rss_mb: 100, lag_ms: 0, draining: false, over_since: null });
+      const beat = (room: number, over: string | null = null) => beatJobWorker(wDb, { id: "pod-x:1", version: "v", saved_version: 1, started_at: now(), beat_at: now(), active: 0, room, rss_mb: 100, lag_ms: 0, draining: false, over_since: over });
+      await beat(2, now());
+      await w.tick();
+      assert.deepEqual(await dispatched(), [], "a worker over its limits claims nothing, so its free room takes nothing");
       await beat(2);
       await w.tick();
       const first = await dispatched();
@@ -403,6 +406,31 @@ describe("runner", () => {
       await beat(2);
       await w.tick();
       assert.equal((await dispatched()).length, 2, "the dispatched jobs no worker claimed yet take the room");
+
+      // A worker claims the job ahead: the one behind keeps its rank, its order being unchanged.
+      const [head, behind] = (await dispatched()).sort((a, b) => Number(a.dispatch_rank) - Number(b.dispatch_rank));
+      await wDb.run(wDb.k.updateTable("jobs").set({ state: "running", held_by: "pod-x:1", held_until: new Date(Date.now() + 60_000).toISOString() }).where("id", "=", head!.id));
+      await beat(2);
+      await w.tick();
+      assert.equal((await rows()).find((r) => r.id === behind!.id)!.dispatch_rank, behind!.dispatch_rank, "its rank is not rewritten");
+      await wDb.run(wDb.k.updateTable("jobs").set({ state: "queued", held_by: null, held_until: null }).where("id", "=", head!.id));
+
+      // A dispatched job whose step is gone (a deploy removed it) is failed, as no worker claims it.
+      const gone = Number((await wDb.get(wDb.k.insertInto("jobs").values({ step: "no-such-step", params: "{}", requested_by: "boss", requested_at: now(), state: "queued", dispatched_at: now(), dispatch_rank: 1 }).returning("id")))!.id);
+      await w.tick();
+      assert.equal((await wDb.get(wDb.k.selectFrom("jobs").select("state").where("id", "=", gone)))!.state, "failed");
+
+      // Under inflight, a new task job dispatched and not claimed yet holds its place under the limit.
+      await saveSettings(wDb, [{ key: "task_admission", value: "inflight" }, { key: "task_admission_limit", value: "1" }], "test");
+      const tasks: number[] = [];
+      for (const task of [1, 2]) tasks.push(Number((await wDb.get(wDb.k.insertInto("jobs").values({ step: "task", params: JSON.stringify({ task }), requested_by: "boss", requested_at: now(), state: "queued" }).returning("id")))!.id));
+      const sentTasks = async () => (await wDb.all(wDb.k.selectFrom("jobs").select("id").where("id", "in", tasks).where("dispatched_at", "is not", null))).length;
+      await beat(24);
+      await w.tick();
+      await beat(24);
+      await w.tick();
+      assert.equal(await sentTasks(), 1, "one task run in flight at a limit of 1");
+      await wDb.run(wDb.k.updateTable("jobs").set({ state: "cancelled" }).where("id", "in", tasks));
 
       // A runner restart: a job a live worker holds is left to it, with its work lease and its call; one whose lease ran out is taken back.
       const live = Number((await wDb.get(wDb.k.insertInto("jobs").values({ step: "test-echo", params: "{}", requested_by: "boss", requested_at: now(), state: "running", started_at: now(), held_by: "pod-x:1", held_until: new Date(Date.now() + 60_000).toISOString(), hold_epoch: 1, dispatched_at: now(), dispatch_rank: 1 }).returning("id")))!.id);

@@ -6,7 +6,7 @@
 // drain and its event-loop delay and memory are under WORKER_LAG_MAX_MS and workerMaxMb, it claims up to its room
 // (AUTOCRAFT_JOB_WORKER_JOBS) with claimReady, whose block rules in the database keep exclusive steps one at a time across workers.
 // It claims only the jobs the runner dispatched (src/data/jobs/queue.ts dispatchJobs), in the runner's order; a woken or resumed
-// job keeps its dispatch. `runner serve` runs one in its own process on single-process installs (src/runner/index.ts).
+// job keeps its dispatch. On single-process installs `runner serve` runs one inside the runner's process (src/runner/index.ts).
 // Its jobs run in this process (src/runner/job-host.ts, mode `inproc`); a step flagged `isolate` runs in a process of its own.
 // It hosts workspace tool calls as a pool worker does (src/build/workspace-host.ts) while job_host is `workers`.
 //
@@ -73,6 +73,8 @@ export type JobWorkerOptions = {
   killAfterMs?: number;
   /** How long an ended job's leftover work may run on before the worker drains (default SETTLE_MS). */
   settleMs?: number;
+  /** Jobs another host of this process runs under the same holder (the runner's, in-process mode): the take-back of expired leases leaves them alone. */
+  alsoMine?: (id: number) => boolean;
   log?: (line: string) => void;
 };
 
@@ -89,6 +91,7 @@ export class JobWorker {
   jobHost: "runner" | "workers" = "runner";
   private readonly log: (line: string) => void;
   private readonly pollMs: number;
+  private readonly alsoMine: (id: number) => boolean;
   private readonly lag = monitorEventLoopDelay({ resolution: 20 });
   private lagMs = 0;
   private rssMb = 0;
@@ -111,6 +114,7 @@ export class JobWorker {
     this.log = o.log ?? ((l) => console.log(`jobworker: ${l}`));
     this.room = o.room ?? jobWorkerRoom();
     this.pollMs = o.pollMs ?? POLL_MS;
+    this.alsoMine = o.alsoMine ?? (() => false);
     mkdirSync(o.logs, { recursive: true });
     this.host = new JobHost({
       db: o.db, dbTarget: o.dbTarget, logs: o.logs, killAfterMs: o.killAfterMs ?? 10_000, log: this.log,
@@ -181,7 +185,7 @@ export class JobWorker {
       await host.copyRunningLogs();
     });
     await this.part("wake parked jobs", () => wakeDueJobs(db));
-    await this.part("expired job leases", () => reclaimExpired(db, { skip: (id) => host.mine(id), stop: (r) => host.stopLeft(r), log: this.log }));
+    await this.part("expired job leases", () => reclaimExpired(db, { skip: (id) => host.mine(id) || this.alsoMine(id), stop: (r) => host.stopLeft(r), log: this.log }));
     const cfg = await freshConfig(db, [SETTINGS.jobHost.name, SETTINGS.pipelineEnabled.name, SETTINGS.stepParallel.name, SETTINGS.sessionCapMinutes.name]);
     this.jobHost = cfg.jobHost;
     // While the pipeline drains nothing new starts; automatic jobs wait while it is off (as the runner's start pass).

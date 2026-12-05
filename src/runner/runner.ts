@@ -7,8 +7,8 @@
 // unfinished back in the queue to resume (src/runner/resuming.ts).
 // Under the setting job_host `workers` it runs no job: its start pass dispatches the jobs it would start to the job workers
 // (src/jobworker/main.ts, src/data/jobs/queue.ts dispatchJobs), within their room, and it keeps only its singletons (planner,
-// scheduler, core, sync, CI, expired leases). It then starts no worker pool and no tool host, and leaves the ends, cancels and
-// wakes of jobs to the workers once it holds no job of its own.
+// scheduler, core, sync, CI, expired leases). It then starts no worker pool and no tool host, and leaves the wakes of parked jobs
+// to the workers, and the ends and cancels of jobs once it holds no job of its own. Pool workers it started before are still checked.
 import { JobLogCopy, logsDir, pruneJobLogs } from "./job-log.ts";
 import { mkdirSync, utimesSync } from "node:fs";
 import { homedir } from "node:os";
@@ -219,6 +219,11 @@ export class Runner {
     return this.host.running;
   }
 
+  /** A job the runner's own job host runs, or has yet to record the end of. */
+  runs(id: number): boolean {
+    return this.host.mine(id);
+  }
+
   /** This process as the holder of its jobs' leases (src/build/holder.ts). */
   get holder(): string {
     return this.host.holder;
@@ -238,11 +243,12 @@ export class Runner {
    * Jobs left `running` belong to a runner that is gone: what is left of their processes is stopped and each job resumes
    * (resumeJob), or ends cancelled (a cancel was asked) or failed (it may not resume). The remote calls and agent runs of
    * resuming jobs and of open task runs stay; other calls of jobs, model-queue waits and work leases of the gone runner end.
-   * A job a live job worker holds is left to it (src/runner/lifecycle.ts mayRecover). Under job_host `workers`, or with a job
-   * worker in this process, those ends are scoped to the jobs it takes (recoverJobs `scoped`): a worker may claim meanwhile.
+   * A job a live job worker holds is left to it (src/runner/lifecycle.ts mayRecover). Under job_host `workers` those ends are
+   * scoped to the jobs it takes (recoverJobs `scoped`): a worker may claim meanwhile. The job worker in this process starts only
+   * after (`serve`), so it alone scopes nothing.
    */
   async recover(): Promise<number> {
-    const scoped = this.alsoMine !== null || (await freshConfig(this.db, [SETTINGS.jobHost.name])).jobHost === "workers";
+    const scoped = (await freshConfig(this.db, [SETTINGS.jobHost.name])).jobHost === "workers";
     return await recoverJobs(this.db, { skip: (id) => this.mine(id), stop: (r) => this.host.stopLeft(r), log: this.o.log, scoped });
   }
 
@@ -336,7 +342,8 @@ export class Runner {
     const hosting = !workers || this.host.running.size > 0 || this.host.unrecorded.size > 0;
     try {
       if (!hosting) {
-        // Nothing of its own to cancel or stop.
+        // Nothing of its own to cancel or stop. Pool workers started under `runner` still run and host workspaces: they are checked.
+        this.host.checkPool();
       } else if (wave) {
         await section("running", async () => {
           await this.host.checkRunning(wave.jobs.running);
@@ -701,7 +708,8 @@ export class Runner {
    * claim them in this pass's order. Its job processes are the fresh workers' room (loadDispatchRoom), not the job cap, and with no
    * ceiling of its own: task runs keep the in-flight limit under `inflight`. The running jobs, and the dispatched jobs no worker has
    * claimed yet, take that room. A job already dispatched (a woken or resumed one keeps its dispatch) passes the room check and only
-   * gets its new place in the order; each unclaimed Claude one holds a slot of the model queue's room, as a start does.
+   * takes its place in the order; each unclaimed Claude one holds a slot of the model queue's room, as a start does, and each new
+   * unclaimed task job is in flight. One whose step this build lacks is failed.
    */
   private async startJobs(read: TickReads): Promise<void> {
     this.admissionIdle = null;
@@ -751,9 +759,11 @@ export class Runner {
     const isClaude = (step: StepDef, params: string): boolean => {
       try { return usesClaude(modelsOf(step, JSON.parse(params) as Params)); } catch { return false; }
     };
+    // A dispatched job whose step this build lacks is failed here: no worker claims it, and the loop below skips dispatched jobs.
+    const gone = new Set(workers ? queued.filter((q) => q.dispatched && !steps.has(q.step)).map((q) => q.id) : []);
     // Under `workers`: the dispatched jobs no worker has claimed yet run soon, so they count as running for the block rules and the
     // room, beside the running jobs this runner does not run (the workers').
-    const unclaimed = workers ? queued.filter((q) => q.dispatched) : [];
+    const unclaimed = workers ? queued.filter((q) => q.dispatched && !gone.has(q.id)) : [];
     for (const q of unclaimed) running.push({ id: q.id, step: q.step, state: "running", repo: q.repo, number: numberOfParams(q.params), params: q.params, items: null, requested_by: q.requested_by, resumes: q.resumes, cancel_requested_at: null, started_at: null, pid: null });
     let busy = workers ? running.filter((j) => !this.running.has(j.id)).length : 0;
     // The job processes now: the runner's own, or under `workers` the room the workers' jobs take.
@@ -766,6 +776,8 @@ export class Runner {
     if (workers) {
       // A dispatched Claude job holds a slot of a Task Runner that would take its calls until a worker claims it, as a start does.
       for (const q of unclaimed) {
+        // A new task job is in flight from its dispatch; taskCounts counts a queued one only once it has resumed.
+        admitted(adm, { task: q.step === "task", resumed: q.resumes > 0 });
         const step = steps.get(q.step);
         if (step && isClaude(step, q.params) && roomGated(adm, q.step === "task")) rooms.take(step.priority ?? 0, jobCalls(q.step, q.repo, q.params));
       }
@@ -779,7 +791,8 @@ export class Runner {
       }
     }
     const pids: Promise<unknown>[] = [];
-    const failed: { id: number; error: string }[] = [];
+    const noStep = "This step does not exist in this build.";
+    const failed: { id: number; error: string }[] = [...gone].map((id) => ({ id, error: noStep }));
     // The task jobs the job processes' cap left queued, for the idle-while-waiting check (admissionIdle).
     const held: QueuedJob[] = [];
     // Under `workers`: the jobs this pass dispatches.
@@ -805,7 +818,7 @@ export class Runner {
         }
         const step = steps.get(q.step);
         if (!step) {
-          failed.push({ id: q.id, error: "This step does not exist in this build." });
+          failed.push({ id: q.id, error: noStep });
           continue;
         }
         // The claim checks the same rules in one statement; this test spares the model-queue questions for a job that cannot start.
@@ -844,11 +857,19 @@ export class Runner {
     } finally {
       await Promise.all(pids);
       await failQueued(this.db, failed);
-      // The dispatched jobs, those of earlier passes and this one's, take their places in this pass's order; only a place that
-      // changed is written.
+      // The dispatched jobs, those of earlier passes and this one's, are ranked in this pass's order. A job keeps its rank while it
+      // still sorts after the one before it (by rank, then id, as claimReady reads them), so jobs claimed ahead of it change nothing;
+      // only the others are written.
       if (workers) {
-        const order = queued.filter((q) => q.dispatched || picked.has(q.id)).map((q, i) => ({ q, rank: i + 1 }));
-        const n = await dispatchJobs(this.db, order.filter(({ q, rank }) => picked.has(q.id) || q.rank !== rank).map(({ q, rank }) => ({ id: q.id, rank })));
+        const ranks: { id: number; rank: number }[] = [];
+        let last = { id: 0, rank: 0 };
+        for (const q of queued) {
+          if (!picked.has(q.id) && (!q.dispatched || gone.has(q.id))) continue;
+          const kept = q.dispatched && q.rank !== null && (q.rank > last.rank || (q.rank === last.rank && q.id > last.id)) ? q.rank : null;
+          last = { id: q.id, rank: kept ?? last.rank + 1 };
+          if (kept === null) ranks.push(last);
+        }
+        const n = await dispatchJobs(this.db, ranks);
         if (n && picked.size) this.o.log(`runner: dispatched ${picked.size} job${picked.size === 1 ? "" : "s"} to the job workers`);
       }
       // In the finally: a pass that ends with the job processes full returns from inside the loop.

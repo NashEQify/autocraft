@@ -91,8 +91,9 @@ export const SETTINGS = {
   workspaceToolHost: reg<"job" | "pool">("workspace_tool_host", "text", "job", { live: true, owner: "jobs", shown: false }, (r) => (r === "pool" ? "pool" : "job")),
   /**
    * Where jobs run: `runner`, the runner's own job host, or `workers`, the job worker processes (`autocraft-server jobworker
-   * serve`, src/jobworker/main.ts), which claim queued jobs only while it is `workers`. Read by the workers at every pass. Until the
-   * dispatch of issue 686 lands, the runner's own claim path ignores it and also claims every queued job under `workers`.
+   * serve`, src/jobworker/main.ts), which claim jobs only while it is `workers`. Under `workers` the runner starts nothing and
+   * dispatches the jobs it would start (src/data/jobs/queue.ts dispatchJobs); the workers claim only dispatched jobs. Read by the
+   * runner and the workers at every pass.
    */
   jobHost: reg<"runner" | "workers">("job_host", "text", "runner", { live: true, owner: "jobs", shown: false }, (r) => (r === "workers" ? "workers" : "runner")),
   writerLockDomains: reg("writer_lock_domains", "text", "none", { live: true, owner: "control", shown: false }, (r) => [...parseDomainClasses(r)].join(",") || "none"),

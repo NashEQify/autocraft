@@ -133,6 +133,21 @@ both("job leases are written and judged on the server's clock: a process whose c
   return null;
 });
 
+both("dispatchJobs wakes the workers for a newly dispatched job, not for a new rank alone", async (db) => {
+  const ids = await seedJobs(db, [{ step: "review", repo: "app" }]);
+  const notify = mock.method(db, "notify");
+  try {
+    await dispatchJobs(db, [{ id: ids[0]!, rank: 1 }]);
+    const woken = notify.mock.callCount();
+    assert.ok(woken > 0, "a dispatch wakes");
+    assert.equal(await dispatchJobs(db, [{ id: ids[0]!, rank: 2 }]), 1);
+    assert.equal(notify.mock.callCount(), woken, "a new rank alone does not");
+  } finally {
+    notify.mock.restore();
+  }
+  return null;
+});
+
 both("claimReady: two holders claim disjoint jobs, at once too, and a job whose work another claim took stays queued", async (db) => {
   const ids = await seedJobs(db, [
     { step: "review", repo: "app" }, { step: "review", repo: "app" }, { step: "review", repo: "lib" }, { step: "review", repo: "web" }, { step: "sync", repo: null }, { step: "review", repo: "doc" },

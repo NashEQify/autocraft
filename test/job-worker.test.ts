@@ -47,8 +47,8 @@ async function world(o: { host?: "runner" | "workers" | null; park?: boolean } =
     ...(o.park ? [{ key: "runner_park", value: "1" }, { key: "workspace_tool_host", value: "pool" }] : [])], "test");
   const lines: string[] = [];
   const workers: Worker[] = [];
-  const worker = async (holder: string, room = 4): Promise<Worker> => {
-    const w = new JobWorker({ db: t.dialect === "postgres" ? await t.open({ app: true }) : db, dbTarget: t.target, logs: join(dir, "logs"), holder, room, killAfterMs: 5000, log: (l) => lines.push(`${holder} ${l}`) });
+  const worker = async (holder: string, room = 4, alsoMine?: (id: number) => boolean): Promise<Worker> => {
+    const w = new JobWorker({ db: t.dialect === "postgres" ? await t.open({ app: true }) : db, dbTarget: t.target, logs: join(dir, "logs"), holder, room, killAfterMs: 5000, log: (l) => lines.push(`${holder} ${l}`), ...(alsoMine && { alsoMine }) });
     workers.push(w);
     return w;
   };
@@ -148,6 +148,19 @@ test("a job whose holder is gone is taken back by another worker once its lease 
     assert.equal(Number(end.crash_resumes), 1);
     assert.equal((await s.calls()).length, 1, "the resumed run asked no second call");
     assert.equal((await loadRun(w.db, s.run.id))!.end?.end, "outcome", "the task recorded its outcome, no failure");
+  } finally {
+    await w.close();
+  }
+});
+
+test("a worker in the runner's process does not take back a job the runner runs whose lease ran out", async () => {
+  const w = await world({ host: "runner" });
+  try {
+    const id = await queueIdle(w.db, "r1");
+    await w.db.run(w.db.k.updateTable("jobs").set({ state: "running", held_by: "runner:1", held_until: "2000-01-01T00:00:00.000Z", hold_epoch: 1 }).where("id", "=", id));
+    await (await w.worker("runner:1", 4, (job) => job === id)).pass();
+    const r = await w.row(id);
+    assert.deepEqual([r.state, r.held_by, Number(r.crash_resumes)], ["running", "runner:1", 0]);
   } finally {
     await w.close();
   }
