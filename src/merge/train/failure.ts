@@ -739,8 +739,9 @@ export async function handleFailures(ctx: PassCtx, train: Train, readings: Reado
 
 /** How long a red car keeps new cars off it, from its first failed job: whatever it waits for, cars stack on it again after that. */
 export const redHoldMs = (ciMs: number): number => Math.max(RED_HOLD_MIN_MS, 2 * ciMs);
+// A car failed through its build stores no firstFailedAt; its last update stands in, so every hold ends.
 const redHolds = (ctx: PassCtx, car: Car): boolean =>
-  car.firstFailedAt === null || ctx.now.getTime() < Date.parse(car.firstFailedAt) + redHoldMs(ctx.params.ciMs);
+  ctx.now.getTime() < Date.parse(car.firstFailedAt ?? car.updatedAt) + redHoldMs(ctx.params.ciMs);
 
 /**
  * The train after handleFailures, and the car known not to land as it is (`red`): its new failures stay while it waits for its
