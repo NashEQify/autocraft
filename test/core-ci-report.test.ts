@@ -174,3 +174,41 @@ test("a repo with no CI: AutoCraft's build and test is the head's check, and the
   assert.equal((await waitsDue(db, at(20), { after: at(10) })).length, 0);
   assert.deepEqual(await waitsDue(db, at(31), { after: at(20) }), [item]);
 });
+
+test("a CI wait with no check running settles on the stored checks: fork runs left waiting, a resolved fork whose checks all skipped", async () => {
+  // A fork's head whose checks all passed, while a run that appeared after AutoCraft's approval still waits for one.
+  const green = { state: "pending" as const, total: 10, running: 0, forkRunsAwaiting: true, forkRunsSig: 41, held: { state: "green" as const, since: at(0), boundMs: 2 * 3_600_000 } };
+  const fork = { github: { ...pr(at(0), {}).github, fork: true } };
+  const before = waitOf(next({ ...pr(at(30), green), ...fork }));
+  assert.equal(before.wait.kind, "ci");
+  // The approval of runs that wait after an earlier one is a new write, and the wait names when it settles; the timer brings it back then.
+  assert.ok(before.effects.some((e) => e.kind === "approve-runs" && e.key?.endsWith(":41")));
+  const settleBy = (before.wait.detail as { settleBy?: string }).settleBy;
+  assert.ok(settleBy && Date.parse(settleBy) > Date.parse(at(30)));
+  const after = next({ ...pr(new Date(Date.parse(settleBy) + 60_000).toISOString(), green), ...fork });
+  assert.equal(after.type, "merge", after.why);
+  assert.match(after.why, /stored checks/);
+  // Red stored checks go to the CI fix, as when CI settles.
+  const red = next({ ...pr(at(200), { ...green, held: { ...green.held, state: "red" }, failing: [{ id: "check:test", check: "test" }], failingChecks: ["test"], noNewFailures: false }), ...fork });
+  assert.ok(red.type === "start-task" && red.task.kind === "ci-fix", red.why);
+  // A check still running keeps the wait.
+  assert.equal(next({ ...pr(at(200), { ...green, running: 1 }), ...fork }).type, "wait");
+
+  // A conflicting fork whose conflict AutoCraft resolved on its side: GitHub runs no workflow there and shows its one check skipped.
+  const resolved: Partial<PrFacts> = {
+    github: { ...fork.github, maintainerCanModify: false },
+    landing: { to: "own-side", why: "edits-off", resolution: { commit: "c".repeat(40), base: "d".repeat(40), at: at(5) } },
+    merge: { ...pr(at(0), {}).merge, mergeable: "conflicting" },
+  };
+  const car = next({ ...pr(at(10), { state: "unreported", total: 1 }), ...resolved });
+  assert.equal(car.type, "merge", car.why);
+
+  // The timer re-plans a wait at its settle bound with no checks event.
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "ci-settle-")), "t.db"));
+  await db.run(db.k.insertInto("item_state").values({
+    repo: REPO, number: 7, kind: "pr", state: "waiting", goal: "merge", wait_kind: "ci", wait_ref: `head:${HEAD}`, wait_since: at(0),
+    wait_detail: JSON.stringify({ head: HEAD, running: 0, total: 10, settleBy: at(120) }), updated_at: at(0),
+  }));
+  assert.equal((await waitsDue(db, at(100), { after: at(90) })).length, 0);
+  assert.deepEqual(await waitsDue(db, at(121), { after: at(100) }), [{ repo: REPO, number: 7 }]);
+});
