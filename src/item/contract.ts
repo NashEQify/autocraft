@@ -643,6 +643,12 @@ export type Tries = {
   notOurs?: { taskId: number; tests: string[] }[];
   /** `update`: the default-branch heads (as the mirror read them) of the updates next() started at the head after such an end (TaskTrigger.notOurs). */
   updatedFor?: (string | null)[];
+  /**
+   * `update`: the newest update at the head found the default branch at `base` not merging cleanly (TaskResult.unclean), and no
+   * conflict task at the head has ended without failing since. next() check 13 starts `conflict` on it, whatever GitHub's
+   * mergeability says; a conflict that merged or found the merge clean ends it, so it cannot start another.
+   */
+  unclean?: { taskId: number; base: string };
 };
 /**
  * The key of `FactsBase.tries`: the kind, `do:<taskId>` for a do task, `ci-fix:car` for a merge train car's CI fix

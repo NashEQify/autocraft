@@ -225,7 +225,8 @@ async function behindBy(side: MergeSide): Promise<number> {
 
 /**
  * The harness merge of the default branch: a clean merge is pushed through the gate; a branch that already holds the default
- * branch head has nothing to do; a conflict fails the try, naming the files, so next() starts `conflict`; a branch that cannot
+ * branch head has nothing to do; a conflict ends it with nothing to do, naming the files (TaskResult.unclean), and next() starts
+ * `conflict` on that whatever GitHub's mergeability says; a branch that cannot
  * take the merge from AutoCraft (`pushTarget`) takes nothing, and the PR goes on through a merge batch. No model runs.
  *
  * The update a review takeover starts first (TaskTrigger.takeover) merges only a branch at least TAKEOVER_BEHIND_COMMITS behind
@@ -244,7 +245,10 @@ export async function runUpdate(db: Db, task: Task, run: TaskRun, deps: MergeDep
     }
     const target = await pushTarget(db, task, side, m.tree, deps.branch);
     if (target.to === "own-side" && target.found) return await landsOwnSide(db, task, target.found, deps.now ?? (() => new Date().toISOString()));
-    if (m.state === "conflict") return failed(`${side.defaultBranch} at ${short(side.defaultHead)} does not merge cleanly: conflicts in ${m.files.join(", ")}`);
+    if (m.state === "conflict") {
+      const summary = `${side.defaultBranch} at ${short(side.defaultHead)} does not merge cleanly: conflicts in ${m.files.join(", ")}. A conflict fix merges it.`;
+      return { end: "outcome", outcome: "nothing-to-do", result: { summary, unclean: { base: side.defaultHead, files: m.files } } };
+    }
     return await pushCleanMerge(db, task, run, side, m.tree, deps);
   } catch (e) {
     return harnessError(e);

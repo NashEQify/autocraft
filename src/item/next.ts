@@ -334,9 +334,12 @@ export function nextPr(f: PrFacts): Next {
   const resolved = resolutionHolds(f);
   const onto = f.merge.refused?.conflict;
   if (onto && !resolved) return ownSideConflict(f, onto.main);
-  if (f.merge.mergeable === "conflicting" && !resolved) {
+  // An update that found the default branch not merging cleanly (Tries.unclean) counts as a conflict: GitHub's mergeability lags
+  // behind the default branch, or is unknown.
+  const unclean = f.tries.update?.unclean;
+  if ((f.merge.mergeable === "conflicting" || unclean) && !resolved) {
     if (ownSide) return ownSideConflict(f, null);
-    if ((f.tries.update?.work ?? 0) > 0) return start(f, "conflict", null, {}, "The default branch does not merge cleanly");
+    if ((f.tries.update?.work ?? 0) > 0 || unclean) return start(f, "conflict", null, {}, "The default branch does not merge cleanly");
     return start(f, "update", null, {}, "The branch conflicts with the default branch");
   }
   const ci = f.ci;
@@ -1110,7 +1113,7 @@ function triggerHolds(f: Facts, kind: TaskKind): boolean {
   if (f.kind === "issue") return kind === "implement" ? f.implementationPr === null : true;
   switch (kind) {
     case "ci-fix": return f.ci.state === "red" || f.merge.ejected !== null || !!f.merge.carFix;
-    case "conflict": return f.merge.mergeable === "conflicting" || !!f.merge.refused?.conflict;
+    case "conflict": return f.merge.mergeable === "conflicting" || !!f.merge.refused?.conflict || !!f.tries.update?.unclean;
     case "update": return f.merge.mergeable === "conflicting";
     case "fix": return f.row.parts.some((p) => p.state === "planned");
     default: return true;
