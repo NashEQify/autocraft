@@ -56,6 +56,21 @@ export const freshReady = (s: RunnerSnapshot, r: RunnerRow, now: number): boolea
 export const takesCalls = (r: RunnerRow): boolean => r.role === "maintainer" || r.role === "operator";
 
 /**
+ * When `login`'s runners are back from a hold whose end they reported: the earliest future time among its runners that take
+ * calls and reported lately of a login refresh's or a usage hold's `until`, or a ready runner's harness login renewal
+ * (RunnerRow.loginRenewsAt). Null when none of them names one. Pure.
+ */
+export function heldUntil(s: RunnerSnapshot, login: string, nowMs: number): number | null {
+  const key = login.toLowerCase();
+  const ends = s.runners.filter((r) => r.login.toLowerCase() === key && takesCalls(r) && r.reportedAt !== null && r.reportedAt >= nowMs - STATUS_FRESH_MS).flatMap((r) => {
+    if ((r.readiness === "login-refresh" || r.readiness === "quota-held") && r.until !== null) return [Date.parse(r.until)];
+    if (r.readiness === "ready" && r.loginRenewsAt != null) return [r.loginRenewsAt];
+    return [];
+  }).filter((at) => Number.isFinite(at) && at > nowMs);
+  return ends.length ? Math.min(...ends) : null;
+}
+
+/**
  * A runner that is claiming: a lease of it heartbeat within LIVE_LEASE_MS, or its last claim that found nothing is within
  * IDLE_FRESH_MS. A runner that reports its status but claims nothing is not.
  */

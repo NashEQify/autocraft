@@ -93,6 +93,44 @@ both("giveBackCheck: a turn on a runner refreshing its login or holding for its 
   assert.equal(ready.unable(), false, "the runner takes calls again");
 });
 
+both("giveBackCheck: a runner that stops taking calls during a hold, or a hold that starts at the limit, gives the call back by the 2-minute rule", async ({ db }) => {
+  const q = queryDb(db);
+  const HOLD = 30 * 60_000, MIN = 60_000, at = NOW, iso = (ms: number) => new Date(ms).toISOString();
+  const [first, second] = await seedRunners(db, 2);
+  const set = async (token: number, o: { readiness: string; until?: number | null }) => {
+    await q.run(q.k.updateTable("main.remote_helpers").set({ readiness: o.readiness, until: o.until == null ? null : iso(o.until) }).where("token_id", "=", token));
+    dropSnapshotCache(db);
+  };
+  const reported = async (ms: number) => {
+    await q.run(q.k.updateTable("main.remote_helpers").set({ reported_at: ms, idle_claim_at: ms }).where("token_id", "in", [first!, second!]));
+    dropSnapshotCache(db);
+  };
+  const check = (login: string) => giveBackCheck(db, login, "org/b", "top", "slots", HOLD);
+
+  // A hold with a known end, then the runner is paused: the 2 minutes count from the pause, not from the old end.
+  await set(first!, { readiness: "login-refresh", until: at + 10 * MIN });
+  await reported(at);
+  const paused = check("u0");
+  assert.equal(await paused(at, 0), null);
+  assert.equal(paused.holding(), true);
+  await set(first!, { readiness: "paused" });
+  await reported(at + MIN);
+  assert.equal(await paused(at + MIN, MIN), null, "just paused");
+  assert.equal(paused.holding(), false);
+  assert.match((await paused(at + MIN + GIVE_BACK_AFTER_MS, MIN + GIVE_BACK_AFTER_MS)) ?? "", /not-ready/, "given back 2 minutes after the pause, long before the old end");
+
+  // A call 29 minutes in the queue whose runner then holds with no known end: the 2-minute rule, not an instant give-back.
+  const late = at + 29 * MIN;
+  await set(second!, { readiness: "ready" });
+  await reported(late);
+  const open = check("u1");
+  assert.equal(await open(late, 29 * MIN), null);
+  await set(second!, { readiness: "quota-held", until: null });
+  await reported(late + 2 * MIN);
+  assert.equal(await open(late + 2 * MIN, 31 * MIN), null, "the hold has just begun");
+  assert.match((await open(late + 2 * MIN + GIVE_BACK_AFTER_MS, 31 * MIN + GIVE_BACK_AFTER_MS)) ?? "", /quota-held/);
+});
+
 both("a bound call whose runner holds for its usage limit until a known time names that wait", async ({ db }) => {
   const q = queryDb(db);
   await q.run(q.k.insertInto("main.access").values({ login: "olga", role: "operator" }));

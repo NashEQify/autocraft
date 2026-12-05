@@ -175,7 +175,7 @@ function usageHoldOf(v: RemoteView, login: string): RunnerWait | null {
   const key = login.toLowerCase();
   if (v.snapshot.runners.some((r) => r.login.toLowerCase() === key && freshReady(v.snapshot, r, v.now))) return null;
   const w = runnerHoldOf(v, login);
-  return w.hold === "usage-limit" && w.until !== null ? w : null;
+  return w.hold === "usage-limit" && w.until !== null ? { ...w, login } : null;
 }
 
 /** The pool wait of an unbound call of a person's work (WhyCall.pool): while it is within POOL_ROOM_WAIT_MS and a shared runner reports room for it. */
