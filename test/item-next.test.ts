@@ -562,6 +562,25 @@ describe("next() on a pull request", () => {
     assert.ok(next2.type === "start-task" && next2.task.kind === "update" && next2.task.trigger.notOurs?.main === "eee9999");
   });
 
+  test("an unclean merge of the default branch counts as a conflict only while the default branch stays at that head", () => {
+    // An update found main at fff0000 not merging cleanly while GitHub calls the PR mergeable, and two conflict fixes failed.
+    const facts = (defaultHead: string, question: Question | null = null) => pr({
+      row: approved(), review: { ...pr().review, finalCovered: true }, github: { ...pr().github, defaultHead }, question,
+      tries: {
+        update: { head: "aaa1111", since: null, work: 0, infra: 0, unclean: { taskId: 60, base: "fff0000" } },
+        conflict: { head: "aaa1111", since: null, work: 2, infra: 0, lastTaskId: 62 },
+      },
+    });
+    const asked = decide(facts("fff0000"));
+    assert.ok(asked.type === "ask" && asked.ask.cause.kind === "failed-twice" && asked.ask.cause.task === "conflict", JSON.stringify(asked));
+    const q: Question = { id: 9, item: { repo: REPO, number: 7 }, ...asked.ask, options: asked.ask.options ?? [], taskId: 62, askedAt: NOW, inbox: ["mira"], state: "open" };
+    assert.ok(causeHolds(q, facts("fff0000", q)), "the question holds while main is where the merge failed");
+    // Main moved on and GitHub calls the PR mergeable: the question is gone and the PR goes on to its merge.
+    assert.ok(!causeHolds(q, facts("eee9999", q)));
+    const moved = decide(facts("eee9999", q));
+    assert.ok(moved.type !== "ask" && !(moved.type === "start-task" && moved.task.kind === "conflict"), JSON.stringify(moved));
+  });
+
   test("a PR that depends on another PR, through the stored links: waits, is repinned once, asks on a cycle, and goes on past failed reads", async () => {
     const { connectDb } = await import("./helpers/raw-db.ts");
     const { computeLinks } = await import("../src/deps/links.ts");

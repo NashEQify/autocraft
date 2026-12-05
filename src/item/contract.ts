@@ -645,8 +645,9 @@ export type Tries = {
   updatedFor?: (string | null)[];
   /**
    * `update`: the newest update at the head found the default branch at `base` not merging cleanly (TaskResult.unclean), and no
-   * conflict task at the head has ended without failing since. next() check 13 starts `conflict` on it, whatever GitHub's
-   * mergeability says; a conflict that merged or found the merge clean ends it, so it cannot start another.
+   * conflict task at the head has ended without failing since. While the default branch is still at `base`, next() check 13
+   * starts `conflict` on it, whatever GitHub's mergeability says; a conflict that merged or found the merge clean ends it, so it
+   * cannot start another.
    */
   unclean?: { taskId: number; base: string };
 };
