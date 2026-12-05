@@ -22,7 +22,7 @@ export const ROUTES = {
   claim: "/api/remote/claim",
   /** Lease secret. Reply `TaskBundle`. */
   bundle: "/api/remote/bundle",
-  /** Runner credential. Body `HelperStatus`, reply `StatusReply`: the helper's readiness, sent on every change and at least every STATUS_EVERY_S while it runs. */
+  /** Runner credential. Body `HelperStatus`, reply `StatusReply`: the helper's readiness, sent on every change and at least every STATUS_EVERY_S while it runs. The reply carries the runner version the server serves, so a helper that holds back and claims nothing still learns of a newer one. */
   status: "/api/remote/status",
   /**
    * Lease secret. Body `Heartbeat`, reply `HeartbeatReply`, or 410 when the lease is gone (expired, cancelled, re-queued). Every lease
@@ -194,7 +194,7 @@ export type HelperStatus = {
   interactiveLane?: boolean;
 };
 /** The user's reserve, so a helper knows it before its first claim. */
-export type StatusReply = { ok: true; reserve: Reserve; /** As in ClaimReply. */ encodings?: Encoding[] };
+export type StatusReply = { ok: true; reserve: Reserve; /** As in ClaimReply. */ encodings?: Encoding[]; /** As in ClaimReply: the version of the Task Runner this server serves; a runner older than it may update itself. */ currentHelper?: string };
 
 /** One of the user's helpers (Task Runner credentials), for the Connect page and my_work: the session route GET /api/runners replies with these and more per runner. */
 export type HelperInfo = {

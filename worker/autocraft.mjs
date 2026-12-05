@@ -121,7 +121,7 @@ export const ENCODINGS = /** @type {const} */ (["gzip+base64"]);
  * @property {Machine} [machine]
  * @property {boolean} [interactiveLane]  whether `work` runs an interactive lane
  */
-/** @typedef {{ ok: true, reserve: Reserve, encodings?: Encoding[] }} StatusReply */
+/** @typedef {{ ok: true, reserve: Reserve, encodings?: Encoding[], currentHelper?: string }} StatusReply */
 /** @typedef {{ hostname: string, platform: string, arch: string }} Machine */
 /** @typedef {{ credentialHash: string, label: string, machine: Machine, helperVersion: string, scopes?: { agent?: boolean, answer?: boolean } }} LoginStart */
 /** @typedef {{ userCode: string, verifyUrl: string, interval: number, expiresIn: number }} LoginStartReply */
@@ -2905,6 +2905,7 @@ const helperStatusFile = () => join(cacheDir(), "status.json");
  * @property {UsageReading} [usage]
  * @property {Reserve} [reserve]  the effective reserve
  * @property {Reserve} [serverReserve]
+ * @property {string} [currentHelper]  the runner version the server serves, from its last status or claim reply; absent from an older server
  * @property {{ version: string, at: number, reason: string }} [refused]  the server refused this helper version
  * @property {{ at: number, from: string, to: string }} [update]  the last update `work` or `update` made
  * @property {{ version: string, at: number, reason: string }} [updateAvailable]  a newer runner exists that `work` did not apply (git checkout, opt-out) or is about to
@@ -3066,9 +3067,18 @@ async function sendStatus(cfg, harness, st, usage) {
       sent = { ...body, readiness: "harness-missing" };
       r = await apiRetrying(cfg.server, ROUTES.status, token, sent);
     }
-    updateHelperStatus((s) => ({ ...s, sentAt: Date.now(), sentKey: key, sent, ...(r?.reserve && { serverReserve: r.reserve }) }));
+    updateHelperStatus((s) => withCurrentHelper({ ...s, sentAt: Date.now(), sentKey: key, sent, ...(r?.reserve && { serverReserve: r.reserve }) }, r?.currentHelper));
     clearError("server");
   } catch (e) { noteError(msg(e), "server"); /* the next check sends it again */ }
+}
+
+/**
+ * The status file with the server's runner version from a reply; a reply without it (an older server) drops the stored one.
+ * @param {StatusFile} s @param {string | undefined} served
+ */
+function withCurrentHelper(s, served) {
+  const { currentHelper: _c, ...rest } = s;
+  return typeof served === "string" && served ? { ...rest, currentHelper: served } : rest;
 }
 
 /** During a long run: the last status again once it is STATUS_EVERY_MS old, so the server knows the helper is alive. */
@@ -3077,8 +3087,9 @@ async function keepStatusFresh() {
   if (!cfg.server || !token || !s.sent || (s.sentAt !== undefined && Date.now() - s.sentAt < STATUS_EVERY_MS)) return;
   try {
     const { lastError: _e, ...sent } = s.sent;
-    await apiRetrying(cfg.server, ROUTES.status, token, { ...sent, slots: capacity.slots, busy: capacity.busy, interactiveLane: capacity.interactive, ...errorField(), helperVersion: HELPER_VERSION, machine: machine() });
-    updateHelperStatus((x) => ({ ...x, sentAt: Date.now() }));
+    /** @type {StatusReply} */
+    const r = await apiRetrying(cfg.server, ROUTES.status, token, { ...sent, slots: capacity.slots, busy: capacity.busy, interactiveLane: capacity.interactive, ...errorField(), helperVersion: HELPER_VERSION, machine: machine() });
+    updateHelperStatus((x) => withCurrentHelper({ ...x, sentAt: Date.now() }, r?.currentHelper));
     clearError("server");
   } catch (e) { noteError(msg(e), "server"); /* next heartbeat */ }
 }
@@ -3401,13 +3412,17 @@ export function claimLaneFlags(fastLane, ownLane, withOwnLane, interactiveLane) 
  * A lease that comes back with a higher reserve than the one checked, which the usage no longer allows, is released.
  * `fastLane`: the claim comes from the fast-lane slot (Claim.fastLane); `ownLane`: from the own lane (Claim.ownLane). `requestId`:
  * a caller whose last claim failed in transit passes that claim's id again, so the server answers with the lease it may have taken.
- * @param {Config} cfg @param {number} [slot] @param {boolean} [fastLane] @param {string} [requestId] @param {AbortSignal} [signal] @param {boolean} [ownLane] @param {boolean} [withOwnLane] @param {boolean} [interactiveLane] @returns {Promise<ClaimReply | { held: Ready }>}
+ * `stageUpdate`: the work loop's way to stage a newer served runner; when it does, no claim is made and the result is a hold.
+ * @param {Config} cfg @param {number} [slot] @param {boolean} [fastLane] @param {string} [requestId] @param {AbortSignal} [signal] @param {boolean} [ownLane] @param {boolean} [withOwnLane] @param {boolean} [interactiveLane] @param {(served: string) => Promise<boolean>} [stageUpdate] @returns {Promise<ClaimReply | { held: Ready }>}
  */
-async function claimOnce(cfg, slot, fastLane = false, requestId = newClaimId(), signal = undefined, ownLane = false, withOwnLane = false, interactiveLane = false) {
+async function claimOnce(cfg, slot, fastLane = false, requestId = newClaimId(), signal = undefined, ownLane = false, withOwnLane = false, interactiveLane = false, stageUpdate = undefined) {
   const { server, agentToken } = needLogin(cfg);
   const ready = await checkReady(cfg);
   const cooled = ready.readiness === "cooled-off" && ready.quotaReady === true;
   if ((ready.readiness !== "ready" && !cooled) || !ready.adapter || !ready.detected) return { held: ready };
+  // The check above may have saved a newer served version (the status that ended a hold): stage it before a call on the old one.
+  const hint = stageUpdate && heldUpdateHint(readHelperStatus().currentHelper, HELPER_VERSION);
+  if (hint && await stageUpdate(hint)) return { held: { ...ready, reason: `updating to ${hint} before the next call` } };
   const adapter = ready.adapter, d = ready.detected, tiers = ready.models;
   const mac = process.platform === "darwin";
   const n = mac ? slot ?? pickSlot(slotBase()) : undefined;
@@ -3426,7 +3441,8 @@ async function claimOnce(cfg, slot, fastLane = false, requestId = newClaimId(), 
     throw e;
   }
   const raised = reply.reserve && JSON.stringify(effectiveReserve(reply.reserve, cfg.reserve)) !== JSON.stringify(ready.reserve);
-  if (reply.reserve) updateHelperStatus((s) => ({ ...s, serverReserve: reply.reserve }));
+  // The served version too: a cool-off or a raised reserve returns as a hold, whose check reads it from the status file.
+  updateHelperStatus((s) => withCurrentHelper(reply.reserve ? { ...s, serverReserve: reply.reserve } : s, reply.currentHelper));
   if (reply.lease) {
     /** @type {LeaseRecord} */
     const rec = { secret: reply.lease.secret, title: reply.lease.title, requiredHelper: reply.lease.requiredHelper, server, claimedAt: Date.now(), ...(root && { slot: n, root }) };
@@ -4743,7 +4759,7 @@ async function cmdWork(argv) {
       if (many && process.platform === "darwin" && !claimSlot) claimSlot = holdClaimSlot(slotBase(), offered);
       const slot = many ? claimSlot?.n : lifeSlot;
       let r;
-      try { r = await claimOnce(loadConfig(), slot, fastLane, claimId, ac.signal, ownLane, ownLaneOn, interactiveLane); claimId = newClaimId(); blockedRun = 0; } catch (e) {
+      try { r = await claimOnce(loadConfig(), slot, fastLane, claimId, ac.signal, ownLane, ownLaneOn, interactiveLane, async (served) => { await checkUpdate(served); return updating !== null; }); claimId = newClaimId(); blockedRun = 0; } catch (e) {
         if (ac.signal.aborted) return "stop";
         // A claim lost in transit may have leased a call: the next try sends the same id and gets that lease back.
         if (!transient(e)) claimId = newClaimId();
@@ -4762,9 +4778,13 @@ async function cmdWork(argv) {
         console.log(`claim failed: ${msg(e)}; retrying in ${Math.round(scaled(60_000) / 1000)} s`); await pause(scaled(60_000)); return null;
       }
       if ("held" in r) {
-        // An external wait on this machine: the usage is read again every minute, and the status kept fresh.
+        // An external wait on this machine: the usage is read again every minute, and the status kept fresh. A newer runner
+        // the server serves (its last status or claim reply) is staged now: the process updates and restarts while idle, so
+        // it takes no call on the old version when the hold ends.
         const line = heldLine(r.held);
         if (line !== heldSaid) { console.log(`not claiming: ${line}`); heldSaid = line; idleSaid = ""; }
+        const hint = heldUpdateHint(readHelperStatus().currentHelper, HELPER_VERSION);
+        if (hint) await checkUpdate(hint);
         await pause(holdRetryDelay());
         return null;
       }
@@ -6742,6 +6762,16 @@ export function inGitCheckout(file) {
 export function selfUpdateDecision(o) {
   if (compareVersions(o.served, o.current) <= 0) return "current";
   return o.enabled && !o.inGit ? "update" : "available";
+}
+
+/**
+ * The runner version a held `work` checks for an update: `served` (the server's runner version from its last reply) when it
+ * is newer than the running `current`, else undefined (the same or an older version, or none known).
+ * @param {unknown} served @param {string} current
+ * @returns {string | undefined}
+ */
+export function heldUpdateHint(served, current) {
+  return typeof served === "string" && served !== "" && compareVersions(served, current) > 0 ? served : undefined;
 }
 
 /** `work` asks the server again this long after finding no newer runner, and at most this long after a failed download. */
