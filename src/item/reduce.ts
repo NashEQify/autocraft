@@ -1405,6 +1405,12 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
         queued = null;
         break;
     }
+    // Out of the merge queue: the repo's pass is woken to take the PR out of any car that holds it. Compared with the stored row:
+    // the provisional row of a hold has the queue cleared already. A landing, and a step on the train's own event, need none.
+    const left = original.mergeQueued;
+    if (left && !queued && it.merged === null && event?.kind !== "merge-event") {
+      effects.push({ item, as: null, key: `leave-merge:${itemId(item)}:${left.head}:${at}`, kind: "leave-merge", head: left.head });
+    }
     const { state, wait } = stateOf(n, { ...row2, wait: original.wait });
     // A proposal stays open beside the workflow while its cause holds.
     const offered = !!proposalOf(facts.question) && causeHolds(facts.question!, facts);

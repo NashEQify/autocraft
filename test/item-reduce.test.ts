@@ -875,6 +875,34 @@ test("a hold sent as a command answers once the hold is stored, before the work 
   }
 });
 
+test("a hold of a queued PR wakes the merge pass, which takes it out of its car; a step that keeps it queued or lands it does not", async () => {
+  const db = await testDb();
+  try {
+    const mira = { login: "mira", at: T0, via: "github" as const };
+    const queuedRow = (n: number) => rowOf(n, { state: "waiting", goal: "merge", approved: mira, started: mira, acceptedHead: "h1", wait: runnerWait("mira"), mergeQueued: { head: "h1", at: T0 } });
+    const { s, deps } = world([queuedRow(1), queuedRow(2)], (f) => (f.row.parked ? { type: "done", state: "parked", why: "held" } : { type: "merge", head: "h1", hold: runnerWait("mira"), why: "every merge rule holds" }));
+    deps.applyCommands = (row, commands, by) => {
+      const hold = commands.some((c) => c.word === "hold");
+      return { row: hold ? { ...row, parked: { kind: "hold", by: by.login, at: at(1) } } : row, tasks: [], effects: [], cancel: [], queuedBehind: null, line: hold ? "held" : "nothing" };
+    };
+    // The landed PR had no conflict resolutions and no car fixes.
+    deps.resolutionBranches = async () => [];
+    deps.carFixesEnded = async () => [];
+    const leaves = () => s.effects.filter((e) => e.kind === "leave-merge");
+
+    await reduceItem(db, { item: key(1), at: at(1), key: "comment:h1", kind: "command", by: { login: "mira", at: at(1), via: "github" }, commands: [{ word: "hold" }], text: "hold" }, deps);
+    assert.equal(s.rows.get(itemId(key(1)))!.mergeQueued, null, "the held PR left the queue");
+    assert.deepEqual(leaves().map((e) => [itemId(e.item), e.kind === "leave-merge" ? e.head : null]), [[itemId(key(1)), "h1"]], "its leave wakes the pass, naming the head it was queued at");
+
+    await recheckItem(db, key(2), at(2), "recheck", { deps });
+    await reduceItem(db, { item: key(2), at: at(3), kind: "merge-event", event: { kind: "merged", item: key(2), head: "h1", sha: "m1", by: null } }, deps);
+    assert.equal(s.rows.get(itemId(key(2)))!.mergeQueued, null, "the landed PR left the queue");
+    assert.equal(leaves().length, 1, "neither a PR that stays queued nor one the train landed wakes the pass again");
+  } finally {
+    await db.close();
+  }
+});
+
 test("a merge car's CI fix that cannot go on ends failed and asks nobody: the car goes on with no fix", () => {
   const trigger: Task["trigger"] = { failingChecks: ["docs"], carFix: { car: 3, tip: "t1", base: "b1" } };
   const task: Task = {
