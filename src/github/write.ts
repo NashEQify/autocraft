@@ -672,32 +672,50 @@ export async function ghEditComment(w: Writer, g: CommentGrant, exec: Exec, acti
     ["api", "-X", "PATCH", `repos/${slugOf(o.repo)}/issues/comments/${o.commentId}`, "-F", "body=@-"], body);
 }
 
-/** A PR description's text as compared and edited: line ends as `\n`. */
+/** A PR description's text as compared: line ends as `\n`. */
 const lf = (s: string): string => s.replace(/\r\n?/g, "\n");
 
+/** Where `text` (whatever line ends it has) is in `body`, as far as the second place: none, one, or more than one. */
+function placesOf(body: string, text: string): { at: number; len: number }[] {
+  const re = new RegExp(lf(text).split("\n").map((l) => l.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("(?:\\r\\n|\\r|\\n)"), "g");
+  const first = re.exec(body);
+  if (!first) return [];
+  const at = { at: first.index, len: first[0].length };
+  re.lastIndex = first.index + 1;
+  const second = re.exec(body);
+  return second ? [at, { at: second.index, len: second[0].length }] : [at];
+}
+
 /**
- * The body after `edits`: each edit's `old` found exactly once is replaced; one whose `old` is gone and whose `new` is there
- * counts as made already (a resend after the edit). Otherwise the edit cannot be placed: its number and why.
+ * The body after `edits`, spliced into the body as it is (its line ends and every text no edit touches stay): each edit's `old`
+ * found exactly once is replaced, its new text written with the body's line ends. An edit already made counts as made: its new
+ * text is there and its `old` is gone or inside it (a resend after the edit), or it deletes text that is no longer there. An
+ * edit that cannot be placed is left out and named in `skipped` (its number and why); the others are made.
  */
-export function editedBody(body: string, edits: readonly { old: string; new: string }[]): { body: string } | { refused: string } {
-  let out = lf(body);
+export function editedBody(body: string, edits: readonly { old: string; new: string }[]): { body: string; skipped: string[] } {
+  const eol = body.includes("\r\n") ? "\r\n" : "\n";
+  const skipped: string[] = [];
+  let out = body;
   for (const [i, e] of edits.entries()) {
-    const old = lf(e.old), now = lf(e.new);
-    const at = out.indexOf(old);
-    if (at >= 0 && out.indexOf(old, at + 1) < 0) { out = `${out.slice(0, at)}${now}${out.slice(at + old.length)}`; continue; }
-    if (at < 0 && now && out.includes(now)) continue;
-    return { refused: `edit ${i + 1}: its text is ${at < 0 ? "not in the description" : "in the description more than once"}` };
+    const now = lf(e.new);
+    if (!e.old) { skipped.push(`edit ${i + 1}: it has no text to replace`); continue; }
+    const olds = placesOf(out, e.old);
+    if (now && placesOf(out, now).length && (!olds.length || now.includes(lf(e.old)))) continue;
+    if (olds.length === 1) { out = `${out.slice(0, olds[0]!.at)}${now.replace(/\n/g, eol)}${out.slice(olds[0]!.at + olds[0]!.len)}`; continue; }
+    if (!olds.length && !now) continue;
+    skipped.push(`edit ${i + 1}: its text is ${olds.length ? "in the description more than once" : "not in the description"}`);
   }
-  return { body: out };
+  return { body: out, skipped };
 }
 
 /**
  * Edits the title and description of one of AutoCraft's own PRs (a fix's description-only parts, effect `pr-description`). The PR
- * is read live first: one whose author is not AutoCraft's is refused, and so is an edit whose text is not in the body once
- * (editedBody). The rest of the body, its note line included, stays as it is; an edit already made is not made again, and with
- * nothing left to change nothing is sent. Audited as `core-pr-description`.
+ * is read live first: one whose author is not AutoCraft's is refused. An edit whose text is not in the body once is left out
+ * (editedBody) and named in `left`; the other edits and the title are still made, and when none can be made the call is refused.
+ * The rest of the body, its note line and line ends included, stays as it is, and only the new texts are scrubbed; an edit
+ * already made is not made again, and with nothing left to change nothing is sent. Audited as `core-pr-description`.
  */
-export async function ghEditOwnPr(w: Writer, g: GuardedItem, exec: Exec, o: { repo: string; number: number; title?: string; edits: readonly { old: string; new: string }[] }, details: Details = {}): Promise<ExecResult | { refused: string } | { unchanged: string }> {
+export async function ghEditOwnPr(w: Writer, g: GuardedItem, exec: Exec, o: { repo: string; number: number; title?: string; edits: readonly { old: string; new: string }[] }, details: Details = {}): Promise<(ExecResult & { left?: string[] }) | { refused: string } | { unchanged: string }> {
   covers(g, o.repo, o.number);
   exec = await laneExec(w, g, exec);
   const ref = refOf(o.repo, o.number);
@@ -708,16 +726,16 @@ export async function ghEditOwnPr(w: Writer, g: GuardedItem, exec: Exec, o: { re
   const author = pr.user?.login ?? null;
   if (!(await ownLoginTest(w.db, o.repo))(author)) return { refused: `${ref}: its author ${author ?? "(unknown)"} is not AutoCraft, so its description is not edited` };
   const body = pr.body ?? "";
-  const edited = editedBody(body, o.edits);
-  if ("refused" in edited) return { refused: `${ref}: ${edited.refused}` };
+  const edited = editedBody(body, o.edits.map((e) => ({ old: e.old, new: scrub(e.new) })));
   const title = o.title ? scrub(o.title) : undefined;
   const patch: { title?: string; body?: string } = {
     ...(title && title !== pr.title && { title }),
-    ...(edited.body !== lf(body) && { body: scrub(edited.body) }),
+    ...(edited.body !== body && { body: edited.body }),
   };
-  if (!Object.keys(patch).length) return { unchanged: `${ref}: the description already says it` };
-  return viaGh(w, idOf(w, g), exec, "core-pr-description", ref, { ...details, ...patch },
+  if (!Object.keys(patch).length) return edited.skipped.length ? { refused: `${ref}: ${edited.skipped.join("; ")}` } : { unchanged: `${ref}: the description already says it` };
+  const sent = await viaGh(w, idOf(w, g), exec, "core-pr-description", ref, { ...details, ...patch, ...(edited.skipped.length && { skipped: edited.skipped }) },
     ["api", "-X", "PATCH", `repos/${slugOf(o.repo)}/pulls/${o.number}`, "--input", "-"], JSON.stringify(patch));
+  return edited.skipped.length ? { ...sent, left: edited.skipped } : sent;
 }
 
 /** Opens a PR from the pipeline's own branch; `draft` opens it as a draft. */

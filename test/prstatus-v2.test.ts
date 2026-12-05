@@ -77,3 +77,12 @@ test("a description change suggested for a part shows its new wording, with ment
   const dropped = statusText({ ...base, parts: [part("dropped")] }, o).line;
   assert.ok(!dropped.includes("Only 16-bit images change") && !dropped.includes("Decode 16-bit PNGs only"));
 });
+
+test("a suggested description change is cut to fit the comment: long texts are shortened and the edits past the budget are counted", () => {
+  const long = (c: string) => `${c} `.repeat(5000);
+  const suggested = { edits: Array.from({ length: 10 }, (_, i) => ({ old: long(`o${i}`), new: long(`n${i}`) })) };
+  const parts = [1, 2, 3, 4, 5].map((n) => ({ n, title: "Correct the description", source: "review" as const, blocking: false, state: "fixed" as const, suggested }));
+  const out = statusText({ ...base, parts }, o).line;
+  assert.ok(out.length < 30_000, "the comment stays far below GitHub's limit");
+  assert.match(out, /Edits not shown here: \d+/);
+});

@@ -754,17 +754,22 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
 /**
  * The end of a fix whose description-only parts gave a change to the PR's title or description (TaskResult.description): on
  * AutoCraft's own PR (`ownPr`) the change is queued as a `pr-description` effect, made once per task; on any other PR it is
- * kept on its parts that are not dropped (`Part.suggested`), and the status comment shows it to the author.
+ * kept on its parts that are not dropped (`Part.suggested`), and the status comment shows it to the author. Parts a maintainer
+ * dropped are left out of both; a change whose parts are all dropped is not made.
  */
 function describeEnds(it: Intent, task: Task, result: TaskResult, ownPr: boolean): void {
   const d = result.description;
   if (task.kind !== "fix" || !d || it.row.kind !== "pr") return;
   const item = it.row.item;
+  // The wording of a part a maintainer dropped while the run went is not made, on either kind of PR.
+  const dropped = new Set(it.row.parts.filter((p) => p.state === "dropped").map((p) => p.n));
+  const parts = d.parts.filter((n) => !dropped.has(n));
+  if (!parts.length) return;
   if (ownPr) {
-    it.effects.push({ item, as: null, key: `pr-description:${itemId(item)}:${task.id}`, kind: "pr-description", parts: d.parts, ...(d.title && { title: d.title }), edits: d.edits });
+    it.effects.push({ item, as: null, key: `pr-description:${itemId(item)}:${task.id}`, kind: "pr-description", parts, ...(d.title && { title: d.title }), edits: d.edits });
     return;
   }
-  const named = new Set(d.parts);
+  const named = new Set(parts);
   const suggested = { ...(d.title && { title: d.title }), edits: d.edits };
   it.row.parts = it.row.parts.map((p) => (named.has(p.n) && p.state !== "dropped" ? { ...p, suggested } : p));
 }

@@ -7,6 +7,9 @@ import { ensureItemRow, loadItemRow, writeItemRow } from "../src/data/item/index
 import { saveSettings, SETTINGS, writeSetting } from "../src/data/control/index.ts";
 import type { Effect, EffectRow } from "../src/effects/contract.ts";
 import { coreWriters } from "../src/effects/writers.ts";
+import { editedBody } from "../src/github/write.ts";
+import { descriptionOf, plainText } from "../src/task/kinds/report.ts";
+import type { SessionReport } from "../src/task/contract.ts";
 import type { Exec } from "../src/github/git.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { testDatabase } from "./test-db.ts";
@@ -91,4 +94,51 @@ test("a pull request someone else opened, or an edit whose text is gone, is skip
   } finally {
     await t.close();
   }
+});
+
+test("an edit sent twice is made once, whether its new text holds the old one or deletes it", () => {
+  const body = "intro\n\nAlso fixes images.\n\nend";
+  const grow = [{ old: "Also fixes images.", new: "Also fixes images. Only 16-bit." }];
+  const once = editedBody(body, grow);
+  assert.deepEqual(once.skipped, []);
+  assert.equal(editedBody(once.body, grow).body, once.body);
+  const drop = [{ old: "Also fixes images.\n\n", new: "" }];
+  const gone = editedBody(body, drop);
+  assert.equal(gone.body, "intro\n\nend");
+  assert.deepEqual(editedBody(gone.body, drop), { body: gone.body, skipped: [] });
+});
+
+test("edits splice into the body as it is: its line ends stay, an edit that does not fit is named and the others are made", () => {
+  const body = "one\r\ntwo\r\n\r\nthree\r\nfour";
+  const out = editedBody(body, [{ old: "two\n\nthree", new: "2\n\n3" }, { old: "missing", new: "x" }, { old: "four", new: "4" }]);
+  assert.equal(out.body, "one\r\n2\r\n\r\n3\r\n4");
+  assert.equal(out.skipped.length, 1);
+  assert.match(out.skipped[0]!, /^edit 2/);
+});
+
+test("a description of an own pull request keeps what no edit touches unscrubbed, and one edit that does not fit does not stop the title or the others", async () => {
+  const { t, db } = await world();
+  try {
+    const gh = github("autocraft-app[bot]");
+    gh.pr.body = `${BODY}\r\n\r\nRepro id kJ8sLq2Vn0xRt7ZpWm3Yb9Hc4Gd6Fa1Es5Uo0IkQwE3rT7yU here.`;
+    const before = gh.pr.body;
+    const e = effect([{ old: "Not in the body.", new: "Some other wording." }, { old: "Also fixes 8-bit images.", new: "Only 16-bit images change." }], "Decode 16-bit PNGs only");
+    const out = await coreWriters({ exec: gh.exec })["pr-description"]!(db, e, rowOf(e, 1)) as { edited?: number[]; skipped?: string[] };
+    assert.deepEqual(out.edited, [3]);
+    assert.equal(out.skipped?.length, 1);
+    assert.equal(gh.pr.title, "Decode 16-bit PNGs only");
+    assert.equal(gh.pr.body, before.replace("Also fixes 8-bit images.", "Only 16-bit images change."), "only the edited text differs, line ends and the long id included");
+  } finally {
+    await t.close();
+  }
+});
+
+test("a description edit with a text over the limit is dropped, and a kept reference stays in the new text", () => {
+  const report = (edits: { old: string; new: string }[]): SessionReport => ({ outcome: "pushed", summary: "s", description: { parts: [1], edits } });
+  const huge = Array.from({ length: 2000 }, (_, i) => `w${i}`).join(" ");
+  assert.equal(descriptionOf(report([{ old: huge, new: "NEW" }]), [1]), undefined);
+  assert.equal(descriptionOf(report([{ old: "a", new: huge }]), [1]), undefined);
+  const kept = descriptionOf(report([{ old: "Fixes #736 and more", new: "Fixes #736 and less, see #12 and @lee" }]), [1]);
+  assert.equal(kept?.edits[0]?.new, "Fixes #736 and less, see issue 12 and lee");
+  assert.equal(plainText("Fixes #736", "Fixes #736"), "Fixes #736");
 });

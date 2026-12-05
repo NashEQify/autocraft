@@ -238,6 +238,15 @@ test("fix: a part that changes only the description pushes the file parts, asks 
     const wrong = await runAndReduce(db, other, fixKind, other.add(other.spec(), T0), 1, sessionDeps([{ ...structuredClone(pushed), description: { ...description, parts: [3] } }], [], [], all));
     assert.ok(wrong.end === "outcome" && wrong.outcome === "pushed" && !wrong.result.description);
     assert.equal(other.s.effects.filter((e) => e.kind === "pr-description").length, 0);
+
+    // A part a maintainer dropped while the run went gets no edit, on AutoCraft's own PR or on another.
+    for (const ownPr of [true, false]) {
+      const w = world("fix", { parts: [2, 3] }, { parts: [WORDING], ownPr });
+      w.s.row.parts = w.s.row.parts.map((p) => (p.n === 3 ? { ...p, state: "dropped" } : p));
+      await runAndReduce(db, w, fixKind, w.add(w.spec(), T0), 1, sessionDeps([structuredClone(pushed)], [], [], all));
+      assert.equal(w.s.effects.filter((e) => e.kind === "pr-description").length, 0);
+      assert.ok(!w.s.row.parts.some((p) => p.suggested));
+    }
   } finally {
     await t.close();
   }

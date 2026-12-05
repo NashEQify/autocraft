@@ -310,8 +310,9 @@ async function dismissReview(db: Db, d: WriterDeps, e: Of<"dismiss-review">, row
 
 /**
  * Edits the title and description of one of AutoCraft's own PRs as a fix's description-only parts asked (src/item/reduce.ts
- * describeEnds), under the core's grant for the item. The write reads the PR live: a PR whose author is not AutoCraft's, or an
- * edit whose text is no longer in the body, is skipped; an edit made already sends nothing.
+ * describeEnds), under the core's grant for the item. The write reads the PR live: a PR whose author is not AutoCraft's, or one
+ * where no edit's text is in the body, is skipped; an edit whose text is gone is left out (named in the result) and the rest is made;
+ * an edit made already sends nothing.
  */
 async function prDescription(db: Db, d: WriterDeps, e: Of<"pr-description">, row: EffectRow): Promise<unknown> {
   const g = await grants(db, e);
@@ -319,7 +320,7 @@ async function prDescription(db: Db, d: WriterDeps, e: Of<"pr-description">, row
   if ("refused" in out) return { skipped: out.refused };
   if ("unchanged" in out) return { unchanged: out.unchanged };
   if (out.code !== 0) throw failed(`${itemId(e.item)}: the pull request's description was not edited`, out);
-  return { edited: e.parts };
+  return { edited: e.parts, ...(out.left && { skipped: out.left }) };
 }
 
 /** Every writer the core sends through. `request-merge` never reaches a writer (the effects step runs the merge pass instead). */
