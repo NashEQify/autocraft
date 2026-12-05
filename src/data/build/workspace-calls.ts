@@ -165,13 +165,13 @@ export async function loadCallAccounting(db: Db, workspaceId: number, skipTools:
       const arg = eb.case().when(kx.jsonValid(db, "args")).then(eb.ref("args")).end();
       const num = (path: string) => kx.jsonNum(db, res, `$.acct.${path}`);
       return ["id", "n", "run_id", "tool", "state", "started_at", num("ms").as("ms"), num("bytes").as("bytes"), num("bg").as("bg"), num("limit").as("lim"), num("ref").as("ref"),
-        num("ended").as("ended"), num("images").as("images"), kx.jsonBool(db, arg, "$.background").as("background"), kx.jsonNum(db, arg, "$.timeout_sec").as("timeout")] as const;
+        num("ended").as("ended"), num("images").as("images"), num("later").as("later"), kx.jsonBool(db, arg, "$.background").as("background"), kx.jsonNum(db, arg, "$.timeout_sec").as("timeout")] as const;
     })
     .where("workspace_id", "=", workspaceId).$if(skipTools.length > 0, (b) => b.where("tool", "not in", [...skipTools])).orderBy("id"));
   const n = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
   return rows.map((r) => ({
     id: Number(r.id), n: n(r.n), run_id: n(r.run_id), tool: r.tool, state: r.state, started_at: r.started_at, ms: n(r.ms), bytes: n(r.bytes), bg: n(r.bg), lim: n(r.lim), ref: n(r.ref),
-    ended: n(r.ended), images: n(r.images), background: Number(r.background) === 1 ? 1 : 0, timeout: n(r.timeout),
+    ended: n(r.ended), images: n(r.images), later: n(r.later), background: Number(r.background) === 1 ? 1 : 0, timeout: n(r.timeout),
   }));
 }
 

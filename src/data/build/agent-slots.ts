@@ -61,6 +61,18 @@ export async function dropStaleAgentWaiters(db: Db, before: string): Promise<voi
   await q.run(q.k.deleteFrom("main.agent_build_slots").where("state", "=", "waiting").where("seen_at", "<", before));
 }
 
+/**
+ * Deletes the granted rows whose workspace is gone or no longer live, or whose environment is gone or disabled: no workspace
+ * pass gives their slots back. 1 statement.
+ */
+export async function dropOrphanAgentSlots(db: Db): Promise<void> {
+  const q = queryDb(db);
+  await q.run(q.k.deleteFrom("main.agent_build_slots").where("state", "=", "granted").where((eb) => eb.or([
+    eb.not(eb.exists(eb.selectFrom("main.workspaces as w").select(eb.lit(1).as("one")).whereRef("w.id", "=", "main.agent_build_slots.workspace_id").where("w.state", "in", LIVE_STATES))),
+    eb.not(eb.exists(eb.selectFrom("main.build_envs as e").select(eb.lit(1).as("one")).whereRef("e.id", "=", "main.agent_build_slots.env_id").where("e.enabled", "=", 1))),
+  ])));
+}
+
 /** Live workspaces whose owner starts with `ownerPrefix`, counted per owner and state. 1 statement. */
 export async function countLiveOwnedWorkspaces(db: Db, ownerPrefix: string): Promise<{ owner: string; state: string; count: number }[]> {
   const q = queryDb(db);

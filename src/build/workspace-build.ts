@@ -89,18 +89,56 @@ const live = (p: KPod): boolean => !p.metadata.deletionTimestamp && p.status?.ph
 /** A `--since` past any log's end: a status call that returns only the header. */
 export const NO_OUTPUT = "999999999999";
 
+/** How long a build pod's call read as running is not read again (callsRunning). */
+export const STATUS_EVERY_MS = 15_000;
 /**
- * Of calls `ns`, each with a build pod that has not ended, those whose files on the volume do not show their end. A pod whose
- * command has ended stays Running until the kubelet sees its container exit, a few seconds after the session read the end;
- * it has nothing left to run, so it does not hold the next command back. A status that cannot be read counts as running.
+ * Per workspace, its build pods this process has seen Running, by name: when their call's status was last read (null: not yet)
+ * and whether it read as ended. Kept to the pods the workspace's last look listed.
  */
-async function callsRunning(io: BuildIo, ns: number[]): Promise<number[]> {
-  const out: number[] = [];
-  for (const n of ns) {
-    const st = n > 0 ? await execHelper(io.db, io.api, io.workspaceId, ["status", String(n), "--since", NO_OUTPUT], { maxOut: 64 * 1024, timeoutMs: 30_000 }).catch(() => null) : null;
-    if (st?.header?.kind === "status" && st.header.state !== "running") continue;
-    out.push(n);
+const runningPods = new Map<number, Map<string, { readAt: number | null; ended: boolean }>>();
+
+/** Notes the pods of workspace `id` that run. */
+function sawRunning(id: number, pods: readonly KPod[]): void {
+  for (const p of pods) {
+    if (p.status?.phase !== "Running" || p.metadata.deletionTimestamp) continue;
+    let seen = runningPods.get(id);
+    if (!seen) runningPods.set(id, seen = new Map());
+    if (!seen.has(p.metadata.name)) seen.set(p.metadata.name, { readAt: null, ended: false });
   }
+}
+
+/**
+ * Of `pods`, the build pods of workspace `io.workspaceId` that have not ended, the call numbers of those whose command may still
+ * run. A pod whose command has ended stays Running until the kubelet sees its container exit, a few seconds after the session
+ * read the end; it has nothing left to run, so it does not hold the next command back. Its call's status is read only for a pod
+ * this process saw Running on an earlier look, at most every STATUS_EVERY_MS, so a long build waited behind costs few reads.
+ * Only an exit the command wrote ends it: a workspace pod that starts again marks its unfinished calls killed (`ws init`) while
+ * their build pods may still run them, so a killed call, and a status that cannot be read, count as running.
+ */
+async function callsRunning(io: BuildIo, pods: readonly KPod[], now: number = Date.now()): Promise<number[]> {
+  const before = runningPods.get(io.workspaceId);
+  const kept = new Map([...(before ?? [])].filter(([name]) => pods.some((p) => p.metadata.name === name)));
+  const out: number[] = [];
+  for (const p of pods) {
+    const n = Number(p.metadata.labels?.[BUILD_CALL_LABEL]);
+    const look = kept.get(p.metadata.name);
+    if (p.status?.phase !== "Running" || !(n > 0) || !look) {
+      out.push(n);
+      continue;
+    }
+    if (look.ended) continue;
+    if (look.readAt !== null && now - look.readAt < STATUS_EVERY_MS) {
+      out.push(n);
+      continue;
+    }
+    const st = await execHelper(io.db, io.api, io.workspaceId, ["status", String(n), "--since", NO_OUTPUT], { maxOut: 64 * 1024, timeoutMs: 30_000 }).catch(() => null);
+    look.readAt = now;
+    if (st?.header?.kind === "status" && (st.header.state === "exited" || st.header.state === "timed-out")) look.ended = true;
+    else out.push(n);
+  }
+  if (kept.size) runningPods.set(io.workspaceId, kept);
+  else runningPods.delete(io.workspaceId);
+  sawRunning(io.workspaceId, pods);
   return out;
 }
 
@@ -120,6 +158,7 @@ export async function buildPodOf(io: BuildIo, n: number): Promise<{ ns: string; 
   const at = await where(io);
   if (!at) return null;
   const pods = (await io.api.listPods(at.ns, buildSelector(io.workspaceId, n))).filter((p) => !p.metadata.deletionTimestamp);
+  sawRunning(io.workspaceId, pods);
   // A live moved pod has taken over; an ended one has not when the on-node pod still waits.
   const ended = (p: KPod) => p.status?.phase === "Succeeded" || p.status?.phase === "Failed";
   const moved = pods.find((p) => p.metadata.labels?.[MOVED_LABEL]);
@@ -183,8 +222,11 @@ const quotaRefused = (e: unknown): boolean => e instanceof KubeError && e.status
 /** A pod create refused because the cluster has no such priority class. */
 const noPriorityClass = (e: unknown): boolean => e instanceof KubeError && /no PriorityClass with name/i.test(e.message);
 
-/** A heavy shell command: call number, limit, working directory, command text and stdin, as the shell tool got them. */
-export type BuildCommand = { n: number; limitSec: number; cwd: string; command: string; stdin?: string };
+/**
+ * A heavy shell command: call number, limit, working directory, command text and stdin, as the shell tool got them. `stdinKept`:
+ * the command has stdin, which an earlier look already wrote to the volume (a command a restarted job makes the pod of again).
+ */
+export type BuildCommand = { n: number; limitSec: number; cwd: string; command: string; stdin?: string; stdinKept?: true };
 
 /**
  * A wait handed back at its bound: what it waits for; behind the workspace's other build command, `behind` holds that command's
@@ -211,14 +253,14 @@ export async function startBuildPod(io: BuildIo, c: BuildCommand, onWait: OnWait
   if (typeof images === "string") return failed(images);
   const name = buildPodName(w.pod, c.n);
   const size = buildSize(s, await repoSizing(io.db, w.repo));
-  let stdinFile: string | null = null;
+  let stdinFile: string | null = c.stdinKept ? `/work/.ws/tmp/build-${c.n}.in` : null;
   if (c.stdin !== undefined) {
     stdinFile = `/work/.ws/tmp/build-${c.n}.in`;
     const put = await execHelper(io.db, io.api, w.id, ["put", stdinFile], { stdin: Buffer.from(c.stdin), maxOut: 64 * 1024, timeoutMs: 60_000 });
     if (put.header?.kind !== "ok") return failed(`the command's stdin could not be written for its build pod: ${put.header?.kind === "error" ? put.header.message : put.error ?? "no answer"}`);
   }
   const agent = agentLoginOf(w);
-  const spec = workspaceBuildPodSpec({ s, envId: w.env_id, id: w.id, ...images, toolchain: w.toolchain, name, pvc: w.pvc, ...(ciLayoutOf(w) ? { ci: ciLayoutOf(w)! } : {}), ...c, stdinFile, size, ...(agent !== null && { agent }) });
+  const spec = workspaceBuildPodSpec({ s, envId: w.env_id, id: w.id, ...images, toolchain: w.toolchain, name, pvc: w.pvc, ...(ciLayoutOf(w) ? { ci: ciLayoutOf(w)! } : {}), n: c.n, limitSec: c.limitSec, cwd: c.cwd, command: c.command, stdinFile, size, ...(agent !== null && { agent }) });
   // A cluster without the agent build pods' priority class runs them at the workspace's.
   const create = async (): Promise<void> => {
     try {
@@ -251,7 +293,7 @@ export async function startBuildPod(io: BuildIo, c: BuildCommand, onWait: OnWait
           if ((buildReseeds.get(w.id) ?? 0) !== reseed) return { text: "not run: the workspace was set to a new commit before the command's build pod was made", isError: true };
           if (pods.some((p) => (p.metadata.name === name || p.metadata.labels?.[BUILD_CALL_LABEL] === String(c.n)) && !p.metadata.deletionTimestamp)) return made();
           const held = quotaHeld.get(w.id);
-          const others = await callsRunning(io, pods.filter((p) => live(p) && p.metadata.name !== name).map((p) => Number(p.metadata.labels?.[BUILD_CALL_LABEL])));
+          const others = await callsRunning(io, pods.filter((p) => live(p) && p.metadata.name !== name));
           if (held !== undefined && held !== c.n) others.push(held);
           if (others.length) {
             // Still in line (or holding a granted slot until the other pod ends): the row's last ask moves on.

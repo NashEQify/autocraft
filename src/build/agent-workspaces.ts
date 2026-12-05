@@ -17,7 +17,7 @@ import { AGENT_OWNER_PREFIX, agentLoginOf } from "./agent-build-slots.ts";
 import type { Db } from "../db/index.ts";
 import { audit } from "../dash/audit.ts";
 import {
-  addWorkspaceCalls, loadAgentCall, loadAgentCalls, loadCallResult, loadCallsOfTool, loadEnvs, loadOwnedWorkspaceIds, loadQueuedAgentCalls, loadRunningAgentCalls, loadToolCalls, loadWorkspaces,
+  addWorkspaceCalls, loadAgentCall, loadAgentCalls, loadAgentSlots, loadCallResult, loadCallsOfTool, loadEnvs, loadOwnedWorkspaceIds, loadQueuedAgentCalls, loadRunningAgentCalls, loadToolCalls, loadWorkspaces,
   markCalls, refuseAgentCalls,
 } from "../data/build/index.ts";
 import type { WorkspaceCallRow } from "../data/build/index.ts";
@@ -400,7 +400,7 @@ export { TOOL_NAMES };
 
 // ---- the runner's side ------------------------------------------------------------
 
-type Session = Pick<WorkspaceSession, "call" | "whenReady">;
+type Session = Pick<WorkspaceSession, "call" | "whenReady"> & Partial<Pick<WorkspaceSession, "resumeBuilds">>;
 type Row = { id: number; workspace_id: number; tool: string; args: string; n?: number | null; agent_login?: string | null; progress?: string | null; parent_id?: number | null };
 /** A single-quoted shell word. */
 const shellWord = (s: string): string => `'${s.replace(/'/g, "'\\''")}'`;
@@ -445,7 +445,7 @@ export class AgentWorkspaceServer {
    * At start: rows an earlier runner left running. A build carries on from its saved progress (#build): its lines' start rows
    * are left to it, and its other rows (a status wait, a kill, a log tail, the file list, a read) are failed, since the build
    * makes them again. Any other shell command the session started is handed back to it (it re-attaches); any other row is failed,
-   * since its outcome is unknown.
+   * since its outcome is unknown. A command that waited for an agent build slot asks again, keeping its place (resumeBuilds).
    */
   async recover(): Promise<void> {
     const left = await loadRunningAgentCalls(this.db);
@@ -460,6 +460,8 @@ export class AgentWorkspaceServer {
       if (r.tool === BUILD_TOOL || (r.n !== null && isToolName(r.tool))) this.#run(r, true);
       else if (await this.#settle(r.id, "failed", { text: "failed: the runner restarted while this call ran, so its outcome is unknown; check the workspace and call it again", isError: true })) await this.db.notify(REPLY_CHANNEL, String(r.id));
     }
+    await Promise.all([...new Set((await loadAgentSlots(this.db)).map((r) => r.workspace_id))].map(async (id) => await this.sessionOf(id).resumeBuilds?.()
+      .catch((e: unknown) => this.log(`agent workspaces: workspace ${id}: its waiting build commands were not resumed: ${(e as Error)?.message ?? e}`))));
   }
 
   /** Drops the sessions of workspaces that are no longer live; a call still running on one keeps its own reference. */

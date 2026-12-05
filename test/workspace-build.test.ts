@@ -67,6 +67,8 @@ class BuildKube implements Partial<KubeApi> {
   /** The read of a moved call's files (READ_SH) that fails, counting from 1; 0 for none. */
   failRead = 0;
   reads = 0;
+  /** `ws status` reads in the workspace pod, by call number. */
+  statusReads = new Map<string, number>();
   /** Files a moved pod's warm copy leaves on its volume, by path below /work. */
   movedFiles: Record<string, string> = {};
   async listConfigMaps(): Promise<object[]> {
@@ -80,7 +82,8 @@ class BuildKube implements Partial<KubeApi> {
     if (!selector.includes("workspace-build")) return [{ metadata: { name: "ws-1", labels: { "craft.build/workspace": /craft\.build\/workspace=(\d+)/.exec(selector)?.[1] ?? "1" } }, status: { phase: "Running" } } as KPod];
     if (this.listFailures > 0 && this.listFailures--) throw new KubeError(503, "the API server is restarting");
     const call = /build-call=(\d+)/.exec(selector)?.[1];
-    const pods = [...this.builds.values()].filter((p) => !call || p.metadata.labels?.["craft.build/build-call"] === call);
+    const workspace = /workspace-build=(\d+)/.exec(selector)?.[1];
+    const pods = [...this.builds.values()].filter((p) => (!call || p.metadata.labels?.["craft.build/build-call"] === call) && (!workspace || p.metadata.labels?.["craft.build/workspace-build"] === workspace));
     for (const p of pods) if (p.status?.phase === "Pending" && (p.metadata.labels?.[MOVED_LABEL] || this.pendingReads-- <= 0)) this.start(p);
     return pods;
   }
@@ -123,6 +126,7 @@ class BuildKube implements Partial<KubeApi> {
     assert.ok(argv[0] === WS_POD_PATH || (argv[0] === "sh" && argv[1] === "-c"), argv.join(" "));
     assert.ok(pod === "ws-1" || container === BUILD_CONTAINER, `exec in ${pod}/${container}`);
     if (container === BUILD_CONTAINER) this.buildExecs.push(argv.slice(1));
+    if (argv[0] === WS_POD_PATH && argv[1] === "status") this.statusReads.set(argv[2]!, (this.statusReads.get(argv[2]!) ?? 0) + 1);
     if (argv[3] === "read" && ++this.reads === this.failRead) throw new KubeError(500, "the kubelet is restarting");
     const at = this.roots.get(pod) ?? root;
     let stdin: Buffer | undefined;
@@ -156,6 +160,9 @@ await putRepos(db, { name: "open-app" });
 const ws = await createWorkspace(db, { repo: "open-app", baseSha: "a".repeat(40), envId: "pods", owner: "test" });
 await moveWorkspace(db, ws, ["requested"], "ready", { pod: "ws-1", pvc: "ws-1", node: "node-a" });
 const s = envSettings((await loadEnvs(db, { ids: ["pods"] }))[0]!);
+// Another agent's live workspace, whose builds hold slots of the agent build share.
+const bobWs = await createWorkspace(db, { repo: "open-app", baseSha: "a".repeat(40), envId: "pods", owner: "agent:bob" });
+await moveWorkspace(db, bobWs, ["requested"], "ready", { pod: "ws-1", pvc: "ws-1", node: "node-a" });
 
 test("a heavy command runs in a build pod on the workspace's volume, waits for room by name, and returns its output and exit status", async () => {
   writeFileSync(join(root, "src/ci.sh"), "echo building in $(pwd)\necho to stderr >&2\nexit 3\n");
@@ -248,6 +255,18 @@ test("a background heavy command behind the workspace's other build pod is refus
   assert.equal(kube.created.length, before);
 });
 
+test("a build pod still running a call its restarted workspace pod marked killed holds the next command back, and its call is read once in a while", async () => {
+  kube.builds.set("ws-1-build-9997", { metadata: { name: "ws-1-build-9997", labels: { "craft.build/workspace-build": String(ws), "craft.build/build-call": "9997" } }, spec: { nodeName: "node-a" }, status: { phase: "Running" } });
+  // The workspace pod started again: `ws init` marked the call killed while its build pod still runs it.
+  assert.equal((await run(["sh", helper, "mark-killed", "9997"])).code, 0);
+  const before = kube.created.length;
+  const r = await shellCall({ command: "sh ./ci.sh", timeout_sec: 3 });
+  kube.builds.delete("ws-1-build-9997");
+  assert.ok(r.isError && /^not run: the workspace's other build command/.test(r.text), r.text);
+  assert.equal(kube.created.length, before);
+  assert.equal(kube.statusReads.get("9997"), 1, "seen running on the first look, read on the next, not again within the interval");
+});
+
 test("a pod the namespace's quota refuses is a named wait, made once the quota lets it, through a failed read", async () => {
   kube.quotaRefusals = 2;
   kube.listFailures = 1;
@@ -279,7 +298,7 @@ test("an agent workspace's heavy command waits for an agent build slot by its pl
   await db.run(db.k.insertInto("settings").values({ key: "agent_build_slots", value: "1" }));
   // Another agent's build holds the one slot.
   const at = new Date().toISOString();
-  await db.run(db.k.insertInto("agent_build_slots").values({ workspace_id: 9999, n: 1, env_id: "pods", login: "bob", state: "granted", created_at: at, granted_at: at, seen_at: at }));
+  await db.run(db.k.insertInto("agent_build_slots").values({ workspace_id: bobWs, n: 1, env_id: "pods", login: "bob", state: "granted", created_at: at, granted_at: at, seen_at: at }));
   writeFileSync(join(root, "src/test.sh"), "echo agent build\n");
   const session = new WorkspaceSession(db, api, agent);
   const call = async (tool: string, args: unknown) => await session.call(tool, args, Number((await db.get(db.k.insertInto("workspace_calls")
@@ -295,7 +314,7 @@ test("an agent workspace's heavy command waits for an agent build slot by its pl
   assert.equal(kube.created.length, before, "no pod while it has no slot");
 
   // The other build ends: the command gets the slot, its pod, and runs to its end.
-  await db.run(db.k.deleteFrom("agent_build_slots").where("workspace_id", "=", 9999));
+  await db.run(db.k.deleteFrom("agent_build_slots").where("workspace_id", "=", bobWs).where("n", "=", 1));
   let st = await call("shell_status", { id, wait_sec: 5 });
   for (let i = 0; i < 15 && !/^exited/.test(st.text); i++) st = await call("shell_status", { id, wait_sec: 2 });
   assert.match(st.text, /^exited 0 after .*\nagent build/, st.text);
@@ -305,6 +324,44 @@ test("an agent workspace's heavy command waits for an agent build slot by its pl
   assert.equal(pod.metadata.labels["craft.build/agent-build"], "alice");
   assert.equal(kube.created[0]!.metadata.labels["craft.build/agent-build"], undefined, "another workspace's build pod is not in the agent build share");
   assert.deepEqual(await db.all(db.k.selectFrom("agent_build_slots").select("id")), [], "the slot went back when the command ended");
+});
+
+test("a background command waiting for an agent build slot survives a runner restart: the next job makes its pod again from its row, and it runs", async () => {
+  const agent = await createWorkspace(db, { repo: "open-app", baseSha: "a".repeat(40), envId: "pods", owner: "agent:carol" });
+  await moveWorkspace(db, agent, ["requested"], "ready", { pod: "ws-1", pvc: "ws-1", node: "node-a" });
+  await db.run(db.k.updateTable("workspaces").set({ next_call: 6000 }).where("id", "=", agent));
+  await db.run(db.k.deleteFrom("settings").where("key", "=", "agent_build_slots"));
+  await db.run(db.k.insertInto("settings").values({ key: "agent_build_slots", value: "1" }));
+  const at = new Date().toISOString();
+  await db.run(db.k.insertInto("agent_build_slots").values({ workspace_id: bobWs, n: 2, env_id: "pods", login: "bob", state: "granted", created_at: at, granted_at: at, seen_at: at }));
+  writeFileSync(join(root, "src/test-resume.sh"), "echo resumed\ncat\n");
+  const newRow = async (tool: string, args: unknown) => Number((await db.get(db.k.insertInto("workspace_calls")
+    .values({ workspace_id: agent, tool, args: JSON.stringify(args), state: "queued", created_at: new Date().toISOString() }).returning("id")))!.id);
+  kube.pendingReads = 0;
+  const before = kube.created.length;
+  // A command longer than a row's args keep, with stdin: both reach the pod whole.
+  const args = { command: `sh ./test-resume.sh # ${"x".repeat(3000)}`, stdin: "from stdin", background: true };
+  const id = await newRow("shell", args);
+  const first = new WorkspaceSession(db, api, agent);
+  assert.deepEqual(JSON.parse((await first.call("shell", args, id)).text), { id });
+  // The runner ends: the test stops its job's loop that goes on making the pod, as the process's exit would.
+  const loop = (first as unknown as { creating: Map<number, { stopped: boolean; done: Promise<void> }> }).creating.get(id)!;
+  loop.stopped = true;
+  await loop.done;
+  assert.equal(kube.created.length, before);
+
+  const next = new WorkspaceSession(db, api, agent);
+  await next.resumeBuilds();
+  const call = async (tool: string, a: unknown) => await next.call(tool, a, await newRow(tool, a));
+  let st = await call("shell_status", { id, wait_sec: 0 });
+  for (let i = 0; i < 5 && !/agent build slot/.test(st.text); i++) st = await call("shell_status", { id, wait_sec: 1 });
+  assert.match(st.text, /^waiting for an agent build slot: 1st in line.*the command has not started/, st.text);
+  assert.equal(kube.created.length, before, "no pod while it has no slot");
+
+  await db.run(db.k.deleteFrom("agent_build_slots").where("workspace_id", "=", bobWs).where("n", "=", 2));
+  for (let i = 0; i < 15 && !/^exited/.test(st.text); i++) st = await call("shell_status", { id, wait_sec: 2 });
+  assert.match(st.text, /^exited 0 after .*\nresumed\nfrom stdin/, st.text);
+  assert.ok(kube.created.at(-1)!.spec.containers[0].command.join(" ").includes("x".repeat(3000)), "the whole command ran");
 });
 
 test("a command that only reads the tree moves to a warm node once its pod waits a minute for room, with the crates its warm version lacks; one that writes into the tree keeps waiting", async () => {

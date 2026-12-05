@@ -13,7 +13,6 @@ import { authenticate, createEnv, kubeReport } from "../src/build/envs.ts";
 import { deleteSetting, writeSetting } from "../src/data/control/index.ts";
 import type { CapacityApi, ExecResult, KNode, KPod, KPvc, KResourceQuota, KubeApi } from "../src/build/kube-api.ts";
 import { launcherPass, LauncherState, MAX_RESTARTS } from "../src/build/launcher.ts";
-import { forgetAgentBuildPods, noteAgentBuildPods } from "../src/build/agent-build-slots.ts";
 import { computeChecks } from "../src/health-checks.ts";
 import { BUILD_CLASSES, DEFAULT_SETTINGS, groupsOf, PENDING_LIMIT_MS, PREFER_WORKERS, preferWorkers, kubeCapabilities, parseSettings, quantity, stepPod, type Prepared } from "../src/build/pods.ts";
 import { claim, createTask, getTask } from "../src/build/tasks.ts";
@@ -344,27 +343,6 @@ const capacityPass = () => launcherPass({ db, api: kube, capacity: kube, default
 const node = (name: string, cpu: string) => ({ metadata: { name, labels: { "kubernetes.io/arch": "amd64" } }, status: { conditions: [{ type: "Ready", status: "True" }], allocatable: { cpu, memory: "64Gi" } } });
 const UNSCHEDULABLE = { phase: "Pending" as const, conditions: [{ type: "PodScheduled", status: "False", reason: "Unschedulable", message: "0/1 nodes are available: 1 Insufficient cpu." }] };
 const SHORT_MEMORY = { phase: "Pending" as const, conditions: [{ type: "PodScheduled", status: "False", reason: "Unschedulable", message: "0/1 nodes are available: 1 Insufficient memory." }] };
-
-test("no new task is claimed while an agent workspace's build pod waits for a node; the environment's health says so", async () => {
-  const id = await simple();
-  const agentPod = {
-    metadata: { name: "ws-9-build-1", labels: { "app.kubernetes.io/name": "autocraft-workspace", "craft.build/env": "pods", "craft.build/workspace-build": "9", "craft.build/build-call": "1", "craft.build/agent-build": "alice" } },
-    spec: {}, status: structuredClone(UNSCHEDULABLE),
-  } as KPod;
-  noteAgentBuildPods("pods", [agentPod], clock);
-  await pass();
-  assert.equal((await queued(id)).state, "queued", "the agent's build goes first");
-  const health = JSON.parse((await db.get(db.k.selectFrom("build_envs").select("health").where("id", "=", "pods")))!.health ?? "null") as { text: string } | null;
-  assert.match(health?.text ?? "", /agent build pod ws-9-build-1 waits for cluster room/);
-  // Placed: claims go on.
-  noteAgentBuildPods("pods", [{ ...agentPod, spec: { nodeName: "node-a" }, status: { phase: "Running" } }], clock);
-  await pass();
-  assert.equal((await queued(id)).state, "running");
-  forgetAgentBuildPods();
-  await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", id));
-  await pass();
-  assert.equal(kube.pods.size, 0);
-});
 
 test("under cluster capacity, claims take the tasks that fit and stop while one of our pods is unschedulable", async () => {
   kube.nodes = [node("node-a", "6")];

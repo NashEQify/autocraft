@@ -1,13 +1,14 @@
 // The agent build share (src/build/agent-build-slots.ts): build pods of agent workspaces run within a number of slots over all
 // users and per user, and the rest wait in a line that takes users in turn. The line's order and grants hold their caps under
 // generated rows and under parallel asks on a real database; a command asking again keeps its place, and one that stopped
-// asking loses it; the launcher's pass gives back the slots of pods that ended; the queue view hides other users' workspaces
-// from everyone but operators.
+// asking loses it; the launcher's pass gives back the slots of pods that ended, and an ask those of workspaces no pass covers;
+// the queue view hides other users' workspaces from everyone but operators.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
-import { agentBuildPodWaiting, agentBuildQueue, AGENT_HOLD_MAX_MS, forgetAgentBuildPods, GRANT_GRACE_MS, keepAgentBuildSlot, noteAgentBuildPods, releaseAgentBuildSlot, slotLine, slotWaitText, syncAgentBuildSlots, takeAgentBuildSlot, WAITER_GONE_MS, type SlotRow } from "../src/build/agent-build-slots.ts";
+import { agentBuildQueue, GRANT_GRACE_MS, keepAgentBuildSlot, releaseAgentBuildSlot, slotLine, slotWaitText, syncAgentBuildSlots, takeAgentBuildSlot, WAITER_GONE_MS, type SlotRow } from "../src/build/agent-build-slots.ts";
+import { createEnv } from "../src/build/envs.ts";
 import type { KPod } from "../src/build/kube-api.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -15,6 +16,14 @@ import { SCRATCH } from "./scratch.ts";
 mkdirSync(SCRATCH, { recursive: true });
 const db = await connectDb(join(mkdtempSync(join(SCRATCH, "agent-slots-")), "slots.db"));
 after(async () => await db.close());
+// The rows' environment and live workspaces: a granted row of neither is dropped at the next ask.
+await createEnv(db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 2, settings: { image: "autocraft:test" } }, "op");
+await createEnv(db, { id: "off", label: "Off", kind: "kubernetes", slots: 2, settings: { image: "autocraft:test" } }, "op");
+await db.run(db.k.updateTable("build_envs").set({ enabled: 0 }).where("id", "=", "off"));
+{
+  const at = new Date().toISOString();
+  for (let id = 1; id <= 120; id++) await db.run(db.k.insertInto("workspaces").values({ id, repo: "app", base_sha: "a".repeat(40), env_id: "pods", state: "ready", state_at: at, owner: "agent:alice", created_at: at, updated_at: at }));
+}
 
 const setCaps = async (total: number, perLogin: number) => {
   await db.run(db.k.deleteFrom("settings").where("key", "in", ["agent_build_slots", "agent_build_slots_per_login"]));
@@ -194,15 +203,14 @@ test("a command with a moved build pod keeps its slot while either of its pods h
   assert.equal((await db.all(db.k.selectFrom("agent_build_slots").select("id"))).length, 1);
 });
 
-test("an agent build pod that waits for a node holds the build launcher of its environment, and only for a while", () => {
-  forgetAgentBuildPods();
-  const waiting = { ...pod(9, 1, "Pending"), status: { phase: "Pending", conditions: [{ type: "PodScheduled", status: "False" }] } } as KPod;
-  noteAgentBuildPods("a", [waiting], 1_000);
-  assert.equal(agentBuildPodWaiting(2_000, "a"), "ws-9-build-1");
-  assert.equal(agentBuildPodWaiting(2_000, "b"), null, "another environment is not held");
-  // The pass sees it waiting again and again: its wait counts from the first pass.
-  for (let t = 1_000 + 30_000; t < 1_000 + AGENT_HOLD_MAX_MS + 60_000; t += 30_000) noteAgentBuildPods("a", [waiting], t);
-  const last = 1_000 + AGENT_HOLD_MAX_MS + 30_000;
-  assert.equal(agentBuildPodWaiting(last, "a"), null, "past the limit the claims go on");
-  forgetAgentBuildPods();
+test("an ask drops the granted rows no workspace pass gives back: a workspace no longer live, an environment disabled or gone", async () => {
+  await setCaps(3, 3);
+  const at0 = new Date().toISOString();
+  await db.run(db.k.updateTable("workspaces").set({ state: "ended" }).where("id", "=", 2));
+  const held = [{ workspace_id: 1, env_id: "pods" }, { workspace_id: 2, env_id: "pods" }, { workspace_id: 3, env_id: "off" }, { workspace_id: 4, env_id: "removed" }];
+  for (const h of held) await db.run(db.k.insertInto("agent_build_slots").values({ ...h, n: 1, login: "bob", state: "granted", created_at: at0, granted_at: at0, seen_at: at0 }));
+  assert.ok((await takeAgentBuildSlot(db, { workspaceId: 5, n: 1, envId: "pods", login: "alice" })).granted, "the slots of the dropped rows are free again");
+  const left = (await db.all(db.k.selectFrom("agent_build_slots").select("workspace_id"))).map((r) => Number(r.workspace_id)).sort();
+  assert.deepEqual(left, [1, 5]);
+  await db.run(db.k.updateTable("workspaces").set({ state: "ready" }).where("id", "=", 2));
 });
