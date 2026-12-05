@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { dropsWords } from "../src/commands/plan.ts";
+import { classifyText } from "../src/commands/classify.ts";
 import { parse, statedWeight } from "../src/commands/parse.ts";
 import { WEIGHT_WORDS, type Parsed } from "../src/commands/parsed.ts";
 
@@ -75,6 +76,13 @@ test("instructions that open with merging the default branch run the command, in
   }
   // A merge of the pull request after a condition word is still a wait.
   assert.deepEqual(words(parse("fix-up: rename the helper, hold it until after merging the PR")), ["fix-up", "fix", "no-merge"]);
+  // Only the before/until/till/after alternative catches this one; no hold word is in it.
+  assert.deepEqual(words(parse("fix-up: rename the helper, only after merging the PR")), ["fix-up", "fix", "no-merge"]);
+});
+
+test("`do after merging main, …` runs as a do task with the instructions as sent", () => {
+  const instructions = "after merging main, the test x::y panics at a.rs:112. Make it pass.";
+  assert.deepEqual(classifyText(`do ${instructions}`), { kind: "do", instructions, form: "push" });
 });
 
 test("ask author keeps the person's words for the author, unless they speak about the process", () => {
