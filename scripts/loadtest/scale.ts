@@ -20,8 +20,10 @@
 // --profile: the runners run with --cpu-prof (profiles in <dir>/profiles, written when a runner stops: the rolling restarts and the end).
 // --job-workers N: seeds `job_host` workers (src/jobworker/main.ts) and starts N `jobworker serve` processes; it turns on --tool-host
 // pool and --park, which `runner job-host workers` needs. Its faults: the rolling runner restart, the runner leader SIGKILL, one job
-// worker SIGKILL and one rolling SIGTERM restart of the job workers; it adds the checks that no call, tool call, task run or job
-// failed, that a job whose lease a worker fault took is claimed again within JOB_HOLD_MS and a worker poll, and that no task run
+// worker SIGKILL and one rolling SIGTERM restart of the job workers; it adds the checks that both worker faults ran to the end and
+// every worker is alive after them, that no model call, workspace tool call or task run failed, that no job failed as a stopped
+// runner or with an infra error, that a job whose lease a worker fault took is claimed again within JOB_HOLD_MS, a worker poll,
+// a worker pass and the watcher's 500 ms reading interval, that a stopping worker gives its jobs back, and that no task run
 // changed jobs.
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createWriteStream, mkdirSync, readdirSync, readFileSync, writeFileSync, chmodSync, existsSync, symlinkSync } from "node:fs";
@@ -296,14 +298,23 @@ async function main(): Promise<number> {
   spawnProc("periodic", ["src/cli.ts", "periodic", process.execPath, "-e", "setInterval(() => {}, 1 << 30)"]);
   // Job workers (--job-workers): each a process of its own, numbered by generation as the runners are, whose holder (the lease holder
   // and its `job_workers` row) is `<host>:<pid>`. Their jobs' logs go to <dir>/jobs (AUTOCRAFT_RUNNER_LOGS), their own to logs/.
-  type JobWorkerProc = { name: string; p: ChildProcess; holder: string };
+  type JobWorkerProc = { name: string; p: ChildProcess; holder: string; stopping: boolean };
   const liveWorkers: JobWorkerProc[] = [];
+  /** Workers that exited without the test stopping them (a crash, or exit 1 after a stuck job): a check fails on any. */
+  const workerExits: string[] = [];
   let jobWorkerGen = 0;
   const startJobWorker = (): JobWorkerProc => {
     const name = `jobworker-${++jobWorkerGen}`;
     const p = spawnProc(name, ["src/cli.ts", "jobworker", "serve"], { AUTOCRAFT_LOCK_DIR: mk(join(dir, `lock-${name}`)), AUTOCRAFT_STOP_TIMEOUT: "20" });
-    const w = { name, p, holder: `${hostname()}:${p.pid}` };
+    const w: JobWorkerProc = { name, p, holder: `${hostname()}:${p.pid}`, stopping: false };
     liveWorkers.push(w);
+    p.once("exit", (code, signal) => {
+      if (w.stopping) return;
+      workerExits.push(`${name} (${w.holder}) exited on its own with ${signal ?? `code ${code}`}`);
+      note(`job worker ${name} (${w.holder}) exited on its own with ${signal ?? `code ${code}`}; see ${join(logs, `${name}.log`)}`);
+      const i = liveWorkers.indexOf(w);
+      if (i >= 0) liveWorkers.splice(i, 1);
+    });
     return w;
   };
   /** Waits until each of `holders` has its row in `job_workers` (its first beat); throws after `ms`. */
@@ -470,37 +481,65 @@ async function main(): Promise<number> {
   const at = (ms: number, f: () => Promise<void> | void) => timers.push(setTimeout(() => void Promise.resolve(f()).catch((e: Error) => note(`fault failed: ${e.message}`)), ms));
   const span = cfg.maxMinutes * 60_000;
   // Job worker faults (--job-workers). At each one the jobs running under the worker's lease are noted with their claim number
-  // (`hold_epoch`); the watcher reads them every WATCH_MS until each is claimed again (running under a higher claim number), or
-  // parks or ends (dropped: the worker's own stop parked or ended it). Its lease's loss is the kill time for a SIGKILL, and for a
-  // SIGTERM the first reading that sees the job given back. The gap counts from that loss, or from when another worker ran if none
-  // did at the loss (one worker, until its replacement beat).
-  type WorkerFault = { at: number; signal: "SIGKILL" | "SIGTERM"; target: string; holder: string; jobs: number; othersFrom: number | null };
-  type LostJob = { id: number; fault: WorkerFault; epoch: number; lostAt: number | null; claimedAt: number | null; dropped: string | null };
+  // (`hold_epoch`; for a SIGKILL read after the kill, as the dead holder cannot change them); the watcher reads them every WATCH_MS
+  // until each is claimed again (running under a higher claim number), or parks or ends (dropped: the worker's own stop parked or
+  // ended it). Its lease's loss is the kill time for a SIGKILL, and for a SIGTERM the first reading that sees the job given back, or
+  // the worker's exit when the job still runs in its name then (not given back: its lease runs out instead). The gap counts from
+  // that loss, or from when another worker could run it if none did at the loss (one worker: until its replacement beat, for a
+  // SIGKILL only when that is later than the lease's expiry).
+  type WorkerFault = { at: number; signal: "SIGKILL" | "SIGTERM"; target: string; holder: string; jobs: number; othersFrom: number | null;
+    /** When the stopped worker's process had exited. */
+    exitedAt: number | null;
+    /** Why a SIGTERM stop was not a clean one (exit 0 within the stop timeout and its margin), else null. */
+    stopFailed: string | null };
+  type LostJob = { id: number; fault: WorkerFault; epoch: number; lostAt: number | null; claimedAt: number | null; dropped: string | null;
+    /** A SIGTERM stop exited with the job still running in the stopped worker's name. */
+    notGivenBack: boolean };
   const workerFaults: WorkerFault[] = [];
   const lostJobs: LostJob[] = [];
+  /** Worker faults that threw, and lease reads that failed: what a note says, kept for a check. */
+  const workerFaultErrors: string[] = [];
   const WATCH_MS = 500;
   const exited = (p: ChildProcess) => new Promise((r) => (p.exitCode !== null || p.signalCode !== null ? r(null) : p.once("exit", r)));
-  const workerFault = async (w: JobWorkerProc, signal: WorkerFault["signal"]): Promise<WorkerFault> => {
-    const t = Date.now();
-    const held = await q.all(q.k.selectFrom("jobs").select(["id", "hold_epoch"]).where("state", "=", "running").where("held_by", "=", w.holder));
-    const f: WorkerFault = { at: t, signal, target: w.name, holder: w.holder, jobs: held.length, othersFrom: null };
-    workerFaults.push(f);
-    for (const r of held) lostJobs.push({ id: Number(r.id), fault: f, epoch: Number(r.hold_epoch), lostAt: signal === "SIGKILL" ? t : null, claimedAt: null, dropped: null });
-    fault(`job worker ${w.name} (${w.holder}) ${signal} with ${held.length} running jobs`);
-    return f;
+  const heldBy = async (w: JobWorkerProc): Promise<{ id: unknown; hold_epoch: unknown }[]> => {
+    try {
+      return await q.all(q.k.selectFrom("jobs").select(["id", "hold_epoch"]).where("state", "=", "running").where("held_by", "=", w.holder));
+    } catch (e) {
+      workerFaultErrors.push(`the jobs held by ${w.name} were not read: ${(e as Error).message}`);
+      return [];
+    }
   };
-  /** Stops worker `w` with `signal`, waits for its exit (a SIGTERM gets its stop timeout and a margin, then SIGKILL) and drops it from the live ones. */
+  /**
+   * Stops worker `w` with `signal`, notes the jobs it holds, waits for its exit (a SIGTERM gets its stop timeout and a margin, then
+   * SIGKILL) and drops it from the live ones. A SIGKILL is sent before the jobs are read, a SIGTERM after: the stopping worker may
+   * still claim one between its read and the signal, which that read then misses.
+   */
   const stopJobWorker = async (w: JobWorkerProc, signal: WorkerFault["signal"]): Promise<WorkerFault> => {
-    const f = await workerFault(w, signal);
-    if (signal === "SIGKILL") killTree(w.p.pid!);
-    else { try { process.kill(w.p.pid!, "SIGTERM"); } catch { /* gone */ } }
-    if (await Promise.race([exited(w.p).then(() => true), sleep(40_000).then(() => false)]) === false) {
+    const t = Date.now();
+    w.stopping = true;
+    let held: Awaited<ReturnType<typeof heldBy>>;
+    if (signal === "SIGKILL") {
+      killTree(w.p.pid!);
+      held = await heldBy(w);
+    } else {
+      held = await heldBy(w);
+      try { process.kill(w.p.pid!, "SIGTERM"); } catch { /* gone */ }
+    }
+    const f: WorkerFault = { at: t, signal, target: w.name, holder: w.holder, jobs: held.length, othersFrom: null, exitedAt: null, stopFailed: null };
+    workerFaults.push(f);
+    for (const r of held) lostJobs.push({ id: Number(r.id), fault: f, epoch: Number(r.hold_epoch), lostAt: signal === "SIGKILL" ? t : null, claimedAt: null, dropped: null, notGivenBack: false });
+    fault(`job worker ${w.name} (${w.holder}) ${signal} with ${held.length} running jobs`);
+    const late = await Promise.race([exited(w.p).then(() => false), sleep(40_000).then(() => true)]);
+    if (late) {
       note(`job worker ${w.name} did not stop in 40 s; SIGKILL`);
       killTree(w.p.pid!);
       await exited(w.p);
     }
+    f.exitedAt = Date.now();
+    if (signal === "SIGTERM" && (late || w.p.exitCode !== 0)) f.stopFailed = late ? "did not stop in 40 s" : `exited with ${w.p.signalCode ?? `code ${w.p.exitCode}`}`;
     procs.delete(w.name);
-    liveWorkers.splice(liveWorkers.indexOf(w), 1);
+    const i = liveWorkers.indexOf(w);
+    if (i >= 0) liveWorkers.splice(i, 1);
     if (liveWorkers.length) f.othersFrom = f.at;
     return f;
   };
@@ -522,11 +561,19 @@ async function main(): Promise<number> {
   };
   // A rolling SIGTERM restart (a deploy): one worker at a time, each replaced and beating before the next stops.
   const rollWorkers = async () => {
-    for (const w of [...liveWorkers]) await replaceJobWorker(await stopJobWorker(w, "SIGTERM"));
+    for (const w of [...liveWorkers]) {
+      if (!liveWorkers.includes(w)) continue; // it exited on its own meanwhile
+      await replaceJobWorker(await stopJobWorker(w, "SIGTERM"));
+    }
   };
   /** Worker faults run one after the other, so a rolling restart does not start while a killed worker's replacement is still to come. */
   let workerOps: Promise<void> = Promise.resolve();
-  const serialWorker = (f: () => Promise<void>) => () => (workerOps = workerOps.then(f, f));
+  const serialWorker = (name: string, f: () => Promise<void>) => () => {
+    const run = async () => {
+      try { await f(); } catch (e) { workerFaultErrors.push(`${name} failed: ${(e as Error).message}`); throw e; }
+    };
+    return (workerOps = workerOps.then(run, run));
+  };
   const watchLost = async () => {
     const open = lostJobs.filter((j) => j.claimedAt === null && j.dropped === null);
     if (!open.length) return;
@@ -535,12 +582,21 @@ async function main(): Promise<number> {
     for (const j of open) {
       const r = rows.get(j.id);
       if (r && Number(r.hold_epoch) > j.epoch) { j.lostAt ??= t; j.claimedAt = t; }
-      else if (r?.state === "running" && r.held_by === j.fault.holder) continue;
+      else if (r?.state === "running" && r.held_by === j.fault.holder) {
+        // The stopping worker is gone and the job still runs in its name: it did not give the job back (read after its exit).
+        if (j.fault.signal === "SIGTERM" && j.fault.exitedAt !== null && t > j.fault.exitedAt) { j.notGivenBack = true; j.lostAt ??= j.fault.exitedAt; }
+        continue;
+      }
       else if (r?.state === "queued" || r?.state === "running") j.lostAt ??= t;
       else j.dropped = r?.state ?? "gone";
     }
   };
-  const watchTimer = cfg.jobWorkers ? setInterval(() => void watchLost().catch((e: Error) => note(`lease watch: ${e.message}`)), WATCH_MS) : null;
+  // One read at a time: a read slower than WATCH_MS must not let an older one apply its reading after a newer one.
+  let watchRun: Promise<void> | null = null;
+  /** The message of the last lease read when it failed (cleared by the next that works); a check fails on it at the end. */
+  let watchError: string | null = null;
+  const watchTick = (): Promise<void> => (watchRun ??= watchLost().then(() => { watchError = null; }, (e: Error) => { watchError = e.message; note(`lease watch: ${e.message}`); }).finally(() => { watchRun = null; }));
+  const watchTimer = cfg.jobWorkers ? setInterval(() => void watchTick(), WATCH_MS) : null;
   if (cfg.faults && cfg.jobWorkers) {
     // Rolling runner restart every 10 scaled minutes; one leader SIGKILL; one job worker SIGKILL; one rolling job worker restart.
     // Neither the dashboards nor the Task Runners are hit: every call and tool call must end done. All inside a window that leaves
@@ -548,8 +604,8 @@ async function main(): Promise<number> {
     const window = Math.max(sc(10 * 60_000), span - (POD_START_MS + CALL_MS[1] + 20_000));
     for (let ms = sc(10 * 60_000); ms <= window; ms += sc(10 * 60_000)) at(ms, () => restartRunner("SIGTERM"));
     at(Math.round(window * 0.35), () => restartRunner("SIGKILL"));
-    at(Math.round(window * 0.55), serialWorker(killWorker));
-    at(Math.round(window * 0.8), serialWorker(rollWorkers));
+    at(Math.round(window * 0.55), serialWorker("job worker SIGKILL", killWorker));
+    at(Math.round(window * 0.8), serialWorker("job worker rolling restart", rollWorkers));
   } else if (cfg.faults) {
     // Rolling runner restart every 10 scaled minutes; one leader SIGKILL; one dashboard restart; one Task Runner SIGKILL. All
     // inside a window that leaves the work a fault interrupts time to finish: a pod start and the longest call, and a margin.
@@ -584,9 +640,16 @@ async function main(): Promise<number> {
     if (Date.now() - last > 20_000) { last = Date.now(); note(`tasks: ${s.done} ended, ${s.running} running, ${s.queued} queued; jobs ${s.runningJobs}; writer waiters ${s.waiters}; connections ${s.connections}`); }
     if (s.done >= items.length - refused && Date.now() - loadAt > 10_000) break;
   }
+  // A fault that has not started does not run; one that has is waited for (its stop, its replacement's beat), while the watcher
+  // and the sampler go on, so nothing it does lands after the final reading or on a closed database.
   for (const t of timers) clearTimeout(t);
+  await workerOps.catch(() => {});
   clearInterval(sampleTimer); clearInterval(permTimer);
-  if (watchTimer) { clearInterval(watchTimer); await watchLost().catch(() => {}); }
+  if (watchTimer) {
+    clearInterval(watchTimer);
+    await watchRun;
+    await watchTick();
+  }
   const watchEnd = Date.now();
   if (a.profile) {
     // A runner writes its profile when it stops: SIGTERM, and wait for it (its stop timeout is 20 s).
@@ -604,10 +667,14 @@ async function main(): Promise<number> {
   const failedCalls = await raw<{ error: string | null; n: unknown }>("SELECT left(coalesce(error, ''), 90) AS error, count(*) AS n FROM remote_calls WHERE state = 'failed' GROUP BY 1 ORDER BY 2 DESC LIMIT 5");
   const toolCalls = await raw<{ state: string; n: unknown }>(`SELECT state, count(*) AS n FROM workspace_calls WHERE tool IN ('shell', 'read', 'grep', 'edit') GROUP BY state ORDER BY 2 DESC`).catch(() => []);
   const toolFailed = await raw<{ error: string | null; n: unknown }>(`SELECT left(coalesce(result, ''), 110) AS error, count(*) AS n FROM workspace_calls WHERE tool IN ('shell', 'read', 'grep', 'edit') AND state <> 'done' GROUP BY 1 ORDER BY 2 DESC LIMIT 3`).catch(() => []);
+  // A surviving worker that takes over a killed holder's workspace settles every running call but a shell command with a call number
+  // as failed (src/build/workspace-relay.ts takeOver): those rows, and the harness's reports of them, are not a defect.
+  const TAKEOVER_TEXT = "the runner restarted while this call ran";
+  const takeoverRows = cfg.jobWorkers ? Number((await raw<{ n: unknown }>(`SELECT count(*) AS n FROM workspace_calls WHERE tool IN ('shell', 'read', 'grep', 'edit') AND state <> 'done' AND result ILIKE '%${TAKEOVER_TEXT}%'`).catch(() => []))[0]?.n ?? 0) : 0;
   const runErrors = await raw<{ error: string | null; n: unknown }>("SELECT left(coalesce(error, ''), 110) AS error, count(*) AS n FROM task_runs WHERE end_kind = 'infra' GROUP BY 1 ORDER BY 2 DESC LIMIT 5");
   // With job workers: task runs with a fault or an infra end, jobs that failed as a stopped runner or an infra error leaves them,
   // and task runs another job took over (`job_ends`: a job that resumes keeps its run and does not count).
-  const runFaults = cfg.jobWorkers ? await raw<{ error: string | null; n: unknown }>("SELECT left(coalesce(fault, error, ''), 110) AS error, count(*) AS n FROM task_runs WHERE fault IS NOT NULL OR end_kind = 'infra' GROUP BY 1 ORDER BY 2 DESC") : [];
+  const runFaults = cfg.jobWorkers ? await raw<{ error: string | null; n: unknown }>("SELECT left(coalesce(error, fault, ''), 110) AS error, count(*) AS n FROM task_runs WHERE fault IS NOT NULL OR end_kind = 'infra' GROUP BY 1 ORDER BY 2 DESC") : [];
   const failedJobs = cfg.jobWorkers ? (await raw<{ id: unknown; step: string; error: string | null }>("SELECT id, step, error FROM jobs WHERE state = 'failed'")).filter((r) => r.error === RUNNER_STOPPED || INFRA_ERROR.test(r.error ?? "")) : [];
   const runsTakenOver = cfg.jobWorkers ? Number((await raw<{ n: unknown }>("SELECT count(*) AS n FROM task_runs WHERE job_ends > 0"))[0]?.n ?? 0) : 0;
   await db.close?.();
@@ -630,6 +697,8 @@ async function main(): Promise<number> {
     })(),
     ...Object.entries(logText).filter(([n]) => n.startsWith("jobworker-")).map(([n, t]) => `${n} ${hostedOf(t)}`),
   ];
+  // The job workers log to logs/jobworker-*.log: their stalls count as the pool workers' do.
+  const jobWorkerStalls = Object.entries(logText).filter(([n]) => n.startsWith("jobworker-")).flatMap(([, t]) => [...t.matchAll(/event loop stalled (\d+) ms/g)].map((m) => Number(m[1])));
   const lagSpawns = Object.values(logText).reduce((t, x) => t + (x.match(/every worker lags/g) ?? []).length, 0);
   const workerRestarts = Object.entries(logText).flatMap(([n, t]) => (t.match(/.*worker \d+ \(pid \d+\) restarts.*/g) ?? []).map((l) => `${n}: ${l.slice(0, 200)}`));
   const timeouts = Object.entries(logText).flatMap(([n, t]) => (t.match(/.*(lock timeout|canceling statement due to (lock|statement) timeout|timeout exceeded when trying to connect|Connection terminated due to connection timeout|too many clients).*/gi) ?? []).map((l) => `${n}: ${l.slice(0, 200)}`));
@@ -699,13 +768,30 @@ async function main(): Promise<number> {
   const pctOf = (part: number, all: number): string => (all > 0 ? `${((100 * part) / all).toFixed(2)}%` : "-");
   // Each job a worker fault took the lease of and that neither parked nor ended: the time from its lease's loss (or from when
   // another worker ran) to its next claim, or to the end of the run when nothing claimed it again.
-  const GAP_MAX_MS = JOB_HOLD_MS + WORKER_POLL_MS + WATCH_MS;
+  // The bound: a lease renewed just before a kill runs out JOB_HOLD_MS later; a worker's pass that reclaims it starts up to a poll
+  // after the last one ended and takes WORKER_PASS_MS (the ends, the running jobs' states, the log copies and the parked jobs
+  // before the reclaim; each query a round trip through the latency proxy, and a margin for a loaded machine); the watcher sees it
+  // up to WATCH_MS later.
+  const WORKER_PASS_MS = 2000 + 20 * cfg.dbLatencyMs;
+  const GAP_MAX_MS = JOB_HOLD_MS + WORKER_POLL_MS + WORKER_PASS_MS + WATCH_MS;
   const gaps = lostJobs.filter((j) => j.dropped === null).map((j) => {
-    const from = Math.max(j.lostAt ?? j.fault.at, j.fault.othersFrom ?? 0);
+    // Another worker's first beat counts as the start only when no claim could come before it: with a SIGKILL, when it is later
+    // than the lease's expiry (a lease runs out JOB_HOLD_MS after its last renewal, so the claim is no earlier than that).
+    const others = j.fault.othersFrom ?? 0;
+    const from = Math.max(j.lostAt ?? j.fault.at, j.fault.signal === "SIGKILL" && others <= j.fault.at + JOB_HOLD_MS ? 0 : others);
     return { id: j.id, target: j.fault.target, signal: j.fault.signal, claimed: j.claimedAt !== null, ms: Math.max(0, (j.claimedAt ?? watchEnd) - from) };
   });
   const longestGap = Math.max(0, ...gaps.map((g) => g.ms));
   const notDoneCalls = calls.filter((r) => r.state !== "done");
+  const workerKills = workerFaults.filter((f) => f.signal === "SIGKILL").length, workerTerms = workerFaults.filter((f) => f.signal === "SIGTERM").length;
+  const aliveWorkers = liveWorkers.filter((w) => w.p.exitCode === null && w.p.signalCode === null).length;
+  const workerProblems = [...workerExits, ...workerFaultErrors, ...(watchError ? [`last lease read: ${watchError}`] : [])];
+  const jobWorkerLagMs = Math.max(0, ...samples.map((s) => s.workerLag));
+  const stopFailures = workerFaults.filter((f) => f.stopFailed !== null);
+  const ungiven = lostJobs.filter((j) => j.notGivenBack);
+  const takeoverErrors = [...ledger.toolErrorKinds].filter(([k]) => k.includes(TAKEOVER_TEXT)).reduce((t, [, v]) => t + v, 0);
+  const killed = workerKills > 0;
+  const allowedTakeoverRows = killed ? takeoverRows : 0, allowedTakeoverErrors = killed ? takeoverErrors : 0;
   const runFaultCount = runFaults.reduce((t, r) => t + Number(r.n), 0);
   const checks: [string, boolean, string][] = [
     ["no lock or connect timeout", timeouts.length === 0 && jobLogTimeouts === 0, `${timeouts.length} lines in process logs, ${jobLogTimeouts} job logs${timeouts[0] ? `; first: ${timeouts[0]}` : ""}`],
@@ -722,20 +808,32 @@ async function main(): Promise<number> {
     ...(cfg.toolsPerMin > 0 ? [["workspace tool calls answered (>= 99% of rows done, <= 1% of the harness's calls failed)",
       toolsAll > 0 && toolsDone >= 0.99 * toolsAll && ledger.tools > 0 && ledger.toolErrors <= 0.01 * ledger.tools,
       `${toolsDone} of ${toolsAll} rows done (${pctOf(toolsAll - toolsDone, toolsAll)} not); harness made ${ledger.tools}, ${ledger.toolErrors} failed (${pctOf(ledger.toolErrors, ledger.tools)})`] as [string, boolean, string]] : []),
-    ...((cfg.pool && cfg.pool !== "none") || cfg.toolHost === "pool" ? [
+    // Under job workers the runner starts no pool: its workers' lag and restarts read nothing, the job workers' are checked below.
+    ...(!cfg.jobWorkers && ((cfg.pool && cfg.pool !== "none") || cfg.toolHost === "pool") ? [
       ["pool worker event-loop delay p99 <= 500 ms", workerLagMs <= 500, `worst ${fmt(workerLagMs)}; ${workerStalls.length} stalls over 1 s logged${workerStalls.length ? ` (longest ${fmt(Math.max(...workerStalls))})` : ""}`] as [string, boolean, string],
       ["no pool worker restarted", workerRestarts.length === 0, `${workerRestarts.length}${workerRestarts[0] ? `; first: ${workerRestarts[0]}` : ""}`] as [string, boolean, string],
     ] : []),
     ...(cfg.jobWorkers ? [
-      ["every model call and workspace tool call done", notDoneCalls.length === 0 && ledger.answered === ledger.started && ledger.toolErrors === 0 && toolsDone === toolsAll,
-        `calls not done: ${n(notDoneCalls as never) || "none"}; harness started ${ledger.started}, answered ${ledger.answered}, ${ledger.toolErrors} of ${ledger.tools} tool calls failed; ${toolsAll - toolsDone} of ${toolsAll} tool call rows not done`],
+      ["job workers: both faults ran to the end and every worker is alive after them",
+        workerFaultErrors.length === 0 && watchError === null && workerExits.length === 0 && aliveWorkers === cfg.jobWorkers
+          && (!cfg.faults || (workerKills === 1 && workerTerms === cfg.jobWorkers && lostJobs.length > 0)),
+        `${workerKills} SIGKILL and ${workerTerms} SIGTERM stops (${cfg.faults ? `1 and ${cfg.jobWorkers}` : "none"} expected); ${lostJobs.length} jobs tracked; ${aliveWorkers} of ${cfg.jobWorkers} workers alive; ${workerExits.length} exited on their own; ${workerFaultErrors.length} fault errors${workerProblems[0] ? `; first: ${workerProblems[0]}` : ""}`],
+      ["job worker event-loop delay p99 <= 500 ms", jobWorkerLagMs <= 500 && jobWorkerStalls.length === 0, `worst ${fmt(jobWorkerLagMs)}; ${jobWorkerStalls.length} stalls over 1 s logged${jobWorkerStalls.length ? ` (longest ${fmt(Math.max(...jobWorkerStalls))})` : ""}`],
+      // A worker SIGKILL's takeover settles the running calls that are not shell commands with a call number as failed: those are
+      // counted apart and allowed only once a worker was killed.
+      ["every model call and workspace tool call done (but those a SIGKILL's takeover failed)",
+        notDoneCalls.length === 0 && ledger.answered === ledger.started && ledger.toolErrors <= allowedTakeoverErrors && toolsAll - toolsDone <= allowedTakeoverRows,
+        `calls not done: ${n(notDoneCalls as never) || "none"}; harness started ${ledger.started}, answered ${ledger.answered}, ${ledger.toolErrors} of ${ledger.tools} tool calls failed (${takeoverErrors} by a takeover, ${allowedTakeoverErrors} allowed); ${toolsAll - toolsDone} of ${toolsAll} tool call rows not done (${takeoverRows} by a takeover, ${allowedTakeoverRows} allowed)`],
       ["no task run with a fault or an infra end", runFaultCount === 0, `${runFaultCount}${runFaults.length ? `: ${runFaults.slice(0, 3).map((r) => `${Number(r.n)}x ${r.error || "-"}`).join(" | ")}` : ""}`],
       ["no job failed 'runner stopped' or with an infra error", failedJobs.length === 0, `${failedJobs.length}${failedJobs.length ? `: ${failedJobs.slice(0, 3).map((r) => `job ${Number(r.id)} (${r.step}) ${(r.error ?? "").slice(0, 90)}`).join(" | ")}` : ""}`],
-      [`every job whose lease a worker fault took claimed again within JOB_HOLD_MS + a worker poll (${fmt(GAP_MAX_MS)})`, gaps.every((g) => g.claimed && g.ms <= GAP_MAX_MS),
+      ["every stopping worker exited 0 in time and gave its jobs back", stopFailures.length === 0 && ungiven.length === 0,
+        `${stopFailures.length} stops not clean${stopFailures[0] ? ` (first: ${stopFailures[0].target} ${stopFailures[0].stopFailed})` : ""}; ${ungiven.length} jobs still running in a stopped worker's name after its exit`],
+      [`every job whose lease a worker fault took claimed again within JOB_HOLD_MS + a worker poll + a worker pass + 500 ms (${fmt(GAP_MAX_MS)})`, gaps.every((g) => g.claimed && g.ms <= GAP_MAX_MS),
         `${gaps.length} jobs over ${workerFaults.length} worker stops, longest ${fmt(longestGap)}; ${gaps.filter((g) => !g.claimed).length} not claimed again; ${lostJobs.length - gaps.length} parked or ended at their worker's stop`],
       ["no task run taken over by another job (job_ends)", runsTakenOver === 0, `${runsTakenOver}`],
     ] as [string, boolean, string][] : []),
-    ["RSS per running task <= 30 MB", Math.max(0, ...rssPerTask) <= 30, `max ${Math.round(Math.max(0, ...rssPerTask))} MB over ${rssPerTask.length} marks`],
+    // The runner's scale mark measures the jobs the runner runs: under job workers it runs none, so there is nothing to check.
+    ...(cfg.jobWorkers ? [] : [["RSS per running task <= 30 MB", Math.max(0, ...rssPerTask) <= 30, `max ${Math.round(Math.max(0, ...rssPerTask))} MB over ${rssPerTask.length} marks`] as [string, boolean, string]]),
     ["every review asked", refused === 0, `${refused} of ${items.length} refused`],
     ["every task ended", (final.find((r) => r.state === "queued" || r.state === "running") === undefined), n(final as never)],
   ];
@@ -753,7 +851,8 @@ async function main(): Promise<number> {
   if (cfg.toolHost === "pool") console.log(`  workspaces taken per worker: ${hosted.join(", ") || "none"}; workers started because every worker lagged: ${lagSpawns}`);
   if (cfg.jobWorkers) console.log(`  job workers: ${cfg.jobWorkers} started, ${jobWorkerGen} in all; beating peak ${Math.max(0, ...samples.map((s) => s.jobWorkers))}; event-loop delay p99 worst ${fmt(Math.max(0, ...samples.map((s) => s.workerLag)))}; memory peak ${Math.max(0, ...samples.map((s) => s.workerRss))} MB; longest from lease loss to claim ${fmt(longestGap)} over ${gaps.length} jobs`);
   console.log(`  idle while work waits (scale marks): ${idleOf.filter((x) => x.peak > 0).map((x) => `${x.k} peak ${x.peak} waiting, longest ${fmt(x.longest)}${x.rules.length ? ` (${x.rules.join("; ")})` : ""}`).join(" | ") || "none"}; held idle peak: ${heldPeak.join(", ") || "none"}${lastIdle ? `; last reading: ${idleText(lastIdle)}` : ""}`);
-  console.log(`  RSS per running task: p50 ${Math.round(pct(rssPerTask, 50) ?? 0)} MB, max ${Math.round(Math.max(0, ...rssPerTask))} MB; pods created ${cluster.counts().podCreates}, execs ${cluster.counts().execs}`);
+  if (cfg.jobWorkers) console.log(`  RSS per running task: not measured (the runner runs no job; the job workers' memory peak is above); pods created ${cluster.counts().podCreates}, execs ${cluster.counts().execs}`);
+  else console.log(`  RSS per running task: p50 ${Math.round(pct(rssPerTask, 50) ?? 0)} MB, max ${Math.round(Math.max(0, ...rssPerTask))} MB; pods created ${cluster.counts().podCreates}, execs ${cluster.counts().execs}`);
   console.log(`  faults: ${faults.join("; ") || "none"}`);
   console.log("  tasks running over time:");
   for (const l of util) console.log(`    ${l}`);
