@@ -265,15 +265,19 @@ export async function recordCarChecks(db: Db, repo: string, car: number, checks:
   }, { locks: [mergeDomain(repo)] });
 }
 
+/** Cars whose stored required checks loadRequiredCheckNames joins. */
+const REQUIRED_CARS = 10;
+
 /**
- * The checks the default branch's rules require in `repo`, as its newest car with stored checks read them (role `required`); none
- * when no car has checks. 1 statement.
+ * The checks the default branch's rules required in `repo`, as the REQUIRED_CARS newest cars that stored any required check read
+ * them (role `required`, joined: a car read before a check reported lacks it); none when no car stored one. 1 statement.
  */
 export async function loadRequiredCheckNames(db: Db, repo: string): Promise<Set<string>> {
   const q = queryDb(db);
-  const newest = q.k.selectFrom("merge_car_checks").select((eb) => eb.fn.max("batch_id").as("id")).where("repo", "=", repo);
-  const rows = await q.all(q.k.selectFrom("merge_car_checks").select("name").where("repo", "=", repo).where("role", "=", "required")
-    .where("batch_id", "=", newest), { label: "merge.requiredCheckNames" });
+  const cars = q.k.selectFrom("merge_car_checks").select("batch_id").distinct().where("repo", "=", repo).where("role", "=", "required")
+    .orderBy("batch_id", "desc").limit(REQUIRED_CARS);
+  const rows = await q.all(q.k.selectFrom("merge_car_checks").select("name").distinct().where("repo", "=", repo).where("role", "=", "required")
+    .where("batch_id", "in", cars), { label: "merge.requiredCheckNames" });
   return new Set(rows.map((r) => r.name));
 }
 

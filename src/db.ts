@@ -693,6 +693,10 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["remote_calls", "steer", "INTEGER NOT NULL DEFAULT 0"],
   // The workspace pool size the launcher last derived from cluster capacity (src/build/workspace-launch.ts); NULL: workspaceSlots.
   ["build_envs", "reported_workspace_slots", "INTEGER"],
+  // When a read of the PR's checks last showed CI starting at the stored head (src/github/pr-checks.ts ciStartedIn): the head
+  // changed, a check turned pending or started to run, the set of checks changed, or waiting runs were approved. NULL: no read
+  // showed it since the column was added. The settle bound of the item's CI wait counts from it (CiFacts.held).
+  ["pr_checks", "ci_started_at", "TEXT"],
 ];
 
 const STATE_INDEXES = [

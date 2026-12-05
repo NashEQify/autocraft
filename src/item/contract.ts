@@ -188,9 +188,9 @@ type WaitBase<K extends WaitKind, D> = { kind: K; ref: WaitRefs[K]; since: strin
 /**
  * `reportBy`: while no check has reported at the head, when its report bound ends (`ciReportBoundMs`); the CI report timer
  * (waitsDue) re-plans the item then. `settleBy`: while no check runs and the reading is held pending (CiFacts.held), when the
- * settle bound ends and the item goes on with the stored checks; the same timer re-plans it then. `stuck`: required checks that
- * stayed pending past that bound (CiFacts.stuck), for which the head counts as having no check reported. `restart`: the head's workflow
- * runs were cancelled and rerun once because none reported.
+ * settle bound ends and the item goes on with the stored checks; the same timer re-plans it then. `stuck`: required checks, and
+ * jobs in a workflow run where another job failed, that stayed pending past that bound (CiFacts.stuck), for which the head's
+ * workflow runs are restarted. `restart`: the head's workflow runs were cancelled and rerun once because none reported.
  * `build`: the repo has no CI, and the check is AutoCraft's build and test of the head (design Q5). `main` (ref `main:<repo>`): the
  * head's failing `checks` are the default branch's, red at `sha` (CiFacts.onDefault); a `main-ci` or `main-moved` event re-checks it. `redMainPr`:
  * the repo's red-main PR is open or opening. `close` (ref `queue:<repo>`): what the merge train's close rule waits for before a car
@@ -318,6 +318,13 @@ export function ciReportBoundMs(medianMs: number | null | undefined): number {
 export function noCheckReported(ci: Pick<CiFacts, "state" | "total" | "build">): boolean {
   return !ci.build && (ci.state === "unreported" || (ci.total === 0 && ci.state === "pending"));
 }
+
+/** The effect key of the approval of the fork runs waiting at `head`; `sig` (runsSig) gives runs that wait after an approval their own. */
+export const forkApprovalKey = (item: ItemKey, head: string, sig?: number): string => `approve-runs:${itemId(item)}:${head}${sig ? `:${sig}` : ""}`;
+
+/** The effect key of the `n`th restart of `head`'s workflow runs for checks stuck past the settle bound (CiFacts.stuck). */
+export const stuckRestartKey = (item: ItemKey, head: string, n: number): string => `restart-ci:${itemId(item)}:${head}:stuck:${n}`;
+export const isStuckRestartKey = (key: string): boolean => key.includes(":stuck:");
 
 /** The least time a PR's CI wait with no check running may last before the item goes on with the checks it has. */
 export const CI_SETTLE_MIN_MS = 2 * 3_600_000;
@@ -784,22 +791,28 @@ export type CiFacts = {
   onDefault?: { sha: string; checks: string[]; newer?: string; redMainPr?: true };
   /** Fork runs wait for approval at this head. */
   forkRunsAwaiting: boolean;
-  /** runsSig of the fork runs waiting at this head: runs that wait after an approval get an approval of their own. */
+  /** runsSig of the fork runs waiting at this head: runs that wait after an approval get an approval of their own (forkApprovalKey). */
   forkRunsSig?: number;
+  /** The approve-runs effect for the fork runs waiting now (forkApprovalKey at `forkRunsSig`) exists: until it does, CI is not settled by time. */
+  forkRunsApprovalSent?: true;
   /**
    * CI at the head waits: on checks that run, fork runs waiting for approval, or approved runs that have not reported. `state`
    * is what the stored checks alone say (without `stuck` ones), `since` the latest thing that started CI there (the head first
-   * seen, an approval of its runs, a rerun or a restart) and `boundMs` how long CI may take from it (ciSettleBoundMs). Past the
-   * bound with no check running, next() goes on with `state`, as if CI had settled; while a check runs, only the wait's settle
-   * time is read from it. Absent otherwise, and where a person must approve the runs.
+   * seen, an approval of its runs, a rerun or a restart AutoCraft sent, or a read of the checks that showed CI starting, such as
+   * a rerun or an approval on GitHub) and `boundMs` how long CI may take from it (ciSettleBoundMs). Past the bound with no check
+   * running, next() goes on with `state`, as if CI had settled; while a check runs, only the wait's settle time is read from it.
+   * Absent otherwise: where a person must approve the runs, and while every pending check is queued (a runner queue ends no wait).
    */
   held?: { state: CiState; since: string; boundMs: number };
   /**
-   * Checks still pending at the head past the settle bound (`held`): they no longer count as running, and `state` is read from
-   * the other checks. `required`: those the repo requires (the default branch's rules, as its newest car read them) or that are
-   * gate checks; with one, the head counts as having no check reported (unless another check failed). The rest are left out.
+   * Checks that started and are still pending at the head past the settle bound (`held`): they no longer count as running, and
+   * `state` is read from the other checks. A queued check is never stuck. `required`: those the repo requires (the default
+   * branch's rules as the merge train read them, else its recent cars' stored roles, else the gate checks); with one, the head
+   * counts as having no check reported (unless another check failed). `inFailedRun`: those in a workflow run where a job failed,
+   * which GitHub refuses to rerun while they run. The rest are left out. `restart`: the restarts of the head's workflow runs
+   * sent for stuck checks (stuckRestartKey), apart from the report bound's.
    */
-  stuck?: { names: string[]; required: string[] };
+  stuck?: { names: string[]; required: string[]; inFailedRun?: string[]; restart: CiFacts["restart"] };
   /** The approve-runs effect at this head failed for good (GitHub refused it): check 14 waits `github` instead of approving again. */
   forkApprovalRefused: { at: string; reason: string } | null;
   /** Commits after the head a person saw touch `.github/` (fork runs are then never approved). */

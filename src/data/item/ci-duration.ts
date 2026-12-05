@@ -18,7 +18,7 @@ export function medianMs(times: number[]): number | null {
 }
 
 /** The times (ms) a repo's newest settled default-branch heads took from first seen to settled. Heads first seen already settled tell nothing. */
-async function ciTimesMsOf(db: Db, repo: string, label: string): Promise<number[]> {
+export async function ciTimesMsOf(db: Db, repo: string, label = "item.ciTimesMs"): Promise<number[]> {
   const q = queryDb(db);
   const rows = await q.all(
     q.k.selectFrom("main.main_ci as m").where("m.repo", "=", repo).where("m.state", "in", SETTLED).whereRef("m.state_changed_at", ">", "m.first_seen_at")
@@ -33,8 +33,8 @@ export async function ciMedianMsOf(db: Db, repo: string): Promise<number | null>
   return medianMs(await ciTimesMsOf(db, repo, "item.ciMedianMs"));
 }
 
-/** The nearest-rank 95th percentile of the same times; null without history. */
-export async function ciP95MsOf(db: Db, repo: string): Promise<number | null> {
-  const s = (await ciTimesMsOf(db, repo, "item.ciP95Ms")).sort((a, b) => a - b);
+/** The nearest-rank 95th percentile of `times`; null without any. */
+export function p95Ms(times: number[]): number | null {
+  const s = [...times].sort((a, b) => a - b);
   return s.length ? s[Math.ceil(0.95 * s.length) - 1]! : null;
 }

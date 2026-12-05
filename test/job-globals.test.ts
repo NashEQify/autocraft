@@ -166,7 +166,7 @@ const ALLOWED: Record<string, string> = {
   "merge/adapter.ts:passing": PROCESS,
   "merge/day-limit.ts:held": PROCESS,
   "merge/day-limit.ts:turn": PROCESS,
-  "merge/train/ci.ts:requiredMemo": CACHE,
+  "merge/required-checks.ts:memo": CACHE,
   "merge/train/pass.ts:singleTried": PROCESS,
   "merge/train/pass.ts:placeTold": PROCESS,
   "merge/train/pass.ts:dryTold": PROCESS,

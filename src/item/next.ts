@@ -1,7 +1,7 @@
 // next(facts): the one pure, total decision for an item (design 2.7 for a PR, 2.8 for an issue). Every path returns one of
 // the five Next variants (I6); nothing here reads a clock other than `facts.now` or writes anything.
 import {
-  AUTO_RULE, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, INFRA_RECHECK_MS, noCheckReported, infraRetryMs, OFF_DEFAULT_MOVES, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, runsAs, startedByPerson, triesKey,
+  AUTO_RULE, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, forkApprovalKey, INFRA_RECHECK_MS, stuckRestartKey, noCheckReported, infraRetryMs, OFF_DEFAULT_MOVES, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, runsAs, startedByPerson, triesKey,
   type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type LinkRule, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type OffDefaultPin, type Part, type Pause, type RepinFacts,
   type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type Wait, type WaitKind,
 } from "./contract.ts";
@@ -434,17 +434,22 @@ export function nextPr(f: PrFacts): Next {
 
 /**
  * CiFacts.held past its bound: the facts with CI settled on the stored checks, and the reason. Fork runs that still wait are left
- * unapproved (their approval was sent, or they appeared after it), and approved runs that never reported are not waited for.
+ * unapproved once their approval was sent (an approval effect's own time restarts the bound), and approved runs that never
+ * reported are not waited for.
  */
 function settledLate(f: PrFacts): { facts: PrFacts; why: string } | null {
   const h = f.ci.held;
   const head = short(f.github.head);
-  // Stuck checks the repo does not require were left out by the facts; the ones it requires take the report bound (unreported).
+  // Stuck checks the repo does not require were left out by the facts; the ones it requires take the report bound (unreported),
+  // and the ones in a failed workflow run its restart (ownCi).
   const s = f.ci.stuck;
-  const left = s?.names.filter((n) => !s.required.includes(n)) ?? [];
+  const left = s?.names.filter((n) => !s.required.includes(n) && !s.inFailedRun?.includes(n)) ?? [];
   const out = left.length ? `${left.join(", ")} stayed pending at ${head} past the settle bound and ${left.length > 1 ? "are" : "is"} not required: left out` : null;
-  if (!h || f.ci.running > 0 || Date.parse(f.now) < Date.parse(h.since) + h.boundMs) return out ? { facts: f, why: out } : null;
-  if (!f.ci.forkRunsAwaiting && f.ci.state !== "pending") return out ? { facts: f, why: out } : null;
+  const kept = out ? { facts: f, why: out } : null;
+  if (!h || f.ci.running > 0 || Date.parse(f.now) < Date.parse(h.since) + h.boundMs) return kept;
+  if (!f.ci.forkRunsAwaiting && f.ci.state !== "pending") return kept;
+  // Fork runs waiting with no approval sent for them yet: ownCi sends it first.
+  if (f.ci.forkRunsAwaiting && !f.ci.forkRunsApprovalSent) return kept;
   const hours = Math.round(h.boundMs / 360_000) / 10;
   const what = f.ci.forkRunsAwaiting ? "fork runs still wait for approval" : "approved runs have not reported";
   const why = `No check ran at ${head} for ${hours} h after CI last started there and ${what}: AutoCraft goes on with the stored checks (${h.state})`;
@@ -459,7 +464,7 @@ function ownCi(f: PrFacts, ownSide: boolean): Next | null {
   if (ci.forkRunsAwaiting) {
     if (ci.forkApprovalRefused) return githubWait(f, { what: "refused", subject: "fork-runs", reason: ci.forkApprovalRefused.reason }, "GitHub refused the fork-run approval at this head");
     if (ci.touchesWorkflows) return githubWait(f, { what: "refused", subject: "fork-runs", reason: "Commits change workflow files: a person approves the fork runs on GitHub" }, "Fork runs wait; commits touch .github/");
-    const approve: Effect = { item: f.item, as: runsAs(f.row), key: `approve-runs:${itemId(f.item)}:${head}${ci.forkRunsSig ? `:${ci.forkRunsSig}` : ""}`, kind: "approve-runs", head };
+    const approve: Effect = { item: f.item, as: runsAs(f.row), key: forkApprovalKey(f.item, head, ci.forkRunsSig), kind: "approve-runs", head };
     return wait(ciWait(f), [approve], "Fork runs wait for approval at an accepted head");
   }
   // 15. A repo with no CI: AutoCraft's build and test is the head's check (design Q5), when the head has the build it runs.
@@ -472,6 +477,9 @@ function ownCi(f: PrFacts, ownSide: boolean): Next | null {
   // GitHub marks CI red when one job fails, while others still run: it serves no log of a run in progress and refuses to rerun it,
   // so the comparison, a rerun and a CI fix wait until every check at the head ended (the checks' results end the wait).
   if (ci.state === "red" && ci.running > 0) return wait(ciWait(f, ci.rerunsAtHead || undefined), [], `CI at ${short(head)} failed in ${ci.failingChecks.join(", ") || "a check"}; ${ci.running} of ${ci.total} checks still run`);
+  // A job stuck past the settle bound in a workflow run where another job failed: GitHub reruns no run in progress, but a restart
+  // cancels it first.
+  if (ci.state === "red" && ci.stuck?.inFailedRun?.length) return stuckRequired(f, ci.stuck.inFailedRun.join(", "));
   if (ci.state === "red") {
     // 16. A red-main PR's targets count as red: it exists to fix them.
     const targetsFail = f.redMain ? ci.failing.some((t) => isTarget(t, f.redMain ?? [])) : false;
@@ -1444,7 +1452,8 @@ function ciWait(f: PrFacts, reruns?: number, extra: Pick<CiWait["detail"], "repo
   const ref = refs.head(f.github.head);
   const h = f.ci.held;
   const settle = h ? { settleBy: iso(Date.parse(h.since) + h.boundMs) } : {};
-  const stuck = f.ci.stuck?.required.length ? { stuck: f.ci.stuck.required } : {};
+  const named = [...(f.ci.stuck?.required ?? []), ...(f.ci.stuck?.inFailedRun ?? [])];
+  const stuck = named.length ? { stuck: named } : {};
   return { kind: "ci", ref, since: since(f, "ci", ref), detail: { head: f.github.head, running: f.ci.running, total: f.ci.total, reruns, ...(f.ci.build ? { build: true as const } : {}), ...settle, ...stuck, ...extra } };
 }
 
@@ -1502,18 +1511,19 @@ function unreported(f: PrFacts): Next {
 }
 
 /**
- * Check 15 when required checks stayed pending past the settle bound (CiFacts.stuck): the head's workflow runs are restarted once,
- * and if they are still stuck past the next settle bound (counted from the restart) only a person can tell why: `cannot`.
+ * Check 15 when required checks, or jobs in a failed workflow run, stayed pending past the settle bound (CiFacts.stuck): the head's
+ * workflow runs are restarted once (its own key, apart from the report bound's restart), and if they are still stuck past the
+ * next settle bound (counted from the restart) only a person can tell why: `cannot`.
  */
 function stuckRequired(f: PrFacts, stuck: string): Next {
   const ci = f.ci, head = f.github.head;
   const answered = f.row.triesSince;
-  const last = ci.restart?.last ?? null;
+  const last = ci.stuck?.restart?.last ?? null;
   const sent = last && !(last.state !== "pending" && answered !== null && Date.parse(last.at) < Date.parse(answered)) ? last : null;
   if (sent?.state === "pending") return wait(ciWait(f, undefined, { restart: true }), [], `Restarting the workflow runs at ${short(head)}, where ${stuck} stayed pending past the settle bound`);
   if (sent?.state === "failed") return silent(f, `${stuck} stayed pending past the settle bound, and the restart of its workflow runs failed: ${sent.error ?? "no reason given"}`);
   if (sent) return silent(f, `${stuck} stayed pending past the settle bound, also after its workflow runs were restarted`);
-  const restart: Effect = { item: f.item, as: null, key: `restart-ci:${itemId(f.item)}:${head}:${(ci.restart?.sent ?? 0) + 1}`, kind: "restart-ci", head };
+  const restart: Effect = { item: f.item, as: null, key: stuckRestartKey(f.item, head, (ci.stuck?.restart?.sent ?? 0) + 1), kind: "restart-ci", head };
   return wait(ciWait(f, undefined, { restart: true }), [restart], `${stuck} stayed pending at ${short(head)} past the settle bound: cancel and rerun its workflow runs once`);
 }
 
