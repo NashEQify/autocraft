@@ -25,7 +25,6 @@ import { repoSwitchSqlite } from "./db/repo-switch.ts";
 import { switchOffUnapprovedSqlite } from "./db/switch-off-unapproved.ts";
 import { runsRecheckSqlite } from "./db/runs-recheck.ts";
 import { ownersExplicitSqlite } from "./db/owners-explicit.ts";
-import { repoSeedSql } from "./db/repo-seed.ts";
 import { linksOnRowsSqlite } from "./db/links-on-rows.ts";
 import { weightAutoSqlite } from "./db/weight-auto.ts";
 import { workspacesOffSqlite } from "./db/workspaces-off.ts";
@@ -1089,7 +1088,6 @@ function open(path: string): DatabaseSync {
   db.exec("BEGIN IMMEDIATE");
   try {
     if (stampOf(db) !== stamp) {
-      for (const sql of repoSeedSql()) db.exec(sql);
       db.exec(liveSql(db));
       db.exec(planChangesSql(db));
     }

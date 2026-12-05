@@ -546,6 +546,8 @@ CREATE TABLE IF NOT EXISTS ever_tracked_repos (name TEXT PRIMARY KEY) WITHOUT RO
 CREATE TRIGGER IF NOT EXISTS tracked_repos_ever AFTER INSERT ON tracked_repos BEGIN
   INSERT OR IGNORE INTO ever_tracked_repos (name) VALUES (NEW.name);
 END;
+-- Keep older releases from seeding the repo list on rollback.
+INSERT OR IGNORE INTO settings VALUES ('tracked_seeded', '1');
 
 -- Pipeline jobs: the only channel from the dashboard to the runner
 -- (`autocraft-server runner serve`). The dashboard inserts requests and cancel

@@ -9,7 +9,7 @@ import { mainCiQuery, mainCiVars } from "../src/mainci/index.ts";
 import { ownerOf, resetOwners, UnknownOwnerError } from "../src/owners.ts";
 import { trackedOwners } from "../src/repos.ts";
 import { runSync } from "../src/mirror.ts";
-import { RepoError, trackRepo, trackRepoChecked } from "../src/repos.ts";
+import { RepoError, setHomeOwner, trackRepo, trackRepoChecked } from "../src/repos.ts";
 import { G } from "./guarded.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -17,38 +17,21 @@ import { saveSyncState, loadSyncState } from "../src/data/mirror/index.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { testDatabase } from "./test-db.ts";
 
-test("the empty repo seed applies only on first setup", async () => {
-  const seed = process.env.AUTOCRAFT_REPO_SEED;
-  const legacySeed = process.env.CRAFT_AUTO_REPO_SEED;
-  const generic = await testDatabase("", undefined, { empty: true });
-  const craft = await testDatabase("", undefined, { empty: true });
+test("a fresh database tracks no repos and a later migration keeps tracked repos", async () => {
+  const database = await testDatabase("", undefined, { empty: true });
   try {
-    // Open the raw files first so the SQLite test template does not populate either database.
-    await generic.open();
-    await craft.open();
-    const tracked = async (db: Awaited<ReturnType<typeof craft.open>>) =>
-      (await db.all(db.k.selectFrom("tracked_repos").select("name").orderBy("name"))).map((r) => r.name);
-    process.env.AUTOCRAFT_REPO_SEED = "empty";
-    const first = await generic.open({ app: true });
-    assert.deepEqual(await tracked(first), []);
+    // Create the raw file first so SQLite does not copy the test template.
+    await database.open();
+    const db = await database.open({ app: true });
+    assert.deepEqual(await db.all(db.k.selectFrom("tracked_repos").select("name")), []);
+    assert.equal((await db.get(db.k.selectFrom("settings").select("value").where("key", "=", "tracked_seeded")))?.value, "1");
 
-    delete process.env.AUTOCRAFT_REPO_SEED;
-    delete process.env.CRAFT_AUTO_REPO_SEED;
-    await first.prepare("DELETE FROM settings WHERE key = 'schema_stamp'").run();
-    assert.deepEqual(await tracked(await generic.open({ app: true })), [], "a later migration keeps the empty setup");
-
-    const seeded = await craft.open({ app: true });
-    const names = await tracked(seeded);
-    assert.ok(names.includes("craft-libs"), "the default still seeds Craft repos");
-    process.env.AUTOCRAFT_REPO_SEED = "empty";
-    await seeded.prepare("DELETE FROM settings WHERE key = 'schema_stamp'").run();
-    assert.deepEqual(await tracked(await craft.open({ app: true })), names, "reopening preserves the Craft tracking list");
+    await trackRepo(db, "t", "storytold/designcraft");
+    await db.prepare("DELETE FROM settings WHERE key = 'schema_stamp'").run();
+    const reopened = await database.open({ app: true });
+    assert.deepEqual(await reopened.all(reopened.k.selectFrom("tracked_repos").select("name")), [{ name: "designcraft" }]);
   } finally {
-    if (seed === undefined) delete process.env.AUTOCRAFT_REPO_SEED;
-    else process.env.AUTOCRAFT_REPO_SEED = seed;
-    if (legacySeed === undefined) delete process.env.CRAFT_AUTO_REPO_SEED;
-    else process.env.CRAFT_AUTO_REPO_SEED = legacySeed;
-    await Promise.all([generic.close(), craft.close()]);
+    await database.close();
   }
 });
 
@@ -56,7 +39,7 @@ test("a tracked repo of another owner is written to under its own owner; storyto
   resetOwners();
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "owners-")), "o.db"));
   assert.ok(await trackRepo(db, "t", "example-org/autocraft-sandbox"));
-  await trackRepo(db, "t", "designcraft");
+  await trackRepo(db, "t", "storytold/designcraft");
   assert.equal(ownerOf("autocraft-sandbox"), "example-org");
   assert.equal(ownerOf("designcraft"), "storytold");
   assert.deepEqual(await trackedOwners(db), ["example-org", "storytold"]);
@@ -88,6 +71,7 @@ async function syncDb() {
   await db.run(db.k.insertInto("tracked_repos").values({ name: "designcraft", added_by: "t", added_at: "x", pipeline: 1 }));
   const marks = { synced_at: "2026-11-02T09:00:00Z", high_water: "2026-11-02T09:00:00Z", reconciled_at: "2026-11-02T09:00:00Z" };
   await putRepos(db, { name: "designcraft", owner: "storytold", ...marks });
+  await setHomeOwner(db, "t", "storytold");
   await saveSyncState(db, { org_high_water: "2026-11-02T09:30:00Z", repos_refreshed_at: "2999-01-01T00:00:00Z", search_catchup_at: "2999-01-01T00:00:00Z" });
   return db;
 }
