@@ -210,7 +210,7 @@ export type Params = {
  * every pass, no `until`); `slots`: K runs are in flight (a run ending frees one, no `until`); `repin`: the top car waits for its
  * repin (src/merge/train/repin.ts), so no car is built on its tip yet (its lockfile rebuild ending, or failing, ends it; no `until`).
  */
-export type CloseWaitKind = "quiet" | "hold" | "pace" | "value" | "slots" | "repin";
+export type CloseWaitKind = "quiet" | "hold" | "pace" | "value" | "slots" | "repin" | "red";
 export type CloseWait = { kind: CloseWaitKind; until?: string };
 
 /** A car in flight as the close rule sees it. */

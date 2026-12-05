@@ -2,6 +2,7 @@
 // or, while the run goes on, two per failed check of it (its job's log and step list). The text is the PR's own CI output,
 // so it is untrusted data wherever it goes next (a prompt frames it as such).
 import type { Gh } from "../github/gh.ts";
+import { locatedLines } from "../core/failure-locations.ts";
 import { optionalMatcher } from "../core/optional-checks.ts";
 import { slugOf } from "../owners.ts";
 
@@ -109,17 +110,50 @@ function stepAt(lines: Lines, from: number): string {
   return UNKNOWN_STEP;
 }
 
-/** The last `cap` characters of lines [from, to), each ending in a newline, built from the end. */
-function tailOf(lines: Lines, from: number, to: number, cap = STEP_TAIL): string {
+/** The last `cap` characters of lines [from, to), each ending in a newline, built from the end, and the first line it reaches into. */
+function lastChars(lines: Lines, from: number, to: number, cap: number): { tail: string; start: number } {
   const parts: string[] = [];
   let size = 0;
-  for (let i = to - 1; i >= from && size < cap; i--) {
-    const l = `${lines.at(i)}\n`;
+  let start = to;
+  while (start > from && size < cap) {
+    start--;
+    const l = `${lines.at(start)}\n`;
     parts.push(l);
     size += l.length;
   }
   const tail = parts.reverse().join("");
-  return tail.length > cap ? tail.slice(-cap) : tail;
+  return { tail: tail.length > cap ? tail.slice(-cap) : tail, start: size > cap ? start : start - 1 };
+}
+
+/** Located lines (a panic, a compiler error) kept in front of a tail that cut them off, and the characters they may take. */
+const LOCATED_MAX = 10;
+const LOCATED_LINE = 400;
+const LOCATED_ROOM = 1000;
+/** The line between the located lines kept and the tail. */
+export const CUT_NOTE = "[... log cut: the lines above name where it failed; the end of the step follows ...]";
+
+/**
+ * The last `cap` characters of lines [from, to). A step often ends in a long summary (one test filter line can take the whole tail), so
+ * when the tail cuts off lines that name where the step failed (core/failure-locations.ts locatedLines), up to LOCATED_MAX of them go in
+ * front of a shorter tail, each at most LOCATED_LINE characters, so the reader still sees the panic or error.
+ */
+function tailOf(lines: Lines, from: number, to: number, cap = STEP_TAIL): string {
+  const whole = lastChars(lines, from, to, cap);
+  // `start` is the last line the tail does not hold whole; nothing above it was cut when it is before `from`.
+  if (whole.start < from) return whole.tail;
+  const room = Math.min(LOCATED_ROOM, Math.floor(cap / 4));
+  const short = lastChars(lines, from, to, cap - room);
+  const located = locatedLines((i) => lines.at(i), from, short.start + 1, LOCATED_MAX);
+  if (!located.length) return whole.tail;
+  const kept: string[] = [];
+  let size = CUT_NOTE.length + 1;
+  for (const i of located) {
+    const l = lines.at(i).slice(0, LOCATED_LINE);
+    if (size + l.length + 1 > room) break;
+    kept.push(l);
+    size += l.length + 1;
+  }
+  return kept.length ? `${kept.join("\n")}\n${CUT_NOTE}\n${short.tail}` : whole.tail;
 }
 
 /** A whole job's failed step: up to its last `##[error]` line before the post-job cleanup, named after the nearest step start above it. */
@@ -287,10 +321,11 @@ const outputTail = (text: string, cap: number): string => {
 /**
  * Reads the failed checks of `head` and the failed steps' log tails. A head with no failed check run (a commit status
  * or an action_required run failed it), or whose gate checks all passed, is skipped: there is nothing here to fix.
+ * `every`: each failed check that is not optional is read, at once, as failedRuns `every` (a merge car, where every check counts).
  */
-export async function readFailure(gh: Gh, repo: string, head: string, optional: string[] = [], compare?: CompareRead): Promise<Reading> {
+export async function readFailure(gh: Gh, repo: string, head: string, optional: string[] = [], compare?: CompareRead, o: { every?: boolean } = {}): Promise<Reading> {
   const reply = JSON.parse(await gh(["api", `repos/${slugOf(repo)}/commits/${head}/check-runs?per_page=100`])) as CheckRuns;
-  const found = failedRuns(reply, optional, !!compare);
+  const found = failedRuns(reply, optional, !!compare || !!o.every);
   const { gates } = found;
   const one = compare ? await oneRunPerName(gh, repo, reply, found.runs) : { runs: found.runs, passed: [], running: [] };
   const runs = one.runs;

@@ -155,7 +155,7 @@ function queueSaid(close: CloseWait | undefined): Said {
   if (!close) return said(t("Waiting in the merge queue for the next car; ends when a car takes it."), head);
   const what = close.kind === "quiet" ? t("a quiet time after the last approval") : close.kind === "hold" ? t("the oldest PR's hold limit")
     : close.kind === "pace" ? t("the pace between cars") : close.kind === "value" ? t("enough PRs to be worth a car")
-    : close.kind === "repin" ? t("the repin of the car ahead") : t("a running car to finish");
+    : close.kind === "repin" ? t("the repin of the car ahead") : close.kind === "red" ? t("the failed car ahead to be resolved") : t("a running car to finish");
   return close.until
     ? said(t("Waiting in the merge queue for the next car; it waits for {what}, until {until}; ends when a car takes it.", { what, until: when(close.until) }), head)
     : said(t("Waiting in the merge queue for the next car; it waits for {what}; ends when a car takes it.", { what }), head);

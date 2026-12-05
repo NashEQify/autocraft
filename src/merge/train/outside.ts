@@ -8,6 +8,7 @@ import { pipelineActor } from "../../github/pipeline-account.ts";
 import { ownerOf } from "../../owners.ts";
 import { queueAuthors } from "./authors.ts";
 import { buildCar, fixesOf, REPIN_BELOW } from "./build.ts";
+import { orderLayers } from "./order.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
 import { carFixLookup, resolutionEvents, resolutionLookup } from "./resolve.ts";
 import type { Car, CarMember, MainMark, NewCar, PassCtx, Train } from "./types.ts";
@@ -79,6 +80,12 @@ export type RebuildOptions = {
   who?: { name: string; email: string };
   /** The rebuild is the one rebuild of a car no check reported on (ci.ts silentCar): the rebuilt cars carry `silentRebuilt`. */
   silent?: boolean;
+  /**
+   * The rebuild after a red car: the old cars' boundaries are not kept. Their PRs left in the queue and every other queued PR in no
+   * car are packed as waiting PRs (order.ts orderLayers as on a quiet close: layers of the car size within the runs left), and
+   * every rebuilt car names the first old car as its parent, so the ejections made from it are settled by the rebuilt cars.
+   */
+  pack?: boolean;
 };
 
 /**
@@ -116,6 +123,16 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
       await ctx.emit({ kind: "left-car", item: { repo, number: m.number }, car: c.id, reason: o.drop?.has(m.number) ? reason : "it left the merge queue" });
     }
     if (members.length) layers.push({ parent: c, members });
+  }
+  if (o.pack) {
+    const inCar = new Set(kept.flatMap((c) => c.members.map((m) => m.number)));
+    const rest = new Set(layers.flatMap((l) => l.members.map((m) => m.number)));
+    const oldNumbers = new Set(old.flatMap((c) => c.members.map((m) => m.number)));
+    const fresh = ctx.queue.filter((w) => rest.has(w.item.number) || (!inCar.has(w.item.number) && !oldNumbers.has(w.item.number) && !o.drop?.has(w.item.number)));
+    const running = kept.filter((c) => c.prAt !== null).length;
+    const packed = fresh.length ? orderLayers(fresh, { on: "quiet", layer: ctx.params.layer, freeSlots: ctx.params.runs - running }) : [];
+    layers.length = 0;
+    for (const l of packed) layers.push({ parent: old[0]!, members: l.map((w) => ({ number: w.item.number, head: w.head, resolved: false })) });
   }
   if (!layers.length) return { ...train, cars: [...kept, ...others] };
 

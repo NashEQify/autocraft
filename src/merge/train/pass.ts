@@ -108,6 +108,8 @@ export async function trainPass(db: Db, repo: string, queue: readonly Waiting[],
     log(`merge ${repo}: the train waits to be rebuilt on ${short(mainHead)}`);
     return { events, cars: await carChanges(db, repo, before, await loadTrain(db, repo)) };
   }
+  // A car with new failures that waits for its triage, its model read or the car below: nothing is stacked on it (step 5).
+  let red: Car | null = null;
   if (!dryRun) {
     // 2. A landing that pushed but did not record; cars whose CI did not start; every car's runs.
     train = await landedAlready(ctx, train, mainHead);
@@ -116,7 +118,9 @@ export async function trainPass(db: Db, repo: string, queue: readonly Waiting[],
     train = read.train;
     // 3. Failures, with every car's reading, before the landing reads which cars count green.
     const readTrain = train;
-    train = await handleFailures(ctx, train, read.readings, o.failure);
+    const handled = await handleFailures(ctx, train, read.readings, o.failure);
+    train = handled.train;
+    red = handled.red;
     // 4. The landing: the highest car that counts green, or a lone PR whose own head is green on the default branch. A car the
     // failure step reran, rebuilt or ended has no reading that describes its runs any more, so it does not land in this pass.
     const green = await greenCars(ctx, train, stillRead(readTrain, train, read.readings), mainHead);
@@ -141,8 +145,13 @@ export async function trainPass(db: Db, repo: string, queue: readonly Waiting[],
   };
   const decision = closeOf(train, waitingOf(train), params, now);
   let wait: CloseWait | null = decision.close ? null : decision.wait;
-  const backoff = decision.close && !dryRun ? await publishBackoff(ctx) : null;
-  if (backoff) {
+  const redStays = red !== null && train.cars.some((c) => c.id === red!.id);
+  const backoff = decision.close && !dryRun && !redStays ? await publishBackoff(ctx) : null;
+  if (decision.close && redStays) {
+    // A car stacked on a car that does not land as it is cannot land either: its PRs wait to be packed once that car is resolved.
+    log(`merge ${repo}: no car is stacked on ${red!.branch}, which failed and does not land as it is`);
+    wait = { kind: "red" };
+  } else if (backoff) {
     log(`merge ${repo}: cars of the repo did not publish; the next car starts after ${backoff.slice(11, 16)} UTC`);
     wait = { kind: "pace", until: backoff };
   } else if (decision.close) {

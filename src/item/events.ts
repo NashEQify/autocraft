@@ -144,6 +144,7 @@ export function closeWords(kind: CloseWaitKind): string {
     case "value": return "enough PRs to be worth a car";
     case "slots": return "a running car to finish";
     case "repin": return "the repin of the car ahead";
+    case "red": return "the failed car ahead to be resolved";
   }
 }
 

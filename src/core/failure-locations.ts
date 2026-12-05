@@ -9,7 +9,8 @@ export type Location = { file: string; line: number; what: "error" | "panic" };
 /** A location with the test whose thread panicked there (`thread '<test>' panicked at`), when the log names one. */
 export type TestLocation = Location & { test: string | null };
 
-const ANSI = /\u001b\[[0-9;?]*[A-Za-z]/g;
+// Colour codes: raw, in the caret notation (`^[[1m`), or with the escape byte lost on the way (`[0m[31;1m`).
+const ANSI = /(?:\u001b|\^\[)\[[0-9;?]*[A-Za-z]|\[[0-9;]*m/g;
 const ARROW = /^\s*-->\s+(\S+?):(\d+)(?::\d+)?\s*$/;
 // `thread 'x' panicked at src/a.rs:3:5:` (Rust 1.73 on) and `panicked at 'msg', src/a.rs:3:5` (before).
 // The path may start with a Windows drive (`D:\a\app\app\src\a.rs:3:5`); its colon is not the line's.
@@ -70,6 +71,38 @@ export function testLocations(text: string, max = Infinity, byTest = false): { p
     if (a && sinceError <= 3) add(a[1]!, a[2]!, "error", null);
   }
   return { places: out, capped };
+}
+
+/**
+ * The indices of the lines in [from, to) that name a failure location as testLocations reads them: a panic line, or a compiler error's
+ * `-->` line with the error line above it. First seen first, one per location, at most `max` locations. `at` gives line `i`.
+ */
+export function locatedLines(at: (i: number) => string, from: number, to: number, max: number): number[] {
+  const out: number[] = [];
+  const seen = new Set<string>();
+  let lastError = -Infinity;
+  const fresh = (raw: string, line: string): boolean => {
+    const file = repoPath(raw);
+    const key = `${file}:${line}`;
+    if (!file || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  };
+  for (let i = from; i < to && seen.size < max; i++) {
+    const line = at(i).replace(ANSI, "");
+    if (ERROR.test(line)) lastError = i;
+    const p = PANIC.exec(line);
+    if (p) {
+      if (fresh(p[1]!, p[2]!)) out.push(i);
+      continue;
+    }
+    const a = ARROW.exec(line);
+    if (a && i - lastError <= 3 && fresh(a[1]!, a[2]!)) {
+      if (lastError >= from && !out.includes(lastError)) out.push(lastError);
+      out.push(i);
+    }
+  }
+  return out;
 }
 
 const CARGO_FAILURES = /^failures:\s*$/;
