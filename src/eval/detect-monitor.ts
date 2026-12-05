@@ -2,6 +2,8 @@
 // and flip-flopping questions, stale CI waits, stalled train cars, infrastructure retries and merge droughts. detectAll runs both
 // sets; `autocraft monitor` (src/eval/monitor.ts) and the hourly eval (src/eval/run.ts) read the same groups. Pure.
 import type { EvalEvidence, EvalFacts, MonitorFacts } from "../data/eval/index.ts";
+import { isStopLayer } from "../data/task/index.ts";
+import { GIVEN_BACK, NO_ROOM, REPORT_LOST } from "../task/contract.ts";
 import { detect, dur, hash8, HOUR, MIN, normalizeError, type DetectInput, type Group } from "./detect.ts";
 import { DETECTOR_RULES, type Detector } from "./rules.ts";
 
@@ -46,7 +48,7 @@ export const MONITOR_LIMITS = {
   droughtFactor: 2,
 };
 
-/** Waits on people: never a stall. */
+/** Waits on people: never a stall (AutoCraft's own timed limits, `paused` `limit:`, are stalls once well past their time). */
 const PEOPLE_WAITS = new Set(["author", "access", "paused"]);
 
 type Ref = { repo: string; number: number };
@@ -75,7 +77,7 @@ const groupBy = <T,>(rows: readonly T[], key: (r: T) => string): Map<string, T[]
 
 class Out {
   readonly groups = new Map<string, Group>();
-  add(key: string, detector: Detector, e: EvalEvidence, o: { blocked?: Ref[]; since?: string; marks?: string[]; causes?: string[] } = {}): void {
+  add(key: string, detector: Detector, e: EvalEvidence, o: { blocked?: Ref[]; marks?: string[]; causes?: string[] } = {}): void {
     const g = this.groups.get(key) ?? this.groups.set(key, { key, detector, summary: "", evidence: [] }).get(key)!;
     if (!g.evidence.some((x) => x.id === e.id)) g.evidence.push(e);
     const union = <T,>(a: T[] | undefined, b: T[] | undefined, k: (x: T) => string): T[] | undefined => {
@@ -86,7 +88,6 @@ class Out {
     g.blocked = union(g.blocked, o.blocked, refKey);
     g.marks = union(g.marks, o.marks, String);
     g.causes = union(g.causes, o.causes, String);
-    if (o.since && (!g.since || o.since < g.since)) g.since = o.since;
   }
 }
 
@@ -116,15 +117,15 @@ function stalledItems(out: Out, m: MonitorFacts, now: number): void {
     if (it.state === "working") {
       if (live.has(refKey(ref)) || unchanged < L.workingFloorMs) continue;
       kind = "working"; since = it.updatedAt; note = `${refKey(ref)} working with no live task, unchanged for ${dur(unchanged)}`;
-    } else if (it.state === "waiting" && it.waitKind === "backoff") {
+    } else if (it.state === "waiting" && (it.waitKind === "backoff" || (it.waitKind === "paused" && it.waitRef?.startsWith("limit:")))) {
       if (!it.waitUntil || now - at(it.waitUntil) < L.backoffLateMs) continue;
-      kind = "backoff"; since = it.waitUntil; note = `${refKey(ref)} still in its backoff (${it.waitRef}) ${dur(now - at(it.waitUntil))} after it ended`;
+      kind = it.waitKind === "backoff" ? "backoff" : "limit"; since = it.waitUntil; note = `${refKey(ref)} still in its ${kind} (${it.waitRef}) ${dur(now - at(it.waitUntil))} after it ended`;
     } else if (it.state === "waiting" && it.waitKind && !PEOPLE_WAITS.has(it.waitKind) && L.itemFloorMs[it.waitKind] !== undefined) {
       if (unchanged < L.itemFloorMs[it.waitKind]!) continue;
       kind = it.waitKind; since = it.waitSince ?? it.updatedAt;
       note = `${refKey(ref)} waiting on ${it.waitKind} (${it.waitRef}) for ${dur(now - at(since))}, unchanged for ${dur(unchanged)}`;
     } else continue;
-    out.add(`stalled:item:${kind}`, "stalled-item", { id: `item:${refKey(ref)}`, at: since, note, ref }, { since, blocked: [ref, ...waitersOf(m, ref)] });
+    out.add(`stalled:item:${kind}`, "stalled-item", { id: `item:${refKey(ref)}`, at: since, note, ref, ...(it.kind === "issue" && { issue: true }) }, { blocked: [ref, ...waitersOf(m, ref)] });
   }
 }
 
@@ -137,7 +138,7 @@ function stalledRuns(out: Out, f: EvalFacts, m: MonitorFacts, now: number): void
     const age = now - at(t.runClaimedAt);
     if (age < bound) continue;
     const ref = { repo: t.repo, number: t.number };
-    out.add(`stalled:task:${t.kind}`, "stalled-task", { id: `run:${t.runId}`, at: t.runClaimedAt, note: `${t.kind} task ${t.id} on ${refKey(ref)}: its run claimed ${dur(age)} ago (bound ${dur(bound)})`, ref }, { since: t.runClaimedAt, blocked: [ref, ...waitersOf(m, ref)] });
+    out.add(`stalled:task:${t.kind}`, "stalled-task", { id: `run:${t.runId}`, at: t.runClaimedAt, note: `${t.kind} task ${t.id} on ${refKey(ref)}: its run claimed ${dur(age)} ago (bound ${dur(bound)})`, ref }, { blocked: [ref, ...waitersOf(m, ref)] });
   }
   const jobMs = groupBy(m.jobRuns, (j) => j.step);
   for (const j of f.liveJobs) {
@@ -146,19 +147,24 @@ function stalledRuns(out: Out, f: EvalFacts, m: MonitorFacts, now: number): void
     const bound = samples.length >= L.historyMin ? boundOf(samples, L.jobFloorMs) : L.jobNoHistoryMs;
     const age = now - at(j.startedAt);
     if (age < bound) continue;
-    out.add(`stalled:job:${j.step}`, "stalled-job", { id: `job:${j.id}`, at: j.startedAt, note: `${j.step} job running ${dur(age)} (bound ${dur(bound)})`, ...(j.repo && { repo: j.repo }) }, { since: j.startedAt });
+    out.add(`stalled:job:${j.step}`, "stalled-job", { id: `job:${j.id}`, at: j.startedAt, note: `${j.step} job running ${dur(age)} (bound ${dur(bound)})`, ...(j.repo && { repo: j.repo }) });
   }
   const callMs = groupBy(m.calls.filter((c) => c.endedAt !== null && c.state === "done"), (c) => c.promptId);
   for (const c of m.leasedCalls) {
     const from = c.startedAt ?? c.leasedAt;
-    const bound = Math.max(c.timeoutMs, boundOf((callMs.get(c.promptId) ?? []).map((r) => at(r.endedAt!) - at(r.startedAt)), L.callFloorMs));
+    // The lease may have been cut below the call's own time limit (src/remote/calls.ts).
+    const limit = c.leaseTimeoutMs !== null && c.leaseTimeoutMs < c.timeoutMs ? c.leaseTimeoutMs : c.timeoutMs;
+    const bound = Math.max(limit, boundOf((callMs.get(c.promptId) ?? []).map((r) => at(r.endedAt!) - at(r.startedAt)), L.callFloorMs));
     const age = now - from;
     if (age < bound) continue;
-    out.add(`stalled:call:${c.promptId}`, "stalled-call", { id: `call:${c.id}`, at: iso(from), note: `${c.promptId} (${c.step}) leased ${dur(age)} ago (bound ${dur(bound)})`, ...(c.refs[0] && { ref: c.refs[0] }) }, { since: iso(from), blocked: c.refs });
+    out.add(`stalled:call:${c.promptId}`, "stalled-call", { id: `call:${c.id}`, at: iso(from), note: `${c.promptId} (${c.step}) leased ${dur(age)} ago (bound ${dur(bound)})`, ...(c.refs[0] && { ref: c.refs[0] }) }, { blocked: c.refs });
   }
 }
 
 // ---- merge trains -----------------------------------------------------------------------------------------------------
+
+/** Since when a car is red: its first failed job. A car failed through its build stores none; its last update stands in (as the train's hold does). */
+export const redSince = (c: MonitorFacts["cars"][number]): string | null => c.firstFailedAt ?? (c.buildState === "failed" ? c.updatedAt : null);
 
 /**
  * Open cars (not beside the train) with nothing running on them or below them: red with no CI run, build or fix started after
@@ -193,18 +199,19 @@ function stalledCars(out: Out, m: MonitorFacts, now: number, ciP95: Map<string, 
     if (chain.some((b) => stalled.has(b.id)) || runsOn(c) || chain.some(runsOn)) continue;
     const { fail, still } = bounds(c.repo);
     const started = Math.max(0, ...(runs.get(String(c.id)) ?? []).map((r) => at(r.startedAt ?? r.createdAt)));
-    const red = c.firstFailedAt !== null && now - at(c.firstFailedAt) >= fail && started <= at(c.firstFailedAt);
+    const redAt = redSince(c);
+    const red = redAt !== null && now - at(redAt) >= fail && started <= at(redAt);
     const unchanged = now - at(c.updatedAt) >= still;
     if (!red && !unchanged) continue;
     stalled.add(c.id);
     const up = above(c);
     const prs = [...c.prs, ...up.flatMap((x) => x.prs)].map((n) => ({ repo: c.repo, number: n }));
-    const since = red ? c.firstFailedAt! : c.updatedAt;
-    const what = red ? `red since ${dur(now - at(c.firstFailedAt!))}${c.failedJob ? ` (${c.failedJob})` : ""} with no run, build or fix after it` : `unchanged for ${dur(now - at(c.updatedAt))}`;
+    const since = red ? redAt! : c.updatedAt;
+    const what = red ? `red since ${dur(now - at(redAt!))}${c.failedJob ? ` (${c.failedJob})` : ""} with no run, build or fix after it` : `unchanged for ${dur(now - at(c.updatedAt))}`;
     out.add(`car-stalled:${c.repo}`, "car-stalled", {
       id: `car:${c.id}`, at: since, repo: c.repo,
       note: `car ${c.id} of ${c.repo} (${c.state}, ${plural(c.prs.length, "PR")}) ${what}; nothing runs on it; ${plural(up.length, "car")} and ${plural(prs.length - c.prs.length, "PR")} above it wait${c.summary ? `: ${c.summary.slice(0, 200)}` : ""}`,
-    }, { since, blocked: prs, marks: [c, ...up].map((x) => `batch:${x.id}`) });
+    }, { blocked: prs, marks: [c, ...up].map((x) => `batch:${x.id}`) });
   }
 }
 
@@ -219,20 +226,24 @@ function staleCiWaits(out: Out, m: MonitorFacts, now: number, ciP95: Map<string,
     const atHead = c?.head === head ? c : undefined;
     const since = it.waitSince ?? it.updatedAt;
     let note: string | null = null;
-    if (atHead && (atHead.overall !== "pending" || atHead.mergeable === "CONFLICTING") && at(atHead.fetchedAt) - at(it.updatedAt) >= L.ciReadAfterMs) {
+    // `none`: no check has reported yet, which is not complete CI.
+    const complete = atHead !== undefined && atHead.overall !== "pending" && atHead.overall !== "none";
+    if (atHead && (complete || atHead.mergeable === "CONFLICTING") && at(atHead.fetchedAt) - at(it.updatedAt) >= L.ciReadAfterMs) {
       note = `${refKey(ref)} waits on CI at ${head.slice(0, 8)} while its stored checks there are ${atHead.overall}${atHead.mergeable === "CONFLICTING" ? " and it conflicts" : ""}, read ${dur(at(atHead.fetchedAt) - at(it.updatedAt))} after the item last changed`;
     } else {
       const bound = Math.max(L.ciWaitFactor * (ciP95.get(it.repo) ?? 0), L.ciWaitFloorMs);
       if (now - at(since) >= bound && (atHead?.running ?? 0) === 0) note = `${refKey(ref)} waits on CI at ${head.slice(0, 8)} for ${dur(now - at(since))} (bound ${dur(bound)}) with no check running`;
     }
-    if (note) out.add(`ci-wait:${it.repo}`, "stale-ci-wait", { id: `item:${refKey(ref)}`, at: since, note, ref }, { since, blocked: [ref, ...waitersOf(m, ref)] });
+    if (note) out.add(`ci-wait:${it.repo}`, "stale-ci-wait", { id: `item:${refKey(ref)}`, at: since, note, ref }, { blocked: [ref, ...waitersOf(m, ref)] });
   }
 }
 
 /** Repos whose queued PRs wait past twice their landed cars' p95 with no landing since the oldest was queued. */
 function droughts(out: Out, m: MonitorFacts, now: number): void {
   const L = MONITOR_LIMITS;
-  const queued = groupBy(m.items.filter((i) => i.kind === "pr" && i.mergeQueuedAt !== null && i.state !== "parked"), (i) => i.repo);
+  // As the merge queue counts them (working or waiting), without those that wait on people or a pause.
+  const queued = groupBy(m.items.filter((i) => i.kind === "pr" && i.mergeQueuedAt !== null
+    && (i.state === "working" || (i.state === "waiting" && !PEOPLE_WAITS.has(i.waitKind ?? "")))), (i) => i.repo);
   for (const [repo, rows] of queued) {
     const landed = m.landed.filter((c) => c.repo === repo);
     const bound = Math.max(L.droughtFactor * (landed.length >= L.historyMin ? p95(landed.map((c) => at(c.at) - at(c.createdAt))) ?? 0 : 0), L.droughtFloorMs);
@@ -247,7 +258,7 @@ function droughts(out: Out, m: MonitorFacts, now: number): void {
       out.add(`drought:${repo}`, "merge-drought", {
         id: `item:${i.repo}#${i.number}`, at: i.mergeQueuedAt!, ref: { repo: i.repo, number: i.number },
         note: `${i.repo}#${i.number} queued to merge ${dur(now - at(i.mergeQueuedAt!))} (bound ${dur(bound)}); ${last ? `last landing ${dur(now - at(last))} ago` : "no landing in 7 days"}`,
-      }, { since: oldest, blocked, causes });
+      }, { blocked, causes });
     }
   }
 }
@@ -271,17 +282,26 @@ function rateDrop(out: Out, key: string, label: string, ends: readonly End[], no
     if (!fewer && !worse) continue;
     const head = `${label}: ${done} done and ${failed} failed in the last ${dur(w)} against ${Math.round(expected)} done expected from 24 h (${Math.round(baseShare * 100)}% succeeded)`;
     const failures = recent.filter((e) => !e.ok).sort((a, b) => b.at - a.at).slice(0, 20);
-    for (const e of failures) out.add(key, "rate-drop", { id: e.id, at: iso(e.at), note: `${head}; this one: ${(e.error ?? "failed").slice(0, 200)}`, ...(e.ref && { ref: e.ref }), ...(e.repo && { repo: e.repo }) }, { since: iso(Math.min(...failures.map((x) => x.at))) });
+    for (const e of failures) out.add(key, "rate-drop", { id: e.id, at: iso(e.at), note: `${head}; this one: ${(e.error ?? "failed").slice(0, 200)}`, ...(e.ref && { ref: e.ref }), ...(e.repo && { repo: e.repo }) });
     return;
   }
 }
+
+type TaskRunRow = EvalFacts["taskRuns"][number];
+const noRoom = (r: TaskRunRow): boolean => r.endKind === "infra" && (r.error ?? "").startsWith(NO_ROOM);
+/**
+ * A run end that says nothing about a failure, as the retry rule counts (src/data/task triesAt): a progress stop (kept as
+ * `infra`), no room, a call given back by its Task Runner or a report lost with its session.
+ */
+const noFailure = (r: TaskRunRow): boolean => r.endKind === "infra" && (isStopLayer(r.layer) || noRoom(r)
+  || (r.layer === "runner" && ((r.error ?? "").startsWith(GIVEN_BACK) || (r.error ?? "").startsWith(REPORT_LOST))));
 
 function rateDrops(out: Out, f: EvalFacts, m: MonitorFacts, now: number): void {
   for (const [k, rows] of groupBy(m.calls.filter((c) => c.endedAt !== null && c.state !== "running"), (c) => `${c.step}\u0000${c.harness}`)) {
     const [step, harness] = k.split("\u0000") as [string, string];
     rateDrop(out, `rate-drop:call:${step}:${harness}`, `${step} model calls on ${harness}`, rows.map((c) => ({ id: `agent-run:${c.id}`, at: at(c.endedAt!), ok: c.state === "done", error: c.error })), now);
   }
-  for (const [kind, rows] of groupBy(f.taskRuns.filter((r) => r.endedAt !== null), (r) => r.kind)) {
+  for (const [kind, rows] of groupBy(f.taskRuns.filter((r) => r.endedAt !== null && !noFailure(r)), (r) => r.kind)) {
     rateDrop(out, `rate-drop:task:${kind}`, `${kind} task runs`, rows.map((r) => ({ id: `run:${r.id}`, at: at(r.endedAt!), ok: r.endKind === "outcome" && r.outcome !== "failed", error: r.error, ref: { repo: r.repo, number: r.number } })), now);
   }
   for (const [step, rows] of groupBy(f.endedJobs, (j) => j.step)) {
@@ -305,7 +325,7 @@ function repeatedAsks(out: Out, m: MonitorFacts): void {
       out.add(`asks:${q.kind}:${hash8(`${q.taskKind ?? ""}\u0000${causeOf(q)}`)}`, "repeated-asks", {
         id: `question:${q.id}`, at: q.askedAt, ref,
         note: `${q.kind} question on ${refKey(ref)}${q.taskId !== null ? ` after ${q.taskKind ?? "a"} task ${q.taskId}` : ""} (${plural(rows.length, "such question")} on ${plural(items.size, "item")} in 24 h): ${(q.taskError ?? q.text).slice(0, 200)}`,
-      }, { since: rows.reduce((a, b) => (a.askedAt <= b.askedAt ? a : b)).askedAt, blocked: [ref], causes });
+      }, { blocked: [ref], causes });
     }
   }
 }
@@ -321,7 +341,7 @@ function flipFlops(out: Out, m: MonitorFacts, now: number): void {
     for (const q of hit) {
       const ref = { repo: q.repo, number: q.number };
       const end = q.withdrawnAt ? `withdrawn ${dur(at(q.withdrawnAt) - at(q.askedAt))} after it was asked` : q.state;
-      out.add(`asks-flip:${q.kind}`, "question-flip-flop", { id: `question:${q.id}`, at: q.askedAt, ref, note: `${q.kind} question ${q.id} on ${refKey(ref)}, ${end} (${plural(hit.length, "question")} of this kind on it)` }, { since: hit[0]!.askedAt, blocked: [ref] });
+      out.add(`asks-flip:${q.kind}`, "question-flip-flop", { id: `question:${q.id}`, at: q.askedAt, ref, note: `${q.kind} question ${q.id} on ${refKey(ref)}, ${end} (${plural(hit.length, "question")} of this kind on it)` }, { blocked: [ref] });
     }
   }
 }
@@ -332,14 +352,17 @@ function flipFlops(out: Out, m: MonitorFacts, now: number): void {
 function infraRetries(out: Out, f: EvalFacts, m: MonitorFacts, now: number): void {
   const L = MONITOR_LIMITS;
   const lastLayer = new Map<number, string>();
-  for (const r of [...f.taskRuns].sort((a, b) => a.id - b.id)) if (r.endKind === "infra") lastLayer.set(r.taskId, r.layer ?? "unknown");
+  for (const r of [...f.taskRuns].sort((a, b) => a.id - b.id)) if (r.endKind === "infra" && !noFailure(r)) lastLayer.set(r.taskId, r.layer ?? "unknown");
+  const roomless = groupBy(f.taskRuns.filter(noRoom), (r) => String(r.taskId));
   for (const t of m.liveTasks) {
-    if (t.infraFailures < L.infraPerTask) continue;
+    // The task's count includes the ends that found no room: those of the day's runs come off it.
+    const failures = t.infraFailures - (roomless.get(String(t.id))?.length ?? 0);
+    if (failures < L.infraPerTask) continue;
     const ref = { repo: t.repo, number: t.number }, layer = lastLayer.get(t.id) ?? "unknown";
-    out.add(`infra:${layer}`, "infra-retries", { id: `task:${t.id}`, at: t.createdAt, ref, note: `${t.kind} task ${t.id} on ${refKey(ref)}: ${t.infraFailures} infrastructure failures at ${t.headAtStart?.slice(0, 8) ?? "its head"}, the last on ${layer}` }, { since: t.createdAt, blocked: [ref, ...waitersOf(m, ref)] });
+    out.add(`infra:${layer}`, "infra-retries", { id: `task:${t.id}`, at: t.createdAt, ref, note: `${t.kind} task ${t.id} on ${refKey(ref)}: ${failures} infrastructure failures at ${t.headAtStart?.slice(0, 8) ?? "its head"}, the last on ${layer}` }, { blocked: [ref, ...waitersOf(m, ref)] });
   }
   const hour = f.taskRuns.filter((r) => r.endedAt !== null && now - at(r.endedAt) <= HOUR);
-  const infra = hour.filter((r) => r.endKind === "infra");
+  const infra = hour.filter((r) => r.endKind === "infra" && !noFailure(r));
   for (const [layer, rows] of groupBy(infra, (r) => r.layer ?? "unknown")) {
     const failing = new Set(rows.map((r) => r.taskId));
     if (rows.length < L.infraPerLayer || !hour.some((r) => r.endKind === "outcome" && !failing.has(r.taskId))) continue;

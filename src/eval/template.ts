@@ -13,14 +13,15 @@ export const EVAL_BODY_MAX = 6000;
 export const RECORDS_SHOWN = 12;
 
 const hhmm = (at: string): string => `${at.slice(0, 10)} ${at.slice(11, 16)} UTC`;
-const KIND: Record<string, string> = { job: "job", call: "model call", run: "task run", build: "build task", audit: "audit row", check: "health check", item: "pull request" };
+const KIND: Record<string, string> = { job: "job", call: "model call", run: "task run", build: "build task", audit: "audit row", check: "health check", "agent-run": "agent run", car: "merge car", question: "question", task: "task" };
 
 /** One record as public text: its kind and id, its time, and the item when its repo is public. */
 function record(e: EvalEvidence, isPublic: (repo: string) => boolean): string {
   const [kind = "", ...rest] = e.id.split(":");
   const id = kind === "check" || kind === "item" ? "" : rest.join(":");
   const item = e.ref && isPublic(e.ref.repo) ? ` on \`${e.ref.repo}#${e.ref.number}\`` : e.ref ? " on an item in a private repository" : "";
-  const what = kind === "item" ? (e.ref && isPublic(e.ref.repo) ? `pull request \`${e.ref.repo}#${e.ref.number}\`` : "a pull request in a private repository") : `${KIND[kind] ?? kind}${id ? ` ${cleanLine(id, 60)}` : ""}${item}`;
+  const noun = e.issue ? "issue" : "pull request";
+  const what = kind === "item" ? (e.ref && isPublic(e.ref.repo) ? `${noun} \`${e.ref.repo}#${e.ref.number}\`` : `${e.issue ? "an" : "a"} ${noun} in a private repository`) : `${KIND[kind] ?? kind}${id ? ` ${cleanLine(id, 60)}` : ""}${item}`;
   return `- ${what}, ${hhmm(e.at)}`;
 }
 

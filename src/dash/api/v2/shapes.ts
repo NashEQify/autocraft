@@ -391,14 +391,16 @@ export type OverviewRebuildReason = "outside" | "left" | "ejected" | "silent" | 
 export type MonitorEvidence = { id: string; at: string; note: string; ref: ItemKey | null; link: string | null };
 /**
  * One current problem (src/eval/monitor.ts): a detector's group with its rule. `impact` ranks it: the items it blocks (at least 1)
- * times its age in hours. `blocked` lists at most 50 of the `blockedCount` items; `firstSeen` is when the hourly eval first stored
- * its cause, else its oldest evidence; `lastSeen` its newest evidence; `count` its pieces of evidence, of which the newest 10 are
+ * times its age in hours. `blocked` lists at most 50 of the `blockedCount` items; `firstSeen` is its oldest evidence, from which
+ * the age counts; `lastSeen` its newest evidence; `count` its pieces of evidence, of which the newest 10 are
  * in `evidence`. `folded`: the findings it causes (items behind a stalled car, asks after a failing step), shown under it.
  */
 export type MonitorFinding = {
   key: string; detector: string; rule: string; summary: string; impact: number; blocked: ItemKey[]; blockedCount: number; ageMs: number;
   firstSeen: string; lastSeen: string; count: number; evidence: MonitorEvidence[]; link: string | null; folded: MonitorFinding[];
 };
+/** A read of the monitor that failed: the stall, rate, question and train records, the health checks or the Task Runner waits. */
+export type MonitorUnread = "records" | "health" | "runner-waits";
 /** One repo's merge train: its last landing (7 days), its open cars, since when its oldest red car is red, and the PRs ejected in 24 hours. */
 export type MonitorTrain = { repo: string; link: string; lastLanding: string | null; cars: number; oldestRed: string | null; ejections: number };
 /** Capacity (staff only): Task Runners and call slots, model calls waiting and the oldest wait, build and workspace pod room. */
@@ -408,9 +410,10 @@ export type MonitorCapacity = {
 };
 /**
  * `GET /api/v2/monitor?repo=&since=`: the current problems across the repos the reader sees, ranked by impact (no model call), each
- * repo's train line and, for staff, the capacity line. Findings tied to no repo (rates, health, capacity) are staff only.
+ * repo's train line and, for staff, the capacity line. Findings tied to no repo (health), rate drops, Task Runner waits and
+ * capacity are staff only. `unread`: what could not be read for this answer, so problems may be missing.
  */
-export type MonitorResponse = { now: string; repo: string | null; since: string | null; findings: MonitorFinding[]; trains: MonitorTrain[]; capacity: MonitorCapacity | null };
+export type MonitorResponse = { now: string; repo: string | null; since: string | null; findings: MonitorFinding[]; trains: MonitorTrain[]; unread: MonitorUnread[]; capacity: MonitorCapacity | null };
 
 /**
  * `GET /api/v2/overview`: whether AutoCraft is healthy or stuck, in one read over the repos the reader sees. Parts that only

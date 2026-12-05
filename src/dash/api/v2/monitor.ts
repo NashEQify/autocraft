@@ -4,7 +4,7 @@ import { loadOverviewFacts } from "../../../data/views/overview.ts";
 import { findProblems } from "../../../eval/monitor.ts";
 import type { Req } from "../../types.ts";
 import { HttpError } from "../../server/util.ts";
-import { visibleRepos } from "../visible.ts";
+import { allVisibleRepos, visibleRepos } from "../visible.ts";
 import type { Db } from "../../../db/index.ts";
 import { reader } from "./common.ts";
 import { capacity, service } from "./overview.ts";
@@ -24,13 +24,13 @@ export function sinceOf(raw: string | null | undefined, nowMs: number): number |
 
 /** The monitor for the reader: findings and train lines over the repos they see; the capacity line and findings tied to no repo for staff only. */
 export async function get(db: Db, req: Req): Promise<MonitorResponse> {
-  const [repos, r] = await Promise.all([visibleRepos(db, req), reader(db, req)]);
+  const [repos, readable, r] = await Promise.all([visibleRepos(db, req), allVisibleRepos(db, req), reader(db, req)]);
   const nowMs = Date.now();
   const repo = req.query.get("repo") || null;
   if (repo !== null && !repos.includes(repo)) throw new HttpError(404, `${repo} is not a repository you can see`);
   const sinceMs = sinceOf(req.query.get("since"), nowMs);
   const [found, capacity] = await Promise.all([
-    findProblems(db, { nowMs, repos, repo, sinceMs, staff: r.staff }),
+    findProblems(db, { nowMs, repos, readable, repo, sinceMs, staff: r.staff }, console.log),
     r.staff ? capacityLine(db, repos, nowMs) : Promise.resolve(null),
   ]);
   return { now: new Date(nowMs).toISOString(), repo, since: sinceMs === null ? null : new Date(sinceMs).toISOString(), ...found, capacity };

@@ -10,6 +10,7 @@ import { loadEvalCauses } from "../src/data/eval/index.ts";
 import { setEvalRepo } from "../src/eval/schedule.ts";
 import type { MonitorFinding } from "../src/dash/api/v2/shapes.ts";
 import { OPERATOR, world, type World } from "./world-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 let current: World | null = null;
 afterEach(() => current?.close());
@@ -117,12 +118,12 @@ test("the hourly eval stores the stalled car under the key the monitor reports",
   assert.ok(reported.includes("car-stalled:app") && stored.includes("car-stalled:app"));
 });
 
-/** An update task on app#n whose run failed with the park recorded as a failure, and the failed-twice question it asked. */
-async function parkedUpdate(w: World, n: number, build: number): Promise<void> {
+/** An update task on repo#n whose run failed with the park recorded as a failure, and the failed-twice question it asked. */
+async function parkedUpdate(w: World, n: number, build: number, repo = "app"): Promise<void> {
   const at = iso(NOW - (60 - n) * M);
-  const { id } = (await w.db.get(w.db.k.insertInto("tasks").values({ repo: "app", number: n, kind: "update", pushes: 1, state: "done", outcome: "failed", created_at: at, ended_at: at }).returning("id"))) as { id: number };
+  const { id } = (await w.db.get(w.db.k.insertInto("tasks").values({ repo, number: n, kind: "update", pushes: 1, state: "done", outcome: "failed", created_at: at, ended_at: at }).returning("id"))) as { id: number };
   await w.db.run(w.db.k.insertInto("task_runs").values({ task_id: id, try: 2, claimed_at: at, ended_at: at, end_kind: "outcome", outcome: "failed", error: `the harness failed: parked on build:${build} waiting for its result` }));
-  await w.db.run(w.db.k.insertInto("questions").values({ repo: "app", number: n, kind: "failed-twice", text: "update failed twice", recommendation: "[]", cause: JSON.stringify({ kind: "failed-twice", head: "h", task: "update", taskId: id }), task_id: id, asked_at: at, state: "open" }));
+  await w.db.run(w.db.k.insertInto("questions").values({ repo, number: n, kind: "failed-twice", text: "update failed twice", recommendation: "[]", cause: JSON.stringify({ kind: "failed-twice", head: "h", task: "update", taskId: id }), task_id: id, asked_at: at, state: "open" }));
 }
 
 test("update runs that record a park as a failure show by the third, with their failed-twice questions grouped under it", async () => {
@@ -146,6 +147,52 @@ test("a quiet hour with only waits on people, an open question, held items and n
   assert.deepEqual((await find(w)).findings, []);
 });
 
+test("a reader's findings count only the repos they may see: another repo's records reach no threshold and add to no count", async () => {
+  const w = await newWorld();
+  await parkedUpdate(w, 21, 101);
+  for (const n of [22, 23]) await parkedUpdate(w, n, 80 + n, "secret");
+  assert.deepEqual((await find(w)).findings, [], "one occurrence in the visible repo is no finding");
+  assert.ok((await find(w, { repos: ["app", "secret"] })).findings.length > 0);
+
+  for (const n of [24, 25]) await parkedUpdate(w, n, 80 + n);
+  const seen = flat((await find(w)).findings);
+  const asks = seen.find((f) => f.detector === "repeated-asks")!;
+  assert.ok(asks.count === 3 && asks.evidence.every((e) => /3 such questions on 3 items/.test(e.note)));
+  assert.ok(seen.every((f) => f.summary.startsWith(`${f.count} piece`) && f.firstSeen >= iso(NOW - 40 * M)), "no summary or age from the other repo");
+});
+
+test("a task that waits for a Task Runner with free slots is shown to staff only", async () => {
+  const w = await newWorld();
+  const wait = { taskId: 5, kind: "review", item: { repo: "app", number: 7 }, since: iso(NOW - H), reasons: [{ login: "mira", takes: true, why: null, text: "may take it", numbers: null, runners: [{ slots: 4, busy: 0, skip: null }] }] };
+  const read = async (staff: boolean) => (await findProblems(w.db, { nowMs: NOW, repos: ["app"], staff, sources: { ...sources, runnerWaits: async () => [wait] } })).findings;
+  assert.ok((await read(true)).some((f) => f.detector === "task-waits-free-runner"));
+  assert.deepEqual(await read(false), []);
+});
+
+test("a failed read of the monitor's records or the health checks is named in the report, and the eval's other detectors still run", async () => {
+  const w = await newWorld();
+  await setEvalRepo(w.db, "app", OPERATOR);
+  for (const n of [21, 22, 23]) await parkedUpdate(w, n, 80 + n);
+  await w.db.prepare("DROP TABLE merge_ejections").run();
+  const failing = { ...sources, checks: async () => { throw new Error("no answer"); } };
+  const report = await findProblems(w.db, { nowMs: NOW, repos: ["app"], staff: true, sources: failing });
+  assert.deepEqual(report.unread, ["records", "health"]);
+  assert.ok(report.findings.some((f) => f.detector === "step-failing"));
+  await runEval(w.db, { repo: "app", by: { operator: OPERATOR } }, () => {}, { ...failing, now: () => NOW, checkout: async () => null, ask: async () => null });
+  assert.ok([...(await loadEvalCauses(w.db)).keys()].some((k) => k.startsWith("task-failed:update:")));
+});
+
+test("the investigation of a cause keyed by a private repo does not get its name", async () => {
+  const w = await newWorld();
+  await putRepos(w.db, { name: "app", visibility: "private", default_branch: "main" });
+  await setEvalRepo(w.db, "app", OPERATOR);
+  await stalledTrain(w);
+  const asked: string[] = [];
+  const deps: EvalDeps = { ...sources, now: () => NOW, checkout: async () => null, ask: async (input) => { asked.push(input.key); return null; } };
+  await runEval(w.db, { repo: "app", by: { operator: OPERATOR } }, () => {}, deps);
+  assert.ok(asked.includes("car-stalled:private-repo-1") && asked.every((k) => !/\bapp\b/.test(k)));
+});
+
 // ---- the rules on facts ---------------------------------------------------------------------------------------------------------
 
 const noFacts = (): EvalFacts => ({ queuedCalls: [], runners: [], liveJobs: [], endedJobs: [], audit: [], merged: [], builds: [], taskRuns: [], firstCalls: [], podPhases: [] });
@@ -159,6 +206,7 @@ test("a CI wait whose stored checks at the head are complete is stale; one whose
   const checks = (overall: string, running: number): MonitorFacts["prChecks"][number] => ({ repo: "app", number: 5, head: "abc1234", overall, running, mergeable: "MERGEABLE", fetchedAt: iso(NOW - 30 * M) });
   assert.deepEqual(keys({ ...noMonitor(), items: [item(5)], prChecks: [checks("success", 0)] }), ["ci-wait:app"]);
   assert.deepEqual(keys({ ...noMonitor(), items: [item(5)], prChecks: [checks("pending", 2)] }), []);
+  assert.deepEqual(keys({ ...noMonitor(), items: [item(5)], prChecks: [checks("none", 0)] }), [], "no check reported yet is not complete CI");
 });
 
 test("questions of one kind asked again and again on one item flip-flop; one asked twice does not", () => {
@@ -173,10 +221,40 @@ test("a live task failing on infrastructure again and again at one head is repor
   assert.deepEqual(keys({ ...noMonitor(), liveTasks: [task(2)] }), []);
 });
 
+test("progress stops and ends that found no room are no infrastructure failures", () => {
+  const ends = (layer: string, error: string): EvalFacts => ({
+    ...noFacts(),
+    taskRuns: [1, 2, 3, 4].map((id) => ({
+      id, taskId: id, kind: "fix", repo: "app", number: id, try: 1, claimedAt: iso(NOW - 30 * M), endedAt: iso(NOW - 10 * M), endKind: id === 4 ? "outcome" : "infra", outcome: id === 4 ? "pushed" : null,
+      layer: id === 4 ? null : layer, error: id === 4 ? null : error, workspaceId: null, firstCallId: null,
+    })),
+  });
+  assert.deepEqual(keys(noMonitor(), ends("pod", "the pod went away")), ["infra:pod"]);
+  assert.deepEqual(keys(noMonitor(), ends("stopped", "no progress")), []);
+  assert.deepEqual(keys(noMonitor(), ends("pod", "no room: every build slot is taken")), []);
+});
+
+test("a timed limit well past its end is a stalled item; one not yet due is not", () => {
+  const paused = (until: number) => item(5, { waitKind: "paused", waitRef: "limit:merge", waitUntil: iso(until) });
+  assert.deepEqual(keys({ ...noMonitor(), items: [paused(NOW - 2 * H)] }), ["stalled:item:limit"]);
+  assert.deepEqual(keys({ ...noMonitor(), items: [paused(NOW + H)] }), []);
+});
+
+test("a car failed through its build is red: reported once nothing follows it", () => {
+  const car = (buildState: string): MonitorFacts["cars"][number] => ({
+    id: 1, repo: "app", state: "open", summary: null, createdAt: iso(NOW - 3 * H), updatedAt: iso(NOW - 40 * M), belowId: null, side: false, prAt: null,
+    firstFailedAt: null, failedJob: null, ciRerunAt: null, buildState, fixAt: null, fixTask: null, prs: [11],
+  });
+  assert.deepEqual(keys({ ...noMonitor(), cars: [car("failed")] }), ["car-stalled:app"]);
+  assert.deepEqual(keys({ ...noMonitor(), cars: [car("passed")] }), []);
+});
+
 test("queued PRs with no landing since they queued are a drought; a landing after they queued ends it", () => {
   const items = [item(11, { mergeQueuedAt: iso(NOW - 5 * H), waitRef: "queue:app" }), item(12, { mergeQueuedAt: iso(NOW - 4 * H), waitRef: "queue:app" })];
   assert.deepEqual(keys({ ...noMonitor(), items }), ["drought:app"]);
   assert.deepEqual(keys({ ...noMonitor(), items, landed: [{ id: 1, repo: "app", createdAt: iso(NOW - 2 * H), at: iso(NOW - H) }] }), []);
+  const held = [{ ...items[0]!, state: "asking", waitKind: null, waitRef: null }, { ...items[1]!, waitKind: "paused", waitRef: "breaker:merge:app" }];
+  assert.deepEqual(keys({ ...noMonitor(), items: held }), [], "PRs that ask or sit behind a paused breaker are no drought");
 });
 
 test("a running job, task or call is stalled only past the bound its own history gives", () => {
@@ -187,4 +265,21 @@ test("a running job, task or call is stalled only past the bound its own history
   assert.deepEqual(keys({ ...noMonitor(), jobRuns: ran("sync", 300) }, facts(420)), ["stalled:job:sync"]);
   // With usual jobs of a few minutes, 3 hours is a stall.
   assert.deepEqual(keys({ ...noMonitor(), jobRuns: ran("sync", 5) }, facts(180)), ["stalled:job:sync"]);
+
+  // Fix runs usually take 5 hours: a run claimed 3 hours ago is within it, 7 hours is not.
+  const fixRuns: EvalFacts = {
+    ...noFacts(),
+    taskRuns: Array.from({ length: 10 }, (_, i) => ({
+      id: i + 1, taskId: i + 1, kind: "fix", repo: "app", number: i + 1, try: 1, claimedAt: iso(NOW - 20 * H), endedAt: iso(NOW - 15 * H), endKind: "outcome", outcome: "pushed",
+      layer: null, error: null, workspaceId: null, firstCallId: null,
+    })),
+  };
+  const task = (claimedMin: number): MonitorFacts["liveTasks"][number] => ({ id: 20, repo: "app", number: 20, kind: "fix", state: "running", createdAt: iso(NOW - 8 * H), infraFailures: 0, headAtStart: null, runId: 21, runClaimedAt: iso(NOW - claimedMin * M) });
+  assert.deepEqual(keys({ ...noMonitor(), liveTasks: [task(180)] }, fixRuns), []);
+  assert.deepEqual(keys({ ...noMonitor(), liveTasks: [task(420)] }, fixRuns), ["stalled:task:fix"]);
+
+  // A call leased an hour ago is within its 3-hour time limit, but past a lease cut to 20 minutes.
+  const call = (leaseTimeoutMs: number | null): MonitorFacts["leasedCalls"][number] => ({ id: 4, step: "review", promptId: "review.opus", repo: "app", leasedAt: NOW - H, startedAt: NOW - H, timeoutMs: 3 * H, leaseTimeoutMs, refs: [] });
+  assert.deepEqual(keys({ ...noMonitor(), leasedCalls: [call(null)] }), []);
+  assert.deepEqual(keys({ ...noMonitor(), leasedCalls: [call(20 * M)] }), ["stalled:call:review.opus"]);
 });

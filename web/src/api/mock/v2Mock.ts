@@ -366,6 +366,7 @@ function mockMonitor(staff: boolean): MonitorResponse {
     now: new Date(now).toISOString(), repo: null, since: null,
     findings: staff ? [car, rate] : [car],
     trains: [{ repo: "photocraft", link: "/merge-train?repo=photocraft", lastLanding: ago(245), cars: 2, oldestRed: ago(195), ejections: 1 }],
+    unread: [],
     capacity: staff ? { runners: 5, slots: { total: 40, busy: 17 }, waiting: 3, oldestWait: ago(7), buildPods: { inUse: 5, slots: 12 }, workspacePods: { inUse: 3, slots: 8 } } : null,
   };
 }

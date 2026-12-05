@@ -5,7 +5,7 @@ import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { t, tk } from "../../../../src/i18n/index.ts";
 import { useQuery } from "../../api/client";
-import type { MonitorFinding, MonitorResponse, OverviewCount, OverviewOldest, OverviewRebuildReason, OverviewResponse, OverviewSlots, OverviewWaitKind } from "../../api/v2";
+import type { MonitorFinding, MonitorResponse, MonitorUnread, OverviewCount, OverviewOldest, OverviewRebuildReason, OverviewResponse, OverviewSlots, OverviewWaitKind } from "../../api/v2";
 import { num, span } from "../../lib/format";
 import type { ViewProps } from "../../registry/types";
 import { Pending } from "../../ui/atoms/Pending";
@@ -318,13 +318,17 @@ function Finding({ f }: { f: MonitorFinding }) {
   );
 }
 
+const UNREAD_LABEL: Record<MonitorUnread, string> = { records: tk("stall, rate, question and train records"), health: tk("health checks"), "runner-waits": tk("Task Runner waits") };
+
 /** The monitor (GET /api/v2/monitor): the current problems ranked by impact, each repo's train line and, for staff, capacity. */
-function Monitor({ m }: { m: MonitorResponse | undefined }) {
+function Monitor({ m, error }: { m: MonitorResponse | undefined; error: Error | null | undefined }) {
   return (
     <Block title={t("Monitor")} aside={t("ranked by items blocked × time")} className="lg:col-span-2 2xl:col-span-3">
-      {!m ? <Note>{t("Loading.")}</Note> : (
+      {error && <p role="alert" className="text-sm text-bad">{t("Could not load the monitor: {error}", { error: error.message })}</p>}
+      {!m ? (error ? null : <Note>{t("Loading.")}</Note>) : (
         <>
-          {m.findings.length === 0 ? <Note>{t("No problems right now.")}</Note> : <ul className="flex flex-col">{m.findings.map((f) => <Finding key={f.key} f={f} />)}</ul>}
+          {m.unread.length > 0 && <p role="status" className="text-sm text-bad">{t("Not read, so problems may be missing: {what}", { what: m.unread.map((u) => t(UNREAD_LABEL[u])).join(", ") })}</p>}
+          {m.findings.length === 0 ? (m.unread.length === 0 && <Note>{t("No problems right now.")}</Note>) : <ul className="flex flex-col">{m.findings.map((f) => <Finding key={f.key} f={f} />)}</ul>}
           {m.trains.length > 0 && (
             <>
               <Sub>{t("Merge trains")}</Sub>
@@ -358,12 +362,12 @@ function Monitor({ m }: { m: MonitorResponse | undefined }) {
 
 export function OverviewView(_: ViewProps) {
   const { data: d, error } = useQuery("v2:overview", (a) => a.v2.overview(), { pollMs: POLL_MS });
-  const { data: m } = useQuery("v2:monitor", (a) => a.v2.monitor(), { pollMs: MONITOR_POLL_MS });
+  const { data: m, error: monitorError } = useQuery("v2:monitor", (a) => a.v2.monitor(), { pollMs: MONITOR_POLL_MS });
   if (!d) return <Pending error={error} />;
   return (
     <Page title={t("Overview")}>
       <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-2 2xl:grid-cols-3">
-        <Monitor m={m} />
+        <Monitor m={m} error={monitorError} />
         <Capacity c={d.capacity} />
         <Flow f={d.flow} />
         <Throughput d={d.throughput} />

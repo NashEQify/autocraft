@@ -99,7 +99,7 @@ export async function loadMonitorFacts(db: Db, o: { nowMs: number }): Promise<Mo
     q.all(q.k.selectFrom("merge_ejections").select(["id", "repo", "number", "batch_id", "at", "reason"]).where("at", ">=", day)),
     q.all(q.k.selectFrom("questions as qu").leftJoin("tasks as t", "t.id", "qu.task_id").select(["qu.id", "qu.repo", "qu.number", "qu.kind", "qu.task_id", "t.kind as task_kind", "qu.text", "qu.asked_at", "qu.state", "qu.withdrawn_at"]).where("qu.asked_at", ">=", day)),
     q.all(q.k.selectFrom("agent_runs").select(["id", "step", "harness", "provider", "prompt_id", "state", "started_at", "ended_at", "error"]).where((eb) => eb.or([eb("started_at", ">=", day), eb("state", "=", "running")]))),
-    q.all(q.k.selectFrom("remote_calls").select(["id", "step", "prompt_id", "leased_at", "started_at", "timeout_ms", "items"]).where("state", "=", "leased")),
+    q.all(q.k.selectFrom("remote_calls").select(["id", "step", "prompt_id", "repo", "leased_at", "started_at", "timeout_ms", "lease_timeout_ms", "items"]).where("state", "=", "leased")),
     q.all(q.k.selectFrom("tasks as t").leftJoin("task_runs as r", (j) => j.onRef("r.task_id", "=", "t.id").on("r.ended_at", "is", null))
       .select(["t.id", "t.repo", "t.number", "t.kind", "t.state", "t.created_at", "t.infra_failures", "t.head_at_start", "r.id as run_id", "r.claimed_at"]).where(kx.inList(db, "t.state", ["queued", "running"]))),
     q.all(q.k.selectFrom("jobs").select(["step", "started_at", "ended_at"]).where("state", "=", "done").where("ended_at", ">=", day).where("started_at", "is not", null)),
@@ -150,7 +150,7 @@ export async function loadMonitorFacts(db: Db, o: { nowMs: number }): Promise<Mo
       taskError: r.task_id === null ? null : lastError.get(Number(r.task_id))?.error ?? null, text: r.text, askedAt: r.asked_at, state: r.state, withdrawnAt: r.withdrawn_at,
     })),
     calls: calls.map((r) => ({ id: Number(r.id), step: r.step, harness: r.harness ?? r.provider, promptId: r.prompt_id, state: r.state, startedAt: r.started_at, endedAt: r.ended_at, error: r.error })),
-    leasedCalls: leased.filter((r) => r.leased_at !== null).map((r) => ({ id: Number(r.id), step: r.step, promptId: r.prompt_id, leasedAt: Number(r.leased_at), startedAt: n(r.started_at), timeoutMs: Number(r.timeout_ms), refs: refsOf(r.items) })),
+    leasedCalls: leased.filter((r) => r.leased_at !== null).map((r) => ({ id: Number(r.id), step: r.step, promptId: r.prompt_id, repo: r.repo, leasedAt: Number(r.leased_at), startedAt: n(r.started_at), timeoutMs: Number(r.timeout_ms), leaseTimeoutMs: n(r.lease_timeout_ms), refs: refsOf(r.items) })),
     liveTasks: tasks.map((t) => ({
       id: Number(t.id), repo: t.repo, number: Number(t.number), kind: t.kind, state: t.state, createdAt: t.created_at, infraFailures: Number(t.infra_failures ?? 0), headAtStart: t.head_at_start,
       runId: n(t.run_id), runClaimedAt: t.claimed_at ?? null,

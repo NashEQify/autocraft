@@ -33,13 +33,13 @@ export const EVAL_LIMITS = {
 export { CAUSE_KEYS, DETECTOR_RULES, type Detector } from "./rules.ts";
 
 /**
- * One cause's candidate group. The monitor's detectors also give `blocked` (the items it holds up beyond its evidence's), `since`
- * (when it began; else its oldest evidence), `marks` (names of what it is, such as `batch:<id>`, beside its key) and `causes` (the
- * keys or marks of what it waits behind), from which the report folds a finding under the one that causes it. The eval stores none of them.
+ * One cause's candidate group. The monitor's detectors also give `blocked` (the items it holds up beyond its evidence's), `marks`
+ * (names of what it is, such as `batch:<id>`, beside its key) and `causes` (the keys or marks of what it waits behind), from which
+ * the report folds a finding under the one that causes it. The eval stores none of them.
  */
 export type Group = {
   key: string; detector: Detector; summary: string; evidence: EvalEvidence[];
-  blocked?: { repo: string; number: number }[]; since?: string; marks?: string[]; causes?: string[];
+  blocked?: { repo: string; number: number }[]; marks?: string[]; causes?: string[];
 };
 export type HealthCheck = { id: string; state: "ok" | "warn" | "fail"; brief: string; since: string | null };
 /**

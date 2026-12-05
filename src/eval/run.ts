@@ -59,7 +59,7 @@ function masker(repos: Map<string, { visibility: string | null }>): { repo: (r: 
 function inputOf(c: EvalCause, mask: ReturnType<typeof masker>, scrub: Scrub, repoDir: string | undefined): EvalInput {
   const earlier = c.verdict === "defect" || c.verdict === "not-defect" ? { verdict: c.verdict, cause: String((c.finding as { cause?: unknown } | null)?.cause ?? "") } : null;
   return {
-    key: c.key, detector: c.detector, rule: DETECTOR_RULES[c.detector as Detector] ?? "", summary: c.summary, first_seen: c.firstSeen, last_seen: c.lastSeen, seen: c.seen,
+    key: mask.text(c.key), detector: c.detector, rule: DETECTOR_RULES[c.detector as Detector] ?? "", summary: c.summary, first_seen: c.firstSeen, last_seen: c.lastSeen, seen: c.seen,
     evidence: c.evidence.slice(0, EVAL_INPUT_EVIDENCE).map((e) => ({ id: mask.text(e.id), at: e.at, note: scrub(mask.text(e.note)), ...(e.ref && { ref: `${mask.repo(e.ref.repo)}#${e.ref.number}` }) })),
     earlier: earlier && { ...earlier, cause: scrub(earlier.cause) }, ...(repoDir && { repo_dir: repoDir }),
   };

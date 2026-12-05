@@ -81,8 +81,10 @@ links to the list behind it; a part only operators and maintainers may see says 
 
 - **Monitor** (at the top, across the page): the current problems from `GET /api/v2/monitor`, ranked by items blocked × time, each
   with its rule, first and last seen, count and newest evidence with links, the problems it causes folded under it; each repo's
-  train line (last landing, open cars, oldest red car, ejections in 24 hours) and, for operators and maintainers, capacity. Problems
-  tied to no repo (rate drops, health) are for operators and maintainers only. It refreshes once a minute.
+  train line (last landing, open cars, oldest red car, ejections in 24 hours) and, for operators and maintainers, capacity. Rate
+  drops, waits for a Task Runner while one has free slots and problems tied to no repo (health) are for operators and maintainers
+  only. A problem counts only the records of repos the reader may see. A read that fails is named in the block, as is a
+  failed load. It refreshes once a minute.
 
 `g o` opens it. The CLI and MCP `overview` return the same response. The CLI and MCP `monitor` return the Monitor block's response.
 

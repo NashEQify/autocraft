@@ -5,9 +5,10 @@ export type EvalVerdict = "defect" | "not-defect" | "failed";
 
 /**
  * One piece of evidence: a stable id (`job:9`, `call:45`, `run:12` (a task run), `build:30`, `audit:777`, `check:runner`, `item:app#3`,
- * `car:1021`, `agent-run:88`, `question:7`, `task:41`), its time and one line; `ref` the item it is about, `repo` the repo of one about no item.
+ * `car:1021`, `agent-run:88`, `question:7`, `task:41`), its time and one line; `ref` the item it is about, `repo` the repo of one about no
+ * item; `issue`: an `item:` record's item is an issue, not a pull request.
  */
-export type EvalEvidence = { id: string; at: string; note: string; ref?: { repo: string; number: number }; repo?: string };
+export type EvalEvidence = { id: string; at: string; note: string; ref?: { repo: string; number: number }; repo?: string; issue?: boolean };
 
 export type EvalCause = {
   key: string;
@@ -88,8 +89,8 @@ export type MonitorFacts = {
   questions: { id: number; repo: string; number: number; kind: string; taskId: number | null; taskKind: string | null; taskError: string | null; text: string; askedAt: string; state: string; withdrawnAt: string | null }[];
   /** Model call runs (agent runs) started in the last 24 hours or still running. `harness`: the Task Runner's harness, else the provider. */
   calls: { id: number; step: string; harness: string; promptId: string; state: string; startedAt: string; endedAt: string | null; error: string | null }[];
-  /** Model calls leased to a Task Runner now (epoch ms). */
-  leasedCalls: { id: number; step: string; promptId: string; leasedAt: number; startedAt: number | null; timeoutMs: number; refs: { repo: string; number: number }[] }[];
+  /** Model calls leased to a Task Runner now (epoch ms); `leaseTimeoutMs`: the lease's own limit, when it was given one. */
+  leasedCalls: { id: number; step: string; promptId: string; repo: string | null; leasedAt: number; startedAt: number | null; timeoutMs: number; leaseTimeoutMs: number | null; refs: { repo: string; number: number }[] }[];
   /** Item tasks queued or running, with their live run (null: none claimed). */
   liveTasks: { id: number; repo: string; number: number; kind: string; state: string; createdAt: string; infraFailures: number; headAtStart: string | null; runId: number | null; runClaimedAt: string | null }[];
   /** Pipeline jobs that ended done in the last 24 hours, with their start: the history of each step's run time. */
