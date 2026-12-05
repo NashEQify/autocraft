@@ -1,6 +1,7 @@
 // Questions (design 6): ask() is the only function that opens one; answers; withdrawal when the cause is gone; the inbox.
 // One open question per item (the unique index questions_open); any write-maintainer of the repo may answer it, and it shows
 // in the inbox of the starter, the approver and the people who wrote in the item's conversation (owner, 11-28).
+import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db/index.ts";
 import { t } from "../i18n/index.ts";
 import { AUTO_RULE, type Ask, type By, type Facts, type ItemKey, type Question } from "./contract.ts";
@@ -15,6 +16,14 @@ export async function ask(db: Db, item: ItemKey, a: Ask, at: string): Promise<Qu
     item, kind: a.kind, text: a.text, recommendation: a.recommendation, options: a.options ?? [], cause: a.cause,
     taskId: a.cause.taskId ?? null, askedAt: at, inbox: await inboxOf(db, item, a.inbox),
   });
+}
+
+/**
+ * Whether an ask is the open question over again: the same kind, words and cause (its head, task and trigger). Asking it would
+ * withdraw the open question only to open its copy, so the reducer keeps the open one.
+ */
+export function sameQuestion(q: Question, a: Ask): boolean {
+  return q.kind === a.kind && q.text === a.text && isDeepStrictEqual(q.cause, JSON.parse(JSON.stringify(a.cause)));
 }
 
 /** Records an answer; a second answer to an answered question is refused (null). */

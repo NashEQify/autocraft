@@ -562,6 +562,28 @@ describe("next() on a pull request", () => {
     assert.ok(next2.type === "start-task" && next2.task.kind === "update" && next2.task.trigger.notOurs?.main === "eee9999");
   });
 
+  test("the failed-twice question on the update a not-ours CI fix asked for stays open until answered", () => {
+    // A CI fix found the failure not the PR's; both updates to the default branch failed (the second could not merge it
+    // cleanly) while GitHub does not call the PR conflicting. next() asks failed-twice; the question must then hold, or every
+    // pass withdraws it and asks it again.
+    const red = { ...pr().ci, state: "red" as const, failing: [{ id: "suite::slow", check: "test" }], failingChecks: ["test"], failingRunIds: ["r1"], noNewFailures: false as const };
+    const facts = (over: Partial<PrFacts> = {}) => pr({
+      row: approved(), review: { ...pr().review, finalCovered: true }, github: { ...pr().github, defaultHead: "fff0000" }, ci: red,
+      tries: {
+        "ci-fix": { head: "aaa1111", since: null, work: 0, infra: 0, notOurs: [{ taskId: 50, tests: ["suite::slow"] }] },
+        update: { head: "aaa1111", since: null, work: 2, infra: 0, lastTaskId: 61, updatedFor: [] },
+      },
+      ...over,
+    });
+    const asked = decide(facts());
+    assert.ok(asked.type === "ask" && asked.ask.kind === "failed-twice" && asked.ask.cause.kind === "failed-twice" && asked.ask.cause.task === "update", JSON.stringify(asked));
+    const q: Question = { id: 9, item: { repo: REPO, number: 7 }, ...asked.ask, options: asked.ask.options ?? [], taskId: 61, askedAt: NOW, inbox: ["mira"], state: "open" };
+    const settled = decide(facts({ question: q }));
+    assert.ok(settled.type === "done" && settled.state === "asking", JSON.stringify(settled));
+    // It ends when the update is no longer wanted: CI turned green.
+    assert.ok(!causeHolds(q, facts({ question: q, ci: { ...red, state: "green", failing: [], failingChecks: [], failingRunIds: [] } })));
+  });
+
   test("a PR that depends on another PR, through the stored links: waits, is repinned once, asks on a cycle, and goes on past failed reads", async () => {
     const { connectDb } = await import("./helpers/raw-db.ts");
     const { computeLinks } = await import("../src/deps/links.ts");

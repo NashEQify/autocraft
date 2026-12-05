@@ -520,7 +520,7 @@ function afterNotOurs(f: PrFacts, ownSide: boolean): Next | null {
   const last = ends?.at(-1);
   if (!ends || !last) return null;
   const head = f.github.head, main = f.github.defaultHead;
-  if (!ownSide && !f.merge.batch && !(f.tries.update?.updatedFor ?? []).includes(main)) {
+  if (!ownSide && notOursUpdateDue(f)) {
     return start(f, "update", null, { notOurs: { main } }, `The CI fix found the failure at ${short(head)} is not the PR's: merge the default branch${main ? ` at ${short(main)}` : ""}, which may have fixed it`);
   }
   const ask = notOursAsk(f);
@@ -531,6 +531,15 @@ function afterNotOurs(f: PrFacts, ownSide: boolean): Next | null {
     return wait(ciWait(f, reruns), [rerun], `The CI fix found the failure at ${short(head)} is not the PR's, and the branch holds the default branch: rerun the failed jobs once`);
   }
   return null;
+}
+
+/**
+ * Whether afterNotOurs merges the default branch into the branch: a CI fix found the failure not the PR's, and the branch has not
+ * taken the default branch's current head, which AutoCraft can merge into it (not in a car, landing on the branch). triggerHolds
+ * reads the same, so a failed-twice question on that update holds exactly while next() would start it.
+ */
+function notOursUpdateDue(f: PrFacts): boolean {
+  return !!f.tries["ci-fix"]?.notOurs?.length && f.landing.to !== "own-side" && !f.merge.batch && !(f.tries.update?.updatedFor ?? []).includes(f.github.defaultHead);
 }
 
 /**
@@ -1111,7 +1120,9 @@ function triggerHolds(f: Facts, kind: TaskKind): boolean {
   switch (kind) {
     case "ci-fix": return f.ci.state === "red" || f.merge.ejected !== null || !!f.merge.carFix;
     case "conflict": return f.merge.mergeable === "conflicting" || !!f.merge.refused?.conflict;
-    case "update": return f.merge.mergeable === "conflicting";
+    // Every trigger next() starts an update from: a conflict (check 13), a CI fix that found the failure not the PR's (check 18),
+    // and a review takeover far behind the default branch.
+    case "update": return f.merge.mergeable === "conflicting" || (f.ci.state === "red" && notOursUpdateDue(f)) || takeoverUpdateDue(f);
     case "fix": return f.row.parts.some((p) => p.state === "planned");
     default: return true;
   }
@@ -1384,6 +1395,12 @@ function githubHold(f: Facts, detail: Extract<Wait, { kind: "github" }>["detail"
 
 function githubWait(f: Facts, detail: Extract<Wait, { kind: "github" }>["detail"], why: string): Next {
   return wait(githubHold(f, detail), [], why);
+}
+
+/** Whether reviewHold starts the takeover's update: the takeover is due and its update has not run. */
+function takeoverUpdateDue(f: PrFacts): boolean {
+  const cr = f.merge.changesRequested;
+  return !!cr && !!cr.takeoverAt && !!cr.clock && !!cr.reviews?.length && !cr.takeover?.ran && f.now >= cr.takeoverAt && !cr.takeover?.updated;
 }
 
 /**
