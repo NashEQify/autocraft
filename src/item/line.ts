@@ -397,6 +397,7 @@ function cannotWhy(rule: string | null): string {
     case "base-not-default": return t("The PR's base is not the default branch");
     case "cannot-push": case "fork-workflows": return t("AutoCraft cannot push to the PR's branch");
     case "ci-silent": return t("No check ran at this head");
+    case "ci-stuck": return t("A check at this head stays pending");
     case "ci-unrun": return t("AutoCraft CI could not run at this head");
     case "diff-unread": return t("The diff at this head could not be read");
     case "package-sources": return t("The repository's packages come from sources AutoCraft does not fetch from");

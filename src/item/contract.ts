@@ -391,6 +391,10 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  */
 /** `ci-silent`: no check reported at the head after the one restart of its workflow runs, or with no run to restart (design 5.1). */
 /**
+ * `ci-stuck`: a check the repo requires, or a job in a workflow run where another job failed, stayed pending past the settle bound
+ * after the one restart of the head's workflow runs (CiFacts.stuck), or the restart failed.
+ */
+/**
  * `ci-unrun`: AutoCraft CI ended at the head without a verdict on the code through all its reruns there (next.ts check 17,
  * OWN_CI_BACKOFF_MS) while the health check of the layer it failed on passes, so AutoCraft cannot tell why.
  */
@@ -402,7 +406,7 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * `repin-failed`: the merge train's repin of a car holding the PR failed a second time for the same target commit (MergeRefused
  * `repin`); a yes tries the merge, and so the repin, again.
  */
-export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-unrun" | "diff-unread" | "package-sources";
+export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-stuck" | "ci-unrun" | "diff-unread" | "package-sources";
 
 /**
  * A decision about the item's dependency links (design 5.2). `upstream-closed`: an item it waits on (LinkFacts.waitsOn) was
@@ -805,8 +809,9 @@ export type CiFacts = {
    */
   held?: { state: CiState; since: string; boundMs: number };
   /**
-   * Checks that started and are still pending at the head past the settle bound (`held`): they no longer count as running, and
-   * `state` is read from the other checks. A queued check is never stuck. `required`: those the repo requires (the default
+   * Checks still pending at the head past the settle bound (`held`) that started, wait for an environment's approval, or are an
+   * app's check runs queued with no workflow run: they no longer count as running, and `state` is read from the other checks. A
+   * queued Actions job is never stuck (GitHub cancels it after a day). `required`: those the repo requires (the default
    * branch's rules as the merge train read them, else its recent cars' stored roles, else the gate checks); with one, the head
    * counts as having no check reported (unless another check failed). `inFailedRun`: those in a workflow run where a job failed,
    * which GitHub refuses to rerun while they run. The rest are left out. `restart`: the restarts of the head's workflow runs

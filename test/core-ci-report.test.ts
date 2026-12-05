@@ -254,7 +254,7 @@ test("a CI wait with no check running settles on the stored checks once fork run
 });
 
 test("a check that started and stays pending past the settle bound stops counting as running: left out, or not reported when required", async () => {
-  const w = await ciWorld([5, 6, 8, 9]);
+  const w = await ciWorld([5, 6, 8, 9, 10, 11]);
   const running = (name: string) => ({ name, state: "pending" as const, status: "running" as const });
 
   // A third-party app's status left pending: the wait names when it settles, and past the bound the other checks decide.
@@ -285,8 +285,8 @@ test("a check that started and stays pending past the settle bound stops countin
   assert.equal(asked.kind, "cannot");
   assert.match(asked.text, /unit tests/);
 
-  // A gate check still queued for a runner past the bound is not stuck: no settle bound, no restart.
-  await w.read(8, at(0), [{ name: "build", state: "success" }, { name: "gate", state: "pending", status: "queued" }]);
+  // A gate job still queued for a runner past the bound is not stuck: no settle bound, no restart.
+  await w.read(8, at(0), [{ name: "build", state: "success" }, { name: "gate", state: "pending", status: "queued", run: 4 }]);
   const queued = await w.ci(8, at(300));
   assert.equal(queued.stuck, undefined);
   assert.equal(queued.held, undefined);
@@ -300,8 +300,30 @@ test("a check that started and stays pending past the settle bound stops countin
   assert.equal((await w.ci(9, at(180))).stuck, undefined);
   assert.ok((await w.ci(9, at(240))).stuck);
 
-  // A job stuck in a workflow run where another job failed: GitHub refuses to rerun the run, so it is restarted instead.
-  const inRun = next(pr(at(180), { state: "red", running: 0, total: 2, failing: [{ id: "check:lint", check: "lint" }], failingChecks: ["lint"], failingRunIds: ["3"], transient: true, noNewFailures: "unknown",
-    stuck: { names: ["test"], required: [], inFailedRun: ["test"], restart: null } }));
-  assert.deepEqual(waitOf(inRun).effects.map((e) => e.kind), ["restart-ci"]);
+  // An app's check run queued with no workflow run behind it, and a job waiting for an environment's approval, do get stuck.
+  await w.read(11, at(0), [{ name: "build", state: "success" }, { name: "scanner", state: "pending", status: "queued" }, { name: "deploy", state: "pending", status: "waiting", run: 5 }]);
+  assert.deepEqual((await w.ci(11, at(180))).stuck?.names, ["scanner", "deploy"]);
+
+  // A job stuck in a workflow run where another job failed: GitHub refuses to rerun the run, so it is restarted instead, and still
+  // stuck after that the approver is asked. The question stays open across re-plans and goes once the job ends or the head moves.
+  await w.read(10, at(0), [{ name: "lint", state: "failure", conclusion: "failure", run: 3 }, { name: "test", state: "pending", status: "running", run: 3 }]);
+  const red = await w.ci(10, at(180));
+  assert.deepEqual(red.stuck?.inFailedRun, ["test"]);
+  assert.deepEqual(waitOf(next(pr(at(180), red))).effects.map((e) => e.kind), ["restart-ci"]);
+  const stillRed = { ...red, stuck: { ...red.stuck!, restart: restart("done", at(190), 1) } };
+  const stuckQ = askOf(next(pr(at(400), stillRed)));
+  assert.equal(stuckQ.cause.kind === "cannot" && stuckQ.cause.rule, "ci-stuck");
+  assert.match(stuckQ.text, /test/);
+  const openQ = { id: 2, item: { repo: REPO, number: 10 }, state: "open", askedAt: at(400), ...stuckQ } as unknown as Question;
+  assert.equal(causeHolds(openQ, pr(at(460), stillRed)), true);
+  assert.equal(causeHolds(openQ, { ...pr(at(460), stillRed), github: { ...pr(at(460), stillRed).github, head: "e".repeat(40) } }), false);
+  await w.read(10, at(470), [{ name: "lint", state: "failure", conclusion: "failure", run: 3 }, { name: "test", state: "failure", conclusion: "cancelled", run: 3 }]);
+  assert.equal(causeHolds(openQ, pr(at(480), await w.ci(10, at(480)))), false);
+});
+
+test("a reading of every context it can hold does not restart the settle bound by the set of names it shows", async () => {
+  const { ciStartedIn } = await import("../src/github/pr-checks.ts");
+  const many = (prefix: string) => Array.from({ length: 100 }, (_, i) => ({ name: `${prefix}${i}`, state: "success" as const }));
+  assert.equal(ciStartedIn(many("a"), many("b")), false);
+  assert.equal(ciStartedIn([{ name: "a", state: "success" }], [{ name: "b", state: "success" }]), true);
 });

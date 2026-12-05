@@ -920,6 +920,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "ci-unrun": return f.github.head === c.head && !!f.ci.ownCiUnrun && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
         // Until a check reports at the head (or AutoCraft's own build takes its place), or the head moves.
         case "ci-silent": return f.github.head === c.head && noCheckReported(f.ci);
+        // Until the stuck checks end or start again (CiFacts.stuck), or the head moves.
+        case "ci-stuck": return f.github.head === c.head && stuckHeld(f.ci).length > 0;
         // Until the head moves, or an answer reset the tries after it was asked (the read is tried again).
         case "diff-unread": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
         // A rule no longer asked: every change is reviewed whatever its size, so the review runs again.
@@ -1452,7 +1454,7 @@ function ciWait(f: PrFacts, reruns?: number, extra: Pick<CiWait["detail"], "repo
   const ref = refs.head(f.github.head);
   const h = f.ci.held;
   const settle = h ? { settleBy: iso(Date.parse(h.since) + h.boundMs) } : {};
-  const named = [...(f.ci.stuck?.required ?? []), ...(f.ci.stuck?.inFailedRun ?? [])];
+  const named = stuckHeld(f.ci);
   const stuck = named.length ? { stuck: named } : {};
   return { kind: "ci", ref, since: since(f, "ci", ref), detail: { head: f.github.head, running: f.ci.running, total: f.ci.total, reruns, ...(f.ci.build ? { build: true as const } : {}), ...settle, ...stuck, ...extra } };
 }
@@ -1521,10 +1523,21 @@ function stuckRequired(f: PrFacts, stuck: string): Next {
   const last = ci.stuck?.restart?.last ?? null;
   const sent = last && !(last.state !== "pending" && answered !== null && Date.parse(last.at) < Date.parse(answered)) ? last : null;
   if (sent?.state === "pending") return wait(ciWait(f, undefined, { restart: true }), [], `Restarting the workflow runs at ${short(head)}, where ${stuck} stayed pending past the settle bound`);
-  if (sent?.state === "failed") return silent(f, `${stuck} stayed pending past the settle bound, and the restart of its workflow runs failed: ${sent.error ?? "no reason given"}`);
-  if (sent) return silent(f, `${stuck} stayed pending past the settle bound, also after its workflow runs were restarted`);
+  if (sent?.state === "failed") return stuckAsk(f, stuck, `the restart of the head's workflow runs failed: ${sent.error ?? "no reason given"}`);
+  if (sent) return stuckAsk(f, stuck, "also after the head's workflow runs were restarted");
   const restart: Effect = { item: f.item, as: null, key: stuckRestartKey(f.item, head, (ci.stuck?.restart?.sent ?? 0) + 1), kind: "restart-ci", head };
   return wait(ciWait(f, undefined, { restart: true }), [restart], `${stuck} stayed pending at ${short(head)} past the settle bound: cancel and rerun its workflow runs once`);
+}
+
+/** The checks that hold a head past the settle bound (CiFacts.stuck): the required ones and those in a failed workflow run. */
+function stuckHeld(ci: PrFacts["ci"]): string[] {
+  return [...(ci.stuck?.required ?? []), ...(ci.stuck?.inFailedRun ?? [])];
+}
+
+function stuckAsk(f: PrFacts, stuck: string, reason: string): Next {
+  const at = short(f.github.head);
+  const text = `${stuck} stayed pending at ${at} past the settle bound, ${reason}. Look at it on GitHub (cancel it, or fix the runner or app that runs it), then reply yes to restart the head's workflow runs once more; the check ending or a new head ends this.`;
+  return { type: "ask", ask: cannotAsk(f, "ci-stuck", text, [], `${stuck}: ${reason}`), why: `${stuck} stayed pending at ${at} past the settle bound, ${reason}` };
 }
 
 function silent(f: PrFacts, reason: string): Next {

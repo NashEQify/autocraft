@@ -1612,14 +1612,16 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const forkRunsSig = fork.awaiting && approval ? runsSig(approval.runs) : undefined;
     const approvalSent = forkRunsSig !== undefined && effects.some((e) => e.effect.kind === "approve-runs" && e.effect.key === forkApprovalKey(k, head, forkRunsSig));
     const storedAt = atHead ? parseStoredChecks(atHead.checks) : [];
-    // Only a check that started can get stuck: one still queued waits for a runner, however long that takes, and a wait whose
-    // pending checks are all queued has no settle bound.
+    // A check that started, waits for an environment's approval, or is an app's check run queued with no workflow run behind it
+    // can get stuck. An Actions job still queued waits for a runner however long that takes (GitHub cancels it after a day), and
+    // a wait whose pending checks are all such jobs has no settle bound.
     const isOptional = optionalMatcher(optionalOf(k.repo));
-    const started = storedAt.filter((c) => c.state === "pending" && c.status === "running" && !isOptional(c.name));
+    const started = storedAt.filter((c) => c.state === "pending" && !isOptional(c.name)
+      && (c.status === "running" || c.status === "waiting" || (c.status === "queued" && c.run === undefined)));
     const since = raw && sum === raw && !personApproves && (sum.running > 0 ? started.length > 0 : fork.awaiting || sum.state === "pending")
       ? ciStartedAt(head, seenAt, approval, effects, atHead?.ci_started_at ?? null) : null;
     const boundMs = since ? ciSettleBoundMs(await p95Of(k.repo)) : 0;
-    // A started check still pending past the settle bound is stuck and no longer counts as running: a required one means CI did
+    // Such a check still pending past the settle bound is stuck and no longer counts as running: a required one means CI did
     // not report at the head, one in a workflow run where a job failed holds that run, and any other (a third-party app's
     // status) is left out.
     let stuck: CiFacts["stuck"];

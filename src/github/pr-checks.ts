@@ -12,6 +12,8 @@ import { listItems, loadChecks, saveChecks as saveCheckRows, SAVE_CHECKS_ROWS } 
 
 /** PRs per query: 100 check contexts each keeps a query well under GitHub's node limit. */
 export const CHECKS_PER_QUERY = 40;
+/** Check contexts read per PR head: a reading with this many may lack some. */
+const CONTEXTS_READ = 100;
 
 export type CheckState = "success" | "failure" | "pending" | "skipped";
 export type Overall = "success" | "failure" | "pending" | "none";
@@ -20,10 +22,10 @@ export type Overall = "success" | "failure" | "pending" | "none";
  * One stored check. A failed check run also keeps GitHub's conclusion (lowercase: failure, timed_out, cancelled,
  * startup_failure, stale, action_required) and its workflow run's id, so a reader can tell a time-out or cancel from a
  * failure and rerun that run. A pending one keeps whether it started (`running`: a check run in progress, or a status whose
- * service reported it pending) or waits for a runner (`queued`), and a pending check run its workflow run's id. A pending
- * check stored before `status` was read has none.
+ * service reported it pending), waits for a deployment environment's approval (`waiting`) or is queued (`queued`), and a
+ * pending check run its workflow run's id. A pending check stored before `status` was read has none.
  */
-export type StoredCheck = { name: string; state: CheckState; conclusion?: string; run?: number; status?: "queued" | "running" };
+export type StoredCheck = { name: string; state: CheckState; conclusion?: string; run?: number; status?: "queued" | "running" | "waiting" };
 
 export type PrChecks = {
   repo: string; number: number; head_oid: string; state: string; is_draft: boolean;
@@ -42,7 +44,7 @@ export function prChecksFields(numbers: number[]): string {
       number state isDraft headRefOid mergeable mergeStateStatus maintainerCanModify isCrossRepository
       commits(last: 1) { nodes { commit { oid
         checkSuites(last: 20, filterBy: { appId: 15368 }) { nodes { status conclusion workflowRun { databaseId event workflow { name } } } }
-        statusCheckRollup { contexts(first: 100) { nodes {
+        statusCheckRollup { contexts(first: ${CONTEXTS_READ}) { nodes {
         __typename
         ... on CheckRun { name status conclusion checkSuite { workflowRun { databaseId } } }
         ... on StatusContext { context state }
@@ -68,7 +70,7 @@ export function storedCheck(c: Ctx): StoredCheck {
   const state = contextState(c);
   const out: StoredCheck = { name: c.name ?? c.context ?? "?", state };
   if (c.__typename === "StatusContext") return state === "pending" ? { ...out, status: "running" } : out;
-  if (state === "pending") out.status = c.status === "IN_PROGRESS" ? "running" : "queued";
+  if (state === "pending") out.status = c.status === "IN_PROGRESS" ? "running" : c.status === "WAITING" ? "waiting" : "queued";
   else if (state !== "failure") return out;
   else if (c.conclusion) out.conclusion = c.conclusion.toLowerCase();
   const run = c.checkSuite?.workflowRun?.databaseId;
@@ -79,6 +81,7 @@ export function storedCheck(c: Ctx): StoredCheck {
 /**
  * Whether a new reading of a head's checks shows CI starting again since the stored one: a check turned pending or started to
  * run (a pending check stored without `status` counts as not started), or the set of checks changed. A check that ended does not.
+ * The set is compared only while both readings hold every context: past CONTEXTS_READ a reading shows only some of them.
  */
 export function ciStartedIn(before: readonly StoredCheck[], after: readonly StoredCheck[]): boolean {
   const tally = (cs: readonly StoredCheck[], f: (c: StoredCheck) => boolean): Map<string, number> => {
@@ -88,7 +91,8 @@ export function ciStartedIn(before: readonly StoredCheck[], after: readonly Stor
   };
   const grew = (f: (c: StoredCheck) => boolean): boolean => { const b = tally(before, f); return [...tally(after, f)].some(([n, k]) => k > (b.get(n) ?? 0)); };
   const names = (cs: readonly StoredCheck[]): string => cs.map((c) => c.name).sort().join("\n");
-  return names(before) !== names(after) || grew((c) => c.state === "pending") || grew((c) => c.state === "pending" && c.status === "running");
+  const whole = before.length < CONTEXTS_READ && after.length < CONTEXTS_READ;
+  return (whole && names(before) !== names(after)) || grew((c) => c.state === "pending") || grew((c) => c.state === "pending" && c.status === "running");
 }
 
 export function contextState(c: Ctx): CheckState {
