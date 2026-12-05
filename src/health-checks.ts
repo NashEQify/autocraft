@@ -21,7 +21,7 @@ import { capacityOf, capacityText } from "./runner/capacity.ts";
 import { connectionsText, scaleOf, scaleText, SCALE_CONNECTIONS_SHARE, SCALE_WAITERS_MS, SCALE_WAITERS_WARN } from "./runner/scale.ts";
 import { entryText, idleText, idleWarnings } from "./sched/idle.ts";
 import { STATUS_FRESH_MS } from "./data/runners/index.ts";
-import { loadHealthFacts, loadTakerRows, type CoreWait, type HealthEnv, type HealthFacts, type TakerRow } from "./data/views/health.ts";
+import { loadHealthFacts, loadTakerRows, START_DEADLINE_WINDOW_MS, type CoreWait, type HealthEnv, type HealthFacts, type TakerRow } from "./data/views/health.ts";
 import { delayed } from "./item/line.ts";
 import { ciMedianMsOf } from "./data/item/index.ts";
 import { itemId, type Wait } from "./item/contract.ts";
@@ -170,6 +170,21 @@ async function leaderChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
     out.push({ id, state: "fail", text, brief: text, since: s.leader?.at ?? null, count: s.standbys, to: "/pipeline" });
   }
   return out;
+}
+
+/**
+ * Workspace tool calls that hit a start deadline in the last hour (HealthFacts.startDeadlines): their exec into the workspace pod
+ * did not start in either try (the cluster's exec), or the relay had no result by the call's deadline. Warns with the count of
+ * each; ok with none. The model was told each time, so the sessions went on.
+ */
+async function workspaceStartCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
+  const { exec, relay } = f.startDeadlines;
+  if (!exec && !relay) return [ok("workspace-start", "/envs")];
+  const parts = [...(exec ? [`${exec} did not start their exec into the workspace pod (cluster exec)`] : []), ...(relay ? [`${relay} had no result by their deadline (relay)`] : [])];
+  return [{
+    id: "workspace-start", state: "warn", count: exec + relay, to: "/envs", since: new Date(nowMs - START_DEADLINE_WINDOW_MS).toISOString(), brief: "Workspace tool calls are failing to start",
+    text: `Workspace tool calls hit a start deadline in the last ${minutes(START_DEADLINE_WINDOW_MS)}: ${parts.join("; ")}`,
+  }];
 }
 
 /** The leader's latest check of the worker API's EndpointSlice, when it has named something else for too long. */
@@ -686,7 +701,7 @@ async function trainChecksCheck({ db, f }: CheckCtx): Promise<Check[]> {
 }
 
 /** Every check, in the order the lists show them. */
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, leaderChecks, workerChecks, volumesCheck, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck];
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, leaderChecks, workerChecks, volumesCheck, workspaceStartCheck, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({

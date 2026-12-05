@@ -75,11 +75,11 @@ const unhosted = (db: Db, workspaceId: number) => (eb: any) => eb.not(eb.exists(
 /**
  * Starts the queued calls of the workspace that belong to the live lease of `callId`: one `UPDATE ... RETURNING`. The arguments
  * returned are the stored ones in full; the caller cuts the row's copy to its record size with `markCalls`. None while a
- * workspace tool host holds the workspace.
+ * workspace tool host holds the workspace. `deadlineAt`: the claimed rows' deadline until their exec starts (null: none).
  */
-export async function claimQueuedCalls(db: Db, workspaceId: number, callId: number, holder: string): Promise<{ id: number; tool: string; args: string; runId: number | null }[]> {
+export async function claimQueuedCalls(db: Db, workspaceId: number, callId: number, holder: string, deadlineAt: string | null = null): Promise<{ id: number; tool: string; args: string; runId: number | null }[]> {
   const q = queryDb(db);
-  const rows = await atomically(db, 1, async () => await q.all(q.k.updateTable("main.workspace_calls").set({ state: "running", started_at: new Date().toISOString(), held_by: holder })
+  const rows = await atomically(db, 1, async () => await q.all(q.k.updateTable("main.workspace_calls").set({ state: "running", started_at: new Date().toISOString(), held_by: holder, deadline_at: deadlineAt })
     .where("workspace_id", "=", workspaceId).where("state", "=", "queued").where("run_id", "=", leasedRunOf(db, callId)).where(unhosted(db, workspaceId)).returning(["id", "tool", "args", "run_id"])));
   return rows.map((r) => ({ id: Number(r.id), tool: r.tool, args: r.args, runId: r.run_id === null ? null : Number(r.run_id) })).sort((a, b) => a.id - b.id);
 }
@@ -123,10 +123,11 @@ export async function loadRunningCalls(db: Db, workspaceId: number, callId: numb
 }
 
 /**
- * Fails calls running past their deadline: the process that ran them died. Rows without a deadline are the relay's own. The rows of a
- * running agent build (`agent-build`, src/build/agent-workspaces.ts) are left: the runner that restarts decides each one (a line's start
- * row may still run in the pod, and the resumed build hands it back to the session). Returns the rows failed. A row write: a
- * compare-and-set on each call's running state, as a settle of the call is (markCalls).
+ * Fails calls running past their deadline: the process that ran them died. A claimed tool call has one from its claim, then from
+ * its exec; rows without a deadline are the relay's own. The rows of a running agent build (`agent-build`,
+ * src/build/agent-workspaces.ts) are left: the runner that restarts decides each one (a line's start row may still run in the pod,
+ * and the resumed build hands it back to the session). Returns the rows failed. A row write: a compare-and-set on each call's
+ * running state, as a settle of the call is (markCalls).
  */
 export async function failStuckCalls(db: Db, nowIso: string): Promise<number> {
   const q = queryDb(db);
@@ -136,11 +137,26 @@ export async function failStuckCalls(db: Db, nowIso: string): Promise<number> {
     .returning("id"))))).length;
 }
 
-/** The state and result of one call (of the workspace when given), or null; callers wrap it in `db.fresh`. */
-export async function loadCallResult(db: Db, id: number, workspaceId?: number): Promise<{ state: string; result: string | null } | null> {
+/** The state, result and deadline of one call (of the workspace when given), or null; callers wrap it in `db.fresh`. */
+export async function loadCallResult(db: Db, id: number, workspaceId?: number): Promise<{ state: string; result: string | null; deadline_at: string | null } | null> {
   const q = queryDb(db);
-  return (await q.get(q.k.selectFrom("main.workspace_calls").select(["state", "result"]).where("id", "=", id)
+  return (await q.get(q.k.selectFrom("main.workspace_calls").select(["state", "result", "deadline_at"]).where("id", "=", id)
     .$if(workspaceId !== undefined, (b) => b.where("workspace_id", "=", workspaceId!)))) ?? null;
+}
+
+/**
+ * Tool calls that failed at a start deadline and finished at or after `sinceIso`, by where: their exec into the pod did not start
+ * in either try (`exec`, marked by the session), or the relay had no result by the call's deadline (`relay`). 1 statement.
+ */
+export async function countStartDeadlines(db: Db, sinceIso: string): Promise<{ exec: number; relay: number }> {
+  const q = queryDb(db);
+  const start = (eb: any) => kx.jsonText(db, eb.case().when(kx.jsonValid(db, "result")).then(eb.ref("result")).end(), "$.start");
+  const rows = await q.all(q.k.selectFrom("main.workspace_calls")
+    .select((eb) => [start(eb).as("start"), eb.fn.countAll<number>().as("n")] as const)
+    .where("state", "=", "failed").where("finished_at", ">=", sinceIso).groupBy((eb) => start(eb)));
+  const out = { exec: 0, relay: 0 };
+  for (const r of rows) if (r.start === "exec" || r.start === "relay") out[r.start] = Number(r.n);
+  return out;
 }
 
 /** Calls of the workspace for the tool session, oldest first: by id, ids, tool, call number `n` and the build that made them (all given filters apply). */

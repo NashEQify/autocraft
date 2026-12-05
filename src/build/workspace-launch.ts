@@ -174,8 +174,8 @@ export class WorkspaceState {
 
 /**
  * Fails the calls still marked running past their deadline (their time limit plus CALL_GRACE_MS): the process that ran them
- * died (a runner or dashboard pod replaced mid-call), so nothing will settle them. Rows without a deadline are the
- * session relay's own, taken over when its job resumes. Returns the rows failed.
+ * died (a runner or dashboard pod replaced mid-call), so nothing will settle them. A claimed tool call's deadline is its
+ * claim's until its exec starts (WAIT_LIMIT and CALL_GRACE_MS); rows without a deadline are left alone. Returns the rows failed.
  */
 export async function sweepStuckCalls(db: Db, now: number): Promise<number> {
   return await failStuckCalls(db, new Date(now).toISOString());
