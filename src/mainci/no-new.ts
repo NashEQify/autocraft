@@ -6,7 +6,7 @@
 import type { Gh } from "../github/gh.ts";
 import { gh as ghRead } from "../task/review/diff.ts";
 import { readFailure, type CiFailure, type CompareRead, type FailedCheck, type Reading } from "../task/ci-logs.ts";
-import { crashed, failedTargets, summaryTests, testLocations } from "../core/failure-locations.ts";
+import { crashed, failedTargets, missedTests, summaryTests, testLocations } from "../core/failure-locations.ts";
 import { optionalChecks } from "../optional-checks.ts";
 import { optionalMatcher } from "../core/optional-checks.ts";
 import { failureIds, failureKey, loadMainFailures, loadPrHeadFailures, saveMainFailures, savePrHeadFailures, type CheckFailures, type CheckRun } from "../data/merge/index.ts";
@@ -56,11 +56,12 @@ const keyOf = (l: { file: string; line: number; test: string | null }): string =
  */
 function checkFailures(c: FailedCheck): CheckFailures {
   const steps = c.steps.map((s) => ({ step: s.step, keys: [...new Set(testLocations(s.tail, Infinity, true).places.map(keyOf))], targets: failedTargets(s.tail), crash: crashed(s.tail) }));
-  const summary = summaryTests(c.steps.map((s) => s.tail).join("\n"));
+  const text = c.steps.map((s) => s.tail).join("\n");
+  const summary = summaryTests(text);
   const tests = [...new Set([...(summary ?? []), ...steps.flatMap((s) => s.keys.filter((k) => k.startsWith("test ")).map((k) => k.slice(5)))])];
-  const bad = c.cut ? "its log is over the comparison's limit" : c.bad ?? null;
+  const bad = c.cut ? "its log is over the comparison's limit" : c.bad ?? missedTests(text);
   return {
-    steps, tests, summary, bad, runId: c.runId, signals: logSignals(c.steps.map((s) => s.tail).join("\n")), ...(c.run !== undefined && { run: c.run }), ...(c.passed && { passed: true as const }),
+    steps, tests, summary, bad, runId: c.runId, signals: logSignals(text), ...(c.run !== undefined && { run: c.run }), ...(c.passed && { passed: true as const }),
     ...(c.stoppedAt !== undefined && { stoppedAt: c.stoppedAt }),
   };
 }

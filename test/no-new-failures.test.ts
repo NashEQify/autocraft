@@ -163,6 +163,11 @@ const nodeLog = (o: { ms: string; line: number; stack: number; extra?: string })
   "  AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:",
   `      at TestContext.<anonymous> (file:///src/test/stuck-jobs.test.ts:${o.stack}:10)`,
   "",
+  // A file whose process was killed fails as a test named after it.
+  "test at test/runner.test.ts:1:1",
+  `✖ test/runner.test.ts (${o.ms}ms)`,
+  "  'test failed'",
+  "",
   ...(o.extra ? [o.extra] : []),
   "",
 ].join("\n");
@@ -189,10 +194,32 @@ test("node:test output: each failing test is keyed by file and name, a killed fi
   assert.deepEqual(new Set(first), new Set([`test/stuck-jobs.test.ts: ${STUCK}`, "test/runner.test.ts"]), "no bare-file key for a file whose test is named");
   assert.deepEqual(new Set(summaryTests(nodeLog({ ms: "120.1", line: 70, stack: 81 }))), new Set(first), "duration, test line and stack line move between runs");
   const read = headFailures({ head: "h", checks: [{ name: "unit", conclusion: "failure", runId: 1, steps: [{ job: "j", step: "test", tail: nodeLog({ ms: "1", line: 62, stack: 73 }) }] }] });
-  assert.ok(!read["unit"]!.steps.some((s) => s.keys.some((k) => k.includes(":73"))), "a stack line is never a key");
+  assert.ok(!read["unit"]!.tests.some((k) => k.includes(":73")), "a stack line is never a key");
   const long = summaryTests(nodeLog({ ms: "1", line: 62, stack: 73, extra: `test at test/a.test.ts:1:1\n✖ ${"x".repeat(300)} (2ms)` }));
   assert.ok(!long!.some((k) => k.startsWith("test/a.test.ts")), "an over-long name is dropped");
   assert.equal(summaryTests("tests 3  pass 3  fail 0\nall good\n"), null);
+  const twice = summaryTests(["a", "b"].map((f) => `✖ failing tests:\n\ntest at test/${f}.test.ts:1:1\n✖ ${f} fails (1ms)\n`).join("\n"));
+  assert.deepEqual(new Set(twice), new Set(["test/a.test.ts: a fails", "test/b.test.ts: b fails"]), "every section is read, not only the last");
+});
+
+test("a node:test log that does not name every failure cannot be compared; a failing TODO is no failure", async () => {
+  const { headFailures } = await import("../src/mainci/no-new.ts");
+  const bad = (extra: string) => headFailures({ head: "h", checks: [{ name: "unit", conclusion: "failure", runId: 1, steps: [{ job: "j", step: "test", tail: nodeLog({ ms: "1", line: 62, stack: 73, extra }) }] }] })["unit"]!.bad;
+  assert.equal(bad("test at test/a.test.ts:1:1\n⚠ not done yet (2ms) # TODO"), null);
+  assert.ok(bad("(cut short: the whole output is in /tmp/spec.log)"), "cut short by scripts/test.ts");
+  assert.ok(bad(`test at test/a.test.ts:1:1\n✖ x${" ".repeat(100_000)}y (2ms)`), "an over-long name");
+  assert.ok(bad("test at test/a.test.ts:1:1\n✖ a\u0007b (2ms)"), "a control character");
+  assert.ok(bad("test at test/a@b.test.ts:1:1\n✖ fails (2ms)"), "a path that is no plain repo path");
+  assert.ok(bad("failures by file (1 files):\n    1  test/a@b.test.ts  -- boom"), "such a path in the list alone");
+});
+
+test("node:test failures are neither learned as flakes nor taken for known ones", async () => {
+  const { onlyKnown, passedSince } = await import("../src/merge/flakes.ts");
+  const node = ["test/a.test.ts: a fails", "test/runner.test.ts"].map((id) => ({ id, check: "unit" }));
+  assert.deepEqual(passedSince(node, new Set(["unit"])), []);
+  for (const t of node) assert.equal(onlyKnown([t], new Set([t.id])), null);
+  const rust = [{ id: "a::t1", check: "unit" }, { id: "src/x.rs:3", check: "unit" }];
+  assert.equal(passedSince(rust, new Set(["unit"])).length, rust.length);
 });
 
 test("a node:test PR failing only main's tests passes; a test failing only on the PR is new", async () => {
