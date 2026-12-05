@@ -18,6 +18,7 @@ import { toolchainImage } from "./pods.ts";
 import { chooseTasks, claimConfigKeys, satisfies, type ChooseOptions, type Chosen, type ClaimFit, type FitTask } from "./choose.ts";
 import { knownOwners, slugOf } from "../owners.ts";
 import { checkoutsOf, NO_GATE, type GateConfig } from "../worker/ext-checkouts.ts";
+import { SOURCE_MISSING, SOURCE_REFUSED } from "../worker/tarball.ts";
 import { gateConfig } from "./gate-settings.ts";
 import { autocraftVersion, warmMinInterval, WARM_PRODUCER_REV } from "./warm-queue.ts";
 import type { Db } from "../db/index.ts";
@@ -83,9 +84,11 @@ export function parseRequires(v: unknown): Requires {
 /** The longest argument a step may have: a Node fetch carries its source check (SOURCE_CHECK_JS) inline. */
 const CMD_ARG_MAX = 32_768;
 
+const PARALLEL_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+
 export function parsePlan(v: unknown): TaskStep[] {
   if (!Array.isArray(v) || v.length < 1 || v.length > 20) throw new BuildError(400, "plan must list 1 to 20 steps");
-  return v.map((s, i): TaskStep => {
+  const plan = v.map((s, i): TaskStep => {
     const o = s as Record<string, unknown> | null;
     const where = `plan[${i}]`;
     if (!o || typeof o !== "object") throw new BuildError(400, `${where} must be an object`);
@@ -110,8 +113,21 @@ export function parsePlan(v: unknown): TaskStep[] {
       if (typeof o.cpuFromRequest !== "boolean") throw new BuildError(400, `${where}.cpuFromRequest must be a boolean`);
       if (o.cpuFromRequest) step.cpuFromRequest = true;
     }
+    if (o.parallel !== undefined) {
+      if (typeof o.parallel !== "string" || !PARALLEL_RE.test(o.parallel)) throw new BuildError(400, `${where}.parallel must be a short key (a-z, 0-9, -)`);
+      step.parallel = o.parallel;
+    }
     return step;
   });
+  // A parallel run is consecutive offline steps: the steps of one pod's regular containers (src/build/pods.ts stepPod).
+  plan.forEach((s, i) => {
+    if (s.parallel === undefined) return;
+    if (s.network !== "none") throw new BuildError(400, `plan[${i}].parallel is only for offline steps (network none)`);
+    if (i > 0 && plan[i - 1]!.parallel !== s.parallel && plan.slice(0, i - 1).some((x) => x.parallel === s.parallel)) {
+      throw new BuildError(400, `plan[${i}].parallel: the steps of a parallel run must be consecutive`);
+    }
+  });
+  return plan;
 }
 
 /** Checks a task a pipeline step or the CLI queues; the source is fetched by sha, so it must be a full commit id. */
@@ -216,6 +232,24 @@ export async function cancelIds(db: Db, envId: string): Promise<number[]> {
 }
 
 const sourceUrl = (repo: string, head: string): string => `https://codeload.github.com/${slugOf(repo)}/tar.gz/${head}`;
+
+/**
+ * A build task's source (the commit at `headSha`, which its patch is applied on) refused for good, and what the build layer said.
+ * `missing`: the download found no such commit (SOURCE_MISSING), which a private repository's commits all are to an anonymous
+ * download; otherwise the tree broke the unpack rules or limits.
+ */
+export type SourceRefusal = { commit: string; detail: string; missing: boolean };
+
+/**
+ * Why the build layer refused a task's source for good (its summary begins SOURCE_REFUSED: GitHub has no such commit, or its tree
+ * breaks the unpack rules), when the task ended before any step ran; null for any other end. A failed or cut-short download is
+ * no refusal. The source is the commit alone: a patch the task could not apply is reported apart.
+ */
+export function sourceRefusalOf(t: Pick<TaskRecord, "headSha" | "results" | "summary">): SourceRefusal | null {
+  if (t.results.length || !t.summary?.startsWith(SOURCE_REFUSED)) return null;
+  const detail = t.summary.slice(SOURCE_REFUSED.length).trim();
+  return { commit: t.headSha, detail, missing: detail.startsWith(SOURCE_MISSING) };
+}
 
 /**
  * What an environment with `free` slots would claim now, and the tasks no environment can run (their `fail` summaries): the

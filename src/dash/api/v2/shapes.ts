@@ -238,6 +238,8 @@ export type QueueEntryShape = ItemFacts & {
   /** The car the entry is in, when it is in one. */
   batch: number | null;
   redMain: boolean;
+  /** Why it rides in a car of its own on top of the train (src/merge/train/risk.ts), one line each; empty: it does not. */
+  alone: string[];
   line: string; label: ViewLabel; delayed: boolean;
   /** Staff only: why the last merge call was refused. */
   refused: string | null;
@@ -261,6 +263,8 @@ export type QueueCarShape = {
   feed: CarFeedEntry[];
   /** When it is expected to land (src/merge/landing.ts); null: it is red and does not land as it is. */
   lands: CarLanding | null;
+  /** Why it rides alone: its one PR was risky when it was packed; null: not so (or its PR is veiled). */
+  alone: string | null;
 };
 /**
  * A check or status on a car's tip. `state`: pending (not started, or waiting for approval), running, passed, failed (also cancelled
@@ -276,7 +280,7 @@ export type QueueCheckShape = {
  * arrive) or `hold` (the oldest PR's hold limit) until `until`, `pace` (time between car starts) until `until`, `value` (stacking on
  * the running cars does not pay yet), `slots` (every CI run in use).
  */
-export type QueueWaitShape = { kind: "now" | "quiet" | "hold" | "pace" | "value" | "slots" | "repin"; until: string | null };
+export type QueueWaitShape = { kind: "now" | "quiet" | "hold" | "pace" | "value" | "slots" | "repin" | "red"; until: string | null };
 /** A PR ejected from a car in the last day, with the one-line reason. */
 export type QueueEjectedShape = { item: ItemKey; title: string; at: string; reason: string | null };
 /** A car that landed: its integration PR, its members and when the default branch moved to its tip. */

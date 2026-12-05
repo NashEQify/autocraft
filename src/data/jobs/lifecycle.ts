@@ -88,8 +88,8 @@ const waitingForTaker = (eb: kx.AnyEb) => {
 
 /**
  * How a running job resumes: `graceful` after a stop of its runner, `crash` after a crash or kill (it counts toward MAX_RESUMES),
- * `handover` when the process that held it gave its lease up at its stop so another one goes on with it; a handover counts as a
- * graceful resume does, never as a crash or a failure.
+ * `handover` when its run found saved state newer than its build (NEWER_STATE_EXIT, src/runner/lifecycle.ts endJob), so a newer
+ * worker goes on with it; a handover is limited as a graceful resume is, and counts as neither a crash nor a failure.
  */
 export type ResumeKind = "graceful" | "crash" | "handover";
 
@@ -97,19 +97,25 @@ export type ResumeKind = "graceful" | "crash" | "handover";
  * The guarded update of `resumeJob` over many ids: a running job without a cancel request, resumed fewer than
  * MAX_TOTAL_RESUMES times (a graceful resume of a job that only waits for a Task Runner to take a queued call is not
  * limited; a crash resume fewer than MAX_RESUMES), not a command-line run and not stopped at its deadline
- * goes back to the queue, its lease given up. Ids missing from the result did not resume.
+ * goes back to the queue, its lease given up; a dispatched job stays dispatched (its `dispatched_at` moves to now). Ids missing from
+ * the result did not resume.
  */
-export async function markResumed(db: Db, rows: { id: number; kind: ResumeKind }[]): Promise<{ id: number; resumes: number; crash_resumes: number; log_path: string | null }[]> {
+export async function markResumed(db: Db, rows: { id: number; kind: ResumeKind }[]): Promise<{ id: number; resumes: number; crash_resumes: number; log_path: string | null; dispatched_at: string | null }[]> {
   if (!rows.length) return [];
   const q = queryDb(db);
+  const at = nowIso();
+  // A job the runner dispatched to the job workers stays dispatched, claimable again from now (as a woken one, src/data/jobs/park.ts).
   const one = async (ids: number[], crash: boolean) => await q.all(q.k.updateTable("jobs")
-    .set((eb) => ({ state: "queued", resumes: eb("resumes", "+", 1), crash_resumes: crash ? eb("crash_resumes", "+", 1) : eb.ref("crash_resumes"), started_at: null, ended_at: null, pid: null, progress: null, error: null, held_by: null, held_until: null }))
+    .set((eb) => ({
+      state: "queued", resumes: eb("resumes", "+", 1), crash_resumes: crash ? eb("crash_resumes", "+", 1) : eb.ref("crash_resumes"), started_at: null, ended_at: null, pid: null, progress: null, error: null, held_by: null, held_until: null,
+      dispatched_at: eb.case().when("dispatched_at", "is", null).then(eb.lit(null)).else(eb.val(at)).end(),
+    }))
     .where(kx.inList(db, "id", ids, "bigint")).where("state", "=", "running").where("cancel_requested_at", "is", null)
     // A park counts in `resumes` too (src/runner/park.ts) but not toward the restart limit: `waits` has its own cap.
     .where((eb) => crash ? eb(eb("resumes", "-", eb.ref("waits")), "<", MAX_TOTAL_RESUMES) : eb.or([eb(eb("resumes", "-", eb.ref("waits")), "<", MAX_TOTAL_RESUMES), waitingForTaker(eb)]))
     .$if(crash, (b) => b.where("crash_resumes", "<", MAX_RESUMES)).where("requested_by", "<>", "cli")
     .where((eb) => eb.or([eb("error", "is", null), eb.and([eb.not(kx.like(db, "error", eb.val("stopped: ran past %"))), eb.not(kx.like(db, "error", eb.val("stopped: no progress for %")))])]))
-    .returning(["id", "resumes", "crash_resumes", "log_path"]));
+    .returning(["id", "resumes", "crash_resumes", "log_path", "dispatched_at"]));
   const graceful = rows.filter((r) => r.kind !== "crash").map((r) => r.id), crash = rows.filter((r) => r.kind === "crash").map((r) => r.id);
   const run = async () => [...(graceful.length ? await one(graceful, false) : []), ...(crash.length ? await one(crash, true) : [])];
   return graceful.length && crash.length ? await db.write(run) : await run();

@@ -2,7 +2,7 @@
 // derives the next step from the facts; the reducer applies one event at a time. Types only, plus the constant tables
 // the design fixes. Every track codes against these shapes; a change goes through core-v2/contract-requests.md.
 import type { Command, ReadRecord } from "../commands/contract.ts";
-import { INFRA_BACKOFF_MS, INFRA_FAILURES_MAX, type FindingClass, type HealthLayer, type InfraLayer, type Investigation, type Placement, type Plan, type PlanSize, type ReviewScope, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
+import { INFRA_BACKOFF_MS, INFRA_FAILURES_MAX, type DescriptionEdit, type FindingClass, type HealthLayer, type InfraLayer, type Investigation, type Placement, type Plan, type PlanSize, type ReviewScope, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import type { CarChange as BatchChange, CarPlace, MergeCall, MergeEvent as TrainEvent } from "../merge/train/events.ts";
 import type { CloseWait } from "../merge/train/types.ts";
@@ -136,6 +136,11 @@ export type Part = {
    */
   recommended?: true;
   filedIn?: string;
+  /**
+   * A change to the PR's title or description a fix gave for this part (TaskResult.description) on a PR AutoCraft did not open:
+   * the status comment shows it as a suggestion to the author. AutoCraft's own PR is edited instead (effect `pr-description`).
+   */
+  suggested?: { title?: string; edits: DescriptionEdit[] };
 };
 
 // ---- waits (5.1) ----------------------------------------------------------------------------------------------------------
@@ -187,7 +192,10 @@ export const refs = {
 type WaitBase<K extends WaitKind, D> = { kind: K; ref: WaitRefs[K]; since: string; detail: D };
 /**
  * `reportBy`: while no check has reported at the head, when its report bound ends (`ciReportBoundMs`); the CI report timer
- * (waitsDue) re-plans the item then. `restart`: the head's workflow runs were cancelled and rerun once because none reported.
+ * (waitsDue) re-plans the item then. `settleBy`: while no check runs and the reading is held pending (CiFacts.held), when the
+ * settle bound ends and the item goes on with the stored checks; the same timer re-plans it then. `stuck`: required checks, and
+ * jobs in a workflow run where another job failed, that stayed pending past that bound (CiFacts.stuck), for which the head's
+ * workflow runs are restarted. `restart`: the head's workflow runs were cancelled and rerun once because none reported.
  * `build`: the repo has no CI, and the check is AutoCraft's build and test of the head (design Q5). `main` (ref `main:<repo>`): the
  * head's failing `checks` are the default branch's, red at `sha` (CiFacts.onDefault); a `main-ci` or `main-moved` event re-checks it. `redMainPr`:
  * the repo's red-main PR is open or opening. `close` (ref `queue:<repo>`): what the merge train's close rule waits for before a car
@@ -195,7 +203,7 @@ type WaitBase<K extends WaitKind, D> = { kind: K; ref: WaitRefs[K]; since: strin
  * bottom, with about `minutesLeft` of CI left (rounded to 5; null before its CI started); `pr`: the car's integration PR once open.
  */
 export type CiWait = WaitBase<"ci", {
-  head: string; running: number; total: number; batch?: number; held?: string; until?: string; reruns?: number; reportBy?: string; restart?: true; build?: true;
+  head: string; running: number; total: number; batch?: number; held?: string; until?: string; reruns?: number; reportBy?: string; settleBy?: string; stuck?: string[]; restart?: true; build?: true;
   main?: { sha: string; checks: string[]; redMainPr?: true }; close?: CloseWait; car?: { index: number; of: number; minutesLeft: number | null; pr?: { number: number; url: string } };
 }>;
 /**
@@ -307,6 +315,30 @@ export function ciReportBoundMs(medianMs: number | null | undefined): number {
   return Math.max(CI_REPORT_MIN_MS, 2 * (medianMs ?? 0));
 }
 
+/**
+ * No check reported at the head (design 5.1): no reading there, a reading held pending with no check, or checks that were all
+ * skipped, which is what GitHub shows where no workflow ran (a conflicting PR runs none). A repo with no CI reads green instead,
+ * and AutoCraft's build and test (`build`) is never this.
+ */
+export function noCheckReported(ci: Pick<CiFacts, "state" | "total" | "build">): boolean {
+  return !ci.build && (ci.state === "unreported" || (ci.total === 0 && ci.state === "pending"));
+}
+
+/** The effect key of the approval of the fork runs waiting at `head`; `sig` (runsSig) gives runs that wait after an approval their own. */
+export const forkApprovalKey = (item: ItemKey, head: string, sig?: number): string => `approve-runs:${itemId(item)}:${head}${sig ? `:${sig}` : ""}`;
+
+/** The effect key of the `n`th restart of `head`'s workflow runs for checks stuck past the settle bound (CiFacts.stuck). */
+export const stuckRestartKey = (item: ItemKey, head: string, n: number): string => `restart-ci:${itemId(item)}:${head}:stuck:${n}`;
+export const isStuckRestartKey = (key: string): boolean => key.includes(":stuck:");
+
+/** The least time a PR's CI wait with no check running may last before the item goes on with the checks it has. */
+export const CI_SETTLE_MIN_MS = 2 * 3_600_000;
+
+/** The settle bound of a PR's CI wait with no check running (CiFacts.held): three times the repo's CI p95, at least CI_SETTLE_MIN_MS. */
+export function ciSettleBoundMs(p95Ms: number | null | undefined): number {
+  return Math.max(CI_SETTLE_MIN_MS, 3 * (p95Ms ?? 0));
+}
+
 /** Losses of AutoCraft's build and test at one head before the item waits `infra` on the pod layer, re-tried hourly. */
 export const BUILD_CHECK_LOSSES = 3;
 
@@ -364,6 +396,10 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  */
 /** `ci-silent`: no check reported at the head after the one restart of its workflow runs, or with no run to restart (design 5.1). */
 /**
+ * `ci-stuck`: a check the repo requires, or a job in a workflow run where another job failed, stayed pending past the settle bound
+ * after the one restart of the head's workflow runs (CiFacts.stuck), or the restart failed.
+ */
+/**
  * `ci-unrun`: AutoCraft CI ended at the head without a verdict on the code through all its reruns there (next.ts check 17,
  * OWN_CI_BACKOFF_MS) while the health check of the layer it failed on passes, so AutoCraft cannot tell why.
  */
@@ -375,7 +411,12 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * `repin-failed`: the merge train's repin of a car holding the PR failed a second time for the same target commit (MergeRefused
  * `repin`); a yes tries the merge, and so the repin, again.
  */
-export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-unrun" | "diff-unread" | "package-sources";
+/**
+ * `infra-repeats`: a task's runs at one head kept ending on infrastructure (INFRA_SAME_MAX in a row with one error, or
+ * INFRA_GIVE_UP_MAX in all, src/task/contract.ts); a yes or a new head tries again, and so does new code or the recovery of the
+ * cause's `layer` once (next.ts causeHolds).
+ */
+export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-stuck" | "ci-unrun" | "diff-unread" | "infra-repeats" | "package-sources";
 
 /**
  * A decision about the item's dependency links (design 5.2). `upstream-closed`: an item it waits on (LinkFacts.waitsOn) was
@@ -405,13 +446,17 @@ export type Cause =
    */
   | { kind: "decision"; head: string | null; taskId: number | null; rule?: LinkRule | "uncovered" | "dropped-work" | TakeoverRule; detail?: string }
   | { kind: "author-work"; head: string; from: string; taskId: number }
-  | { kind: "failed-twice"; head: string | null; task: TaskKind; taskId: number; trigger?: string }
+  /**
+   * `onMain`: of an ejected PR's CI fix on the moved default branch (TaskTrigger.onMain), whose tries count under `ci-fix:main`.
+   * `batch`: of a CI fix for the merge batch the PR failed alone in (TaskTrigger.failedBatch), as opposed to the PR's own red CI.
+   */
+  | { kind: "failed-twice"; head: string | null; task: TaskKind; taskId: number; trigger?: string; onMain?: true; batch?: number }
   /**
    * `taskId`: the task whose end found it (`FailedEnd.cannot`); absent for a rule the merge facts found. `too-large`: a rule no
    * longer asked (a change too large to review, before every change was reviewed), kept so stored questions still read.
    * `defaultHead`: on a PR's `package-sources`, the default branch's head when it was asked.
    */
-  | { kind: "cannot"; head: string | null; rule: CannotRule | "too-large"; detail?: string; taskId?: number; defaultHead?: string };
+  | { kind: "cannot"; head: string | null; rule: CannotRule | "too-large"; detail?: string; taskId?: number; defaultHead?: string; layer?: InfraLayer };
 
 export type QuestionOption = { label: string; commands: Command[] };
 
@@ -631,6 +676,14 @@ export type Tries = {
   head: string | null; since: string | null; work: number; infra: number; own?: number; lastLayer?: InfraLayer; lastFault?: true; lastEndedAt?: string; nothingToDo?: boolean;
   /** Runs that ended because the diff could not be read (UnreadEnd), and the newest one's reason when it is the newest run. */
   unread?: number; lastUnread?: string;
+  /**
+   * The infra bound's counts (src/task/retry.ts). `infraBound`: the counted infra ends since the newest outcome or stop.
+   * `sameInfra`: the newest of them in a row with one error (infraErrorKey), with that key, how many, and the task of the newest.
+   * A new task starts its own streak unless `carries`: that task ended at the bound, so the try after its question goes on with
+   * the streak and the same error asks again. Ends that found no room (NO_ROOM) count toward neither; an outcome or a stop ends both.
+   */
+  infraBound?: number;
+  sameInfra?: { key: string; n: number; taskId: number; carries?: true };
   lastTaskId?: number;
   /**
    * `ci-fix`: its ends at the head that found nothing of the PR's to fix (`notOursEnd`), oldest first, each with the failing tests
@@ -639,15 +692,24 @@ export type Tries = {
   notOurs?: { taskId: number; tests: string[] }[];
   /** `update`: the default-branch heads (as the mirror read them) of the updates next() started at the head after such an end (TaskTrigger.notOurs). */
   updatedFor?: (string | null)[];
+  /**
+   * `update`: the newest update at the head found the default branch at `base` not merging cleanly (TaskResult.unclean), and no
+   * conflict task at the head has ended without failing since. While the default branch is still at `base`, next() check 13
+   * starts `conflict` on it, whatever GitHub's mergeability says; a conflict that merged or found the merge clean ends it, so it
+   * cannot start another.
+   */
+  unclean?: { taskId: number; base: string };
 };
 /**
- * The key of `FactsBase.tries`: the kind, `do:<taskId>` for a do task, or `ci-fix:car` for a merge train car's CI fix
- * (TaskTrigger.carFix), which never counts toward the PR's own ci-fix tries.
+ * The key of `FactsBase.tries`: the kind, `do:<taskId>` for a do task, `ci-fix:car` for a merge train car's CI fix
+ * (TaskTrigger.carFix), which never counts toward the PR's own ci-fix tries, or `ci-fix:main` for an ejected PR's CI fix on the
+ * moved default branch (TaskTrigger.onMain), whose tries count apart from those of the CI fix on the car's base.
  */
-export type TriesKey = Exclude<TaskKind, "do"> | `do:${number}` | "ci-fix:car";
+export type TriesKey = Exclude<TaskKind, "do"> | `do:${number}` | "ci-fix:car" | "ci-fix:main";
 /** The tries key of a task; null for a do spec not yet inserted (it has no tries). */
-export function triesKey(task: { kind: TaskKind; id?: number; taskId?: number; trigger?: { carFix?: unknown } }): TriesKey | null {
+export function triesKey(task: { kind: TaskKind; id?: number; taskId?: number; trigger?: { carFix?: unknown; onMain?: unknown } }): TriesKey | null {
   if (task.kind === "ci-fix" && task.trigger?.carFix) return "ci-fix:car";
+  if (task.kind === "ci-fix" && task.trigger?.onMain) return "ci-fix:main";
   if (task.kind !== "do") return task.kind;
   const id = task.id ?? task.taskId;
   return id === undefined ? null : `do:${id}`;
@@ -758,6 +820,29 @@ export type CiFacts = {
   onDefault?: { sha: string; checks: string[]; newer?: string; redMainPr?: true };
   /** Fork runs wait for approval at this head. */
   forkRunsAwaiting: boolean;
+  /** runsSig of the fork runs waiting at this head: runs that wait after an approval get an approval of their own (forkApprovalKey). */
+  forkRunsSig?: number;
+  /** The approve-runs effect for the fork runs waiting now (forkApprovalKey at `forkRunsSig`) exists: until it does, CI is not settled by time. */
+  forkRunsApprovalSent?: true;
+  /**
+   * CI at the head waits: on checks that run, fork runs waiting for approval, or approved runs that have not reported. `state`
+   * is what the stored checks alone say (without `stuck` ones), `since` the latest thing that started CI there (the head first
+   * seen, an approval of its runs, a rerun or a restart AutoCraft sent, or a read of the checks that showed CI starting, such as
+   * a rerun or an approval on GitHub) and `boundMs` how long CI may take from it (ciSettleBoundMs). Past the bound with no check
+   * running, next() goes on with `state`, as if CI had settled; while a check runs, only the wait's settle time is read from it.
+   * Absent otherwise: where a person must approve the runs, and while every pending check is queued (a runner queue ends no wait).
+   */
+  held?: { state: CiState; since: string; boundMs: number };
+  /**
+   * Checks still pending at the head past the settle bound (`held`) that started, wait for an environment's approval, or are an
+   * app's check runs queued with no workflow run: they no longer count as running, and `state` is read from the other checks. A
+   * queued Actions job is never stuck (GitHub cancels it after a day). `required`: those the repo requires (the default
+   * branch's rules as the merge train read them, else its recent cars' stored roles, else the gate checks); with one, the head
+   * counts as having no check reported (unless another check failed). `inFailedRun`: those in a workflow run where a job failed,
+   * which GitHub refuses to rerun while they run. The rest are left out. `restart`: the restarts of the head's workflow runs
+   * sent for stuck checks (stuckRestartKey), apart from the report bound's.
+   */
+  stuck?: { names: string[]; required: string[]; inFailedRun?: string[]; restart: CiFacts["restart"] };
   /** The approve-runs effect at this head failed for good (GitHub refused it): check 14 waits `github` instead of approving again. */
   forkApprovalRefused: { at: string; reason: string } | null;
   /** Commits after the head a person saw touch `.github/` (fork runs are then never approved). */
@@ -856,10 +941,12 @@ export type MergeFacts = {
   /**
    * The newest car the train ejected the PR from at its current head as a culprit of the car's failure (merge_ejections; a
    * batch-era failed-alone batch counts the same): the car's tip whose CI failed, the tests that failed there (from its `ejected`
-   * event), and the reason. Null once set aside (`batch-again`), once the train found the failure was not the PR's (outcome
-   * `wrong`), or once a CI fix of it ended and the default branch moved past the car's base: the PR goes into a car again.
+   * event), and the reason. Null once set aside (`batch-again`, or a CI fix that found the failure is not the PR's), or once the
+   * train found the failure was not the PR's (outcome `wrong`): the head joins no car while it holds. `onMain`: once a CI fix of
+   * the car ended at this head and the default branch moved past the car's base, that branch's head, which the next CI fix merges
+   * the PR with in place of the base (TaskTrigger.onMain); null before then.
    */
-  ejected: { car: number; commit: string | null; reason: string | null; failing: FailingTest[] } | null;
+  ejected: { car: number; commit: string | null; reason: string | null; failing: FailingTest[]; onMain: string | null } | null;
   /**
    * The car the PR is in asked for its triage on this PR at its head (MergeRefused `carFix`): its log traced the failure to no PR.
    * Null once a ci-fix of that car was started (it runs, or ended), or the PR left the car.
@@ -957,7 +1044,7 @@ type FactsBase = {
    * What each checked layer's health check found when it last ran, and when (src/runner/core-health.ts): a pass after a task's
    * last infra failure ends its infra wait. A layer never checked is absent.
    */
-  layerChecks?: Partial<Record<InfraLayer, { healthy: boolean; at: string }>>;
+  layerChecks?: Partial<Record<InfraLayer, { healthy: boolean; at: string; since?: string }>>;
   /**
    * The upstream pull requests of the item's live and requested autorepins, keyed by the upstream's id (`TaskTrigger.upstream`);
    * none for an autorepin whose target names no tracked repository.
@@ -1037,7 +1124,8 @@ export type PrFacts = FactsBase & {
   /** `authorActiveAt`: the author's last push or comment on the item (check 6a). */
   /** `defaultHead`: the default branch's latest head the mirror read; null before the first read. */
   /** `ownHead`: the head repository is the pipeline account's fork (a PR AutoCraft opened on the legacy identity). */
-  github: { state: "open" | "merged" | "closed"; draft: boolean; head: string; base: string; defaultBranch: string; defaultHead: string | null; author: string; authorActiveAt: string | null; fork: boolean; maintainerCanModify: boolean; ownHead?: boolean };
+  /** `ownPr`: the PR's GitHub author is one of AutoCraft's logins (its implementations, carries and red-main PRs alike). */
+  github: { state: "open" | "merged" | "closed"; draft: boolean; head: string; base: string; defaultBranch: string; defaultHead: string | null; author: string; authorActiveAt: string | null; fork: boolean; maintainerCanModify: boolean; ownHead?: boolean; ownPr?: boolean };
   /** AutoCraft writes as the GitHub App (src/github/identity.ts), which GitHub lets push no workflow change to a fork. */
   app?: boolean;
   /**
@@ -1258,7 +1346,8 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
  *   `switch-changed` with `repo: null` (the global switch) sends `{ kind: "paused", ref: "switch:*" }`.
  * - `health-changed`: `{ kind: "infra", ref: <layer> }`, sent when a layer's check flips to failing and at each check that
  *   passes (src/runner/core-steps.ts healthFlips); new code's release of AutoCraft's own faults (layer `harness`, healthy)
- *   also re-checks every infra wait and the open failed-twice and cannot questions.
+ *   also re-checks every infra wait and the open failed-twice and cannot questions. A check that flips to passing
+ *   (`recovered`) also re-checks the open cannot questions: an infra-repeats question on that layer ends (next.ts causeHolds).
  * - `permissions-changed`: `{ kind: "github", ref: "item:<repo>#<n>" }` of the owner's items that wait on GitHub.
  * - `github-budget`: `{ kind: "github", ref }` (`rate-limit` or `budget:<action>`), sent by the GitHub write wrapper or the
  *   registered poll when the limit resets.
@@ -1277,7 +1366,7 @@ export type RecheckEvent = { at: string; keys: RecheckKey[] } & (
   | { kind: "switch-changed"; repo: string | null }
   | { kind: "breaker-changed"; ref: `breaker:${string}` }
   | { kind: "limit-changed"; ref: `limit:${string}` }
-  | { kind: "health-changed"; layer: HealthLayer; healthy: boolean }
+  | { kind: "health-changed"; layer: HealthLayer; healthy: boolean; recovered?: true }
   /** The app's permissions on an owner's repositories changed (an installation webhook): what GitHub refused may pass now. */
   | { kind: "permissions-changed"; owner: string }
   | { kind: "github-budget"; ref: Exclude<WaitRefs["github"], `item:${string}`> }

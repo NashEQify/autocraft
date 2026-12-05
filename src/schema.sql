@@ -137,6 +137,18 @@ CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 -- since 1970) lies ahead and renews it every few seconds; a standby takes an expired lease and moves `epoch`, which fences
 -- the writes of every earlier holder (src/db/fence.ts). Unused on SQLite.
 CREATE TABLE IF NOT EXISTS leader_leases (role TEXT PRIMARY KEY, holder TEXT NOT NULL, epoch INTEGER NOT NULL, expires_ms INTEGER NOT NULL);
+-- The job worker processes (src/jobworker/main.ts), one row each, written by the worker at every beat and removed at its stop:
+-- `id` its lease holder (src/build/holder.ts), its release `version` and the saved-state version it reads (saved_version), when
+-- it started and last beat, its running jobs (`active`) of `room`, its resident memory and event-loop delay, and whether it
+-- drains (claims nothing new). A row whose beat is old belongs to a worker that is gone; the next beat of any worker removes it.
+CREATE TABLE IF NOT EXISTS job_workers (
+  id TEXT PRIMARY KEY,
+  version TEXT, saved_version INTEGER,
+  started_at TEXT, beat_at TEXT,
+  active INTEGER, room INTEGER,
+  rss_mb INTEGER, lag_ms INTEGER,
+  draining INTEGER NOT NULL DEFAULT 0
+);
 -- Never holds a row: on Postgres every write transaction of `pg_write_mode` serializable takes it ROW EXCLUSIVE before its
 -- snapshot, and lock-mode and truly global writes take it SHARE or EXCLUSIVE, so the two kinds never run at once and a
 -- serializable write that waited for a global one reads what it committed (src/db/write-mode.ts). Unused on SQLite.
@@ -1713,7 +1725,8 @@ CREATE TABLE IF NOT EXISTS merge_batches (
                                       -- unlanded (it did not land) and cutover (the train's cut-over ended it) are not rebuilds; null otherwise
   fix_at TEXT,                        -- when the car's triage was asked (a ci-fix of the car); null: none
   fix_task INTEGER,                   -- the ci-fix task that makes it, once the item core started one
-  car_fixes TEXT                      -- JSON [car_fixes.id]: the car CI fixes it was built with; null: none
+  car_fixes TEXT,                     -- JSON [car_fixes.id]: the car CI fixes it was built with; null: none
+  moved INTEGER NOT NULL DEFAULT 0    -- 1: a red car's PRs moved to the top of the train while its failure is diagnosed; never moved again
 );
 CREATE INDEX IF NOT EXISTS merge_batches_repo ON merge_batches(repo, state);
 CREATE TABLE IF NOT EXISTS merge_batch_prs (
@@ -3595,6 +3608,37 @@ CREATE TABLE IF NOT EXISTS eval_causes (
   commented_at TEXT,
   attempts INTEGER NOT NULL DEFAULT 0, -- creates of the issue tried
   note TEXT
+) WITHOUT ROWID;
+
+-- The grooming of AutoCraft's own open issues (groom, src/groom): one row per issue and reference that landed on the default
+-- branch, a merged pull request (`pr:<n>`) or a commit the default branch contains (`commit:<sha>`). A row with no checked_at is
+-- a new reference the next run sends to the model with every reference of the issue; the verdict and what was written are kept,
+-- so a rerun neither asks again nor writes twice.
+CREATE TABLE IF NOT EXISTS groom_refs (
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  ref_key TEXT NOT NULL,              -- pr:<number> | commit:<sha>
+  ref_at TEXT,                        -- a pull request's merge time; for a commit, when GitHub recorded its reference to the issue
+  title TEXT NOT NULL DEFAULT '',     -- the pull request's or the commit's title, as it was when the reference was found
+  found_at TEXT NOT NULL,
+  checked_at TEXT,                    -- the check that judged it; NULL: due
+  verdict TEXT,                       -- done | partly | not-done
+  evidence TEXT,                      -- JSON [{path, line, change}]
+  missing TEXT,                       -- JSON [text], partly only
+  model TEXT,
+  failures INTEGER NOT NULL DEFAULT 0, -- checks in a row without a valid answer, or writes of a verdict that failed; GROOM_MAX_FAILURES stop them until a new reference
+  acted TEXT NOT NULL DEFAULT 'none', -- none | commented | closed
+  comment_url TEXT,
+  PRIMARY KEY (repo, number, ref_key)
+) WITHOUT ROWID;
+-- Per repo: when the grooming last read the timelines of its own open issues for commit references (the daily sweep), and the
+-- latest merge time of a pull request into the default branch its last run saw and how many such pull requests the mirror held
+-- then (a later merge, or one the mirror syncs late with an older merge time, makes the next run due).
+CREATE TABLE IF NOT EXISTS groom_marks (
+  repo TEXT PRIMARY KEY,
+  swept_at TEXT,
+  merged_seen TEXT,
+  merged_count INTEGER
 ) WITHOUT ROWID;
 
 -- The issue reviews a maintainer asked for (`review` on an issue, src/issuereview): one row per review of an issue's workflow.

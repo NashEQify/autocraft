@@ -89,6 +89,13 @@ export const SETTINGS = {
    * starts and by the hosts every few seconds.
    */
   workspaceToolHost: reg<"job" | "pool">("workspace_tool_host", "text", "job", { live: true, owner: "jobs", shown: false }, (r) => (r === "pool" ? "pool" : "job")),
+  /**
+   * Where jobs run: `runner`, the runner's own job host, or `workers`, the job worker processes (`autocraft-server jobworker
+   * serve`, src/jobworker/main.ts), which claim jobs only while it is `workers`. Under `workers` the runner starts nothing and
+   * dispatches the jobs it would start (src/data/jobs/queue.ts dispatchJobs); the workers claim only dispatched jobs. Read by the
+   * runner and the workers at every pass.
+   */
+  jobHost: reg<"runner" | "workers">("job_host", "text", "runner", { live: true, owner: "jobs", shown: false }, (r) => (r === "workers" ? "workers" : "runner")),
   writerLockDomains: reg("writer_lock_domains", "text", "none", { live: true, owner: "control", shown: false }, (r) => [...parseDomainClasses(r)].join(",") || "none"),
   /**
    * How Postgres write transactions keep apart (src/db/write-mode.ts): `lock`, the writer lock, or `serializable`,
@@ -101,6 +108,11 @@ export const SETTINGS = {
    * "1" parks, anything else keeps every wait in the job's process. `autocraft-server runner unpark` wakes the parked jobs.
    */
   runnerPark: reg("runner_park", "bool", false, { live: true, owner: "jobs", shown: false }, (r) => r === "1"),
+  /**
+   * Whether a Claude Task Runner that can steer gets its calls in steering mode (stream-json input kept open for steer messages,
+   * src/remote/steer.ts). "1" turns it on; anything else runs every call with its prompt on stdin and nothing written later.
+   */
+  callSteering: reg("call_steering", "bool", false, { live: true, owner: "jobs" }, (r) => r === "1"),
   /**
    * What admits a queued task job (src/runner/admission.ts): `jobs`, the job capacity's processes less the other-work share and a
    * Task Runner's room for its calls; `inflight`, the number of task runs in flight (task_admission_limit) and a cap on active
@@ -224,6 +236,8 @@ export const SETTINGS = {
   transcriptStore: reg<string | null>("transcript_store", "json", null, { owner: "inference", shown: false }, (r) => r ?? null),
   /** The tracked repo the hourly self-evaluation reads and files its issues on (src/eval); null: the evaluation is off. */
   evalRepo: reg<string | null>("eval_repo", "text", null, { owner: "eval" }, (r) => { const v = r?.trim(); return v && REPO_LIST_NAME.test(v) ? v : null; }),
+  /** Issues the self-evaluation's grooming closes in one run, as fixed or as duplicates together (src/eval/groom.ts); 0: it closes none. */
+  evalGroomCloses: reg("eval_groom_closes", "int", 5, { owner: "eval" }, (r) => intIn(r, 0, 100, 5)),
   /** The instance-wide build feature switch (`build_feature:scan-tests`). */
   scanTestsEnabled: reg("build_feature:scan-tests", "bool", false, { owner: "build", shown: false }, (r) => r === "on"),
 };

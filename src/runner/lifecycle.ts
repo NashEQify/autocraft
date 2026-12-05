@@ -4,11 +4,12 @@
 // calls or agent runs, which lie outside it, runs again under the writer lock (outsideJobs).
 import { appendFileSync } from "node:fs";
 import type { Db } from "../db/index.ts";
-import { clearLeases, expiredHolds, jobLeftovers, jobsBatch, jobsWrite, loadJobs, loadLaneState, loadRunning, markCancelQueued, markCancelRequested, markEnded, markEndedStatements, markResumed, releaseJobLeases, releaseLeases, removeLaneState, RUNNER_STOPPED, saveLaneState, serverNowIso, type HeldRow, type ResumeKind } from "../data/jobs/index.ts";
+import { clearLeases, expiredHolds, jobLeftovers, jobsBatch, jobsWrite, loadJobs, loadLaneState, loadRunning, markCancelQueued, markCancelRequested, markEnded, markEndedStatements, markResumed, releaseJobLeases, releaseLeases, JOBS_READY_CHANNEL, removeLaneState, NEWER_STATE_FAILED, RUNNER_STOPPED, saveLaneState, serverNowIso, type HeldRow, type ResumeKind } from "../data/jobs/index.ts";
 import { failRunning } from "../data/inference/index.ts";
 import { clearJobReplies, withdrawJobCalls } from "../data/runners/index.ts";
 import { MAX_RESUMES } from "./resuming.ts";
 import { PARKED_EXIT } from "./park.ts";
+import { NEWER_STATE_EXIT } from "./saved-state.ts";
 import { hasConnectionLost } from "../db/errors.ts";
 import { mayTakeOver } from "../build/holder.ts";
 
@@ -100,7 +101,8 @@ export async function cancelJob(db: Db, id: number, by: string): Promise<void> {
 /**
  * Puts running jobs that a runner stop or restart interrupted back in the queue under the same id: each runs again from the
  * start, with a fresh deadline. Their remote calls stay for the resumed run to adopt (enqueueCall), with their agent runs;
- * the stopped process's local model calls, its lease and its work leases end. A job does not resume (it is left out of the result, and
+ * the stopped process's local model calls, its lease and its work leases end. A job the runner dispatched to the job workers stays
+ * dispatched, and a NOTIFY on JOBS_READY_CHANNEL in the same transaction tells them. A job does not resume (it is left out of the result, and
  * nothing changes) when a cancel was asked, it was told to stop at its deadline, it resumed MAX_TOTAL_RESUMES times already
  * (or, after an unclean stop, MAX_RESUMES crash resumes), or it is a command-line run (`requested_by` cli: its process belongs to
  * the command, which records its end). A job a command only queues (CLI_QUEUE_BY) runs under the runner like any other, so it resumes.
@@ -111,15 +113,19 @@ export async function resumeJobs(db: Db, rows: { id: number; kind: ResumeKind }[
   const resumed = await jobsWrite(db, async () => {
     const got = await markResumed(db, rows);
     if (got.length) {
-      for (const r of got) outsideJobs(db, await failRunning(db, "The runner stopped during this call.", { jobId: r.id }));
+      // A handover is no stop: the run ended by itself, so its open agent runs say that.
+      for (const r of got) outsideJobs(db, await failRunning(db, kinds.get(r.id) === "handover" ? "The job was handed over to a newer worker during this call." : "The runner stopped during this call.", { jobId: r.id }));
       await releaseLeases(db, { jobIds: got.map((r) => r.id) });
+      // A dispatched job a worker may claim again at once: the workers hear of it at the commit.
+      if (got.some((r) => r.dispatched_at !== null)) await db.notify(JOBS_READY_CHANNEL, "");
     }
     return got;
   });
   for (const r of resumed) {
     if (!r.log_path) continue;
-    const crash = kinds.get(r.id) === "crash";
-    try { appendFileSync(r.log_path, `${now()} ${why}; the job is queued to resume after the restart (resume ${r.resumes}${crash ? `; crash resume ${r.crash_resumes} of ${MAX_RESUMES}` : ""})\n`); } catch { /* the log is gone */ }
+    const kind = kinds.get(r.id), crash = kind === "crash";
+    const next = kind === "handover" ? "the job is queued for a newer worker to go on with" : "the job is queued to resume after the restart";
+    try { appendFileSync(r.log_path, `${now()} ${why}; ${next} (resume ${r.resumes}${crash ? `; crash resume ${r.crash_resumes} of ${MAX_RESUMES}` : ""})\n`); } catch { /* the log is gone */ }
   }
   return new Set(resumed.map((r) => r.id));
 }
@@ -132,7 +138,10 @@ export async function resumeJob(db: Db, id: number, why: string, kind: ResumeKin
  * Records the end of a job whose process closed: done on exit 0, cancelled when a cancel was asked, else failed with the
  * reason; either way its lease ends. A job its process parked (src/runner/park.ts) is `waiting`, or `queued` when its wait ended as it parked: nothing to record. With `stopping` (the runner stops) a job that the stop ended resumes (resumeJob): state `queued`. So does a job
  * whose database connection broke (DB_LOST_EXIT), counted as a crash resume (MAX_RESUMES), so a database that stays away
- * ends it failed; its error then counts as AutoCraft's own (INFRA_ERROR), not its items'. With `hold` (the lease the process ran the
+ * ends it failed; its error then counts as AutoCraft's own (INFRA_ERROR), not its items'. A job whose run found saved state
+ * newer than its build (NEWER_STATE_EXIT, src/runner/saved-state.ts) is handed over: back in the queue for a newer worker, counted
+ * as neither a crash nor a failure. A handover the queue refuses (markResumed's limits) ends it failed with NEWER_STATE_FAILED, which
+ * the planner leaves out of its failure counts. With `hold` (the lease the process ran the
  * job under) nothing is recorded once another process holds the job: its lease ran out and it was taken back (a job with no lease,
  * a row from before leases, is recorded).
  */
@@ -150,6 +159,7 @@ export async function endJob(db: Db, id: number, code: number | null, signal: No
   if (stopped && !finished && !row.cancel_requested_at && await resumeJob(db, id, "the runner stopped", "graceful")) return { state: "queued", error: null };
   const lost = !stopped && code === DB_LOST_EXIT;
   if (lost && !row.cancel_requested_at && await resumeJob(db, id, "the job's database connection was lost", "crash")) return { state: "queued", error: null };
+  if (!stopped && code === NEWER_STATE_EXIT && !row.cancel_requested_at && await resumeJob(db, id, "its saved state is newer than this build", "handover")) return { state: "queued", error: null };
   let state: "done" | "failed" | "cancelled";
   let error: string | null = row.error;
   if (row.cancel_requested_at) state = "cancelled";
@@ -157,6 +167,8 @@ export async function endJob(db: Db, id: number, code: number | null, signal: No
   else {
     state = "failed";
     if (stopped) error = RUNNER_STOPPED;
+    // A handover the queue refused (its resume limit, a command-line run, a deadline stop): the saved version is raised already, so the end is final; the error names why, in a text the planner leaves out of its failure counts.
+    else if (code === NEWER_STATE_EXIT) error = NEWER_STATE_FAILED;
     // Past its resume limit: the error says so in a text INFRA_ERROR matches, so it does not count against the job's items.
     else if (lost && !/database connection was lost/i.test(error ?? "")) error = `The database connection was lost${error ? `: ${error}` : "."}`;
     error ??= spawnError ?? (signal ? `The job's process ended on ${signal}.` : `The job's process exited with code ${code}.`);
@@ -231,19 +243,24 @@ async function takeBack(db: Db, rows: HeldRow[], kind: ResumeKind, o: TakeBack &
  * of resuming jobs, of jobs a live holder runs and those open task runs wait on, and every work lease ends but those of jobs a
  * live holder runs. `skip` are jobs this process runs; `stop` ends what is left of the process of each other job before the
  * job is resumed or ended. The stop's mark is removed once no job is left to another holder.
+ * With `scoped` (job workers claim jobs meanwhile, job_host `workers`) the calls, runs and work leases end job by job, only for the
+ * jobs it takes, and of the rest only the agent runs of no job: a sweep of every other job's would also hit a job a worker claimed
+ * after the read of the running jobs.
  */
-export async function recoverJobs(db: Db, o: TakeBack & { skip: (id: number) => boolean }): Promise<number> {
+export async function recoverJobs(db: Db, o: TakeBack & { skip: (id: number) => boolean; scoped?: boolean }): Promise<number> {
   const rows = await loadRunning(db);
   const now = await serverNowIso(db);
   const mine = rows.filter((r) => !o.skip(r.id) && mayRecover(r, now));
   const kept = rows.filter((r) => !mine.includes(r)).map((r) => r.id);
   const kind = await stopBegun(db, Date.now()) ? "graceful" as const : "crash" as const;
-  await takeBack(db, mine, kind, { ...o, why: kind === "graceful" ? "the runner stopped for a restart" : "the runner restarted", who: "an earlier runner", scoped: false });
+  await takeBack(db, mine, kind, { ...o, why: kind === "graceful" ? "the runner stopped for a restart" : "the runner restarted", who: "an earlier runner", scoped: !!o.scoped });
   // Model calls of a runner that is gone no longer hold an account slot.
-  const orphans = await failRunning(db, "The runner stopped during this call.", { exceptJobs: kept });
+  const orphans = await failRunning(db, "The runner stopped during this call.", o.scoped ? { noJob: true } : { exceptJobs: kept });
   if (orphans) o.log(`${orphans} agent runs left running by an earlier runner, marked failed`);
-  await withdrawJobCalls(db, "The runner stopped during this call.", undefined, { keepOpenRuns: true, exceptJobs: kept });
-  await clearLeases(db, kept);
+  if (!o.scoped) {
+    await withdrawJobCalls(db, "The runner stopped during this call.", undefined, { keepOpenRuns: true, exceptJobs: kept });
+    await clearLeases(db, kept);
+  }
   if (rows.every((r) => mine.includes(r) || o.skip(r.id))) await noteStopped(db);
   return mine.length;
 }

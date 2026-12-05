@@ -155,7 +155,7 @@ function queueSaid(close: CloseWait | undefined): Said {
   if (!close) return said(t("Waiting in the merge queue for the next car; ends when a car takes it."), head);
   const what = close.kind === "quiet" ? t("a quiet time after the last approval") : close.kind === "hold" ? t("the oldest PR's hold limit")
     : close.kind === "pace" ? t("the pace between cars") : close.kind === "value" ? t("enough PRs to be worth a car")
-    : close.kind === "repin" ? t("the repin of the car ahead") : t("a running car to finish");
+    : close.kind === "repin" ? t("the repin of the car ahead") : close.kind === "red" ? t("the failed car ahead to be resolved") : t("a running car to finish");
   return close.until
     ? said(t("Waiting in the merge queue for the next car; it waits for {what}, until {until}; ends when a car takes it.", { what, until: when(close.until) }), head)
     : said(t("Waiting in the merge queue for the next car; it waits for {what}; ends when a car takes it.", { what }), head);
@@ -187,12 +187,15 @@ function waitSaid(wait: Wait): Said {
             : said(t("Waiting for CI on {car} ({running} of {total} checks running); ends when the checks settle.", { car: carName(d), running: d.running, total: d.total }), t("Waiting for CI on {car}", { car: carName(d) }))
           : d.build
             ? said(t("Waiting for AutoCraft's build and test of {head} (the repo has no CI); ends when it finishes or the head changes.", { head }), t("Waiting for AutoCraft's build and test of {head}", { head }))
-            : d.total === 0 && d.restart
+            : d.stuck?.length
+              ? said(t("Waiting for CI on {head}: {checks} stayed pending past the settle bound, so AutoCraft restarts the head's workflow runs; ends when they report or the head changes.", { head, checks: d.stuck.join(", ") }), t("Waiting for CI on {head}: {checks} stayed pending", { head, checks: plain(d.stuck.join(", ")) }))
+            : (d.total === 0 || d.reportBy) && d.restart
               ? said(t("Waiting for CI on {head} to report after AutoCraft restarted its runs; ends when a check reports or the head changes.", { head }), t("Waiting for CI on {head} to report after AutoCraft restarted its runs", { head }))
-              : d.total === 0
+              : d.total === 0 || d.reportBy
                 ? said(t("Waiting for CI on {head} to report; ends when the checks settle or the head changes.", { head }), t("Waiting for CI on {head} to report", { head }))
                 : said(t("Waiting for CI on {head} ({running} of {total} checks running); ends when the checks settle or the head changes.", { head, running: d.running, total: d.total }), t("Waiting for CI on {head}", { head }));
-      return d.reruns ? said(`${subject.line} ${t("Rerun {n}.", { n: d.reruns })}`, subject.head) : subject;
+      const settles = d.settleBy && !d.reportBy && !d.stuck?.length ? said(`${subject.line} ${t("At {until} AutoCraft goes on with the checks it has.", { until: when(d.settleBy) })}`, subject.head) : subject;
+      return d.reruns ? said(`${settles.line} ${t("Rerun {n}.", { n: d.reruns })}`, settles.head) : settles;
     }
     case "runner": {
       const d = wait.detail;
@@ -394,8 +397,10 @@ function cannotWhy(rule: string | null): string {
     case "base-not-default": return t("The PR's base is not the default branch");
     case "cannot-push": case "fork-workflows": return t("AutoCraft cannot push to the PR's branch");
     case "ci-silent": return t("No check ran at this head");
+    case "ci-stuck": return t("A check at this head stays pending");
     case "ci-unrun": return t("AutoCraft CI could not run at this head");
     case "diff-unread": return t("The diff at this head could not be read");
+    case "infra-repeats": return t("Its runs at this head keep ending on infrastructure failures");
     case "package-sources": return t("The repository's packages come from sources AutoCraft does not fetch from");
     default: return t("Only a person can do the next step");
   }

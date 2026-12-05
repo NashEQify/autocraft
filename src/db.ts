@@ -202,6 +202,8 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["merge_batches", "fix_task", "INTEGER"],
   // The car CI fixes a car was built with (JSON [car_fixes.id]).
   ["merge_batches", "car_fixes", "TEXT"],
+  // A red car's PRs moved to the top of the train while its failure is diagnosed (src/merge/train/failure.ts moveRed).
+  ["merge_batches", "moved", "INTEGER NOT NULL DEFAULT 0"],
   ["merge_repo_state", "main_sha", "TEXT"],
   ["merge_repo_state", "main_by", "TEXT"],
   ["merge_repo_state", "main_at", "TEXT"],
@@ -395,6 +397,8 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["task_runs", "first_call_id", "TEXT"],
   // JSON PassRecord: a try's passes plan and each pass's latest call (src/task/session.ts), so a resumed try or a continuation rebuilds the plan and adopts the calls.
   ["task_runs", "pass_record", "TEXT"],
+  // JSON ReviewSteer: how a review run kept through someone else's push was steered to the new head (src/task/review/steer.ts).
+  ["task_runs", "steer_record", "TEXT"],
   // When a Task Runner's harness login renews, while its claims name less room on that login than a longer call needs; null after a claim with room.
   ["remote_helpers", "login_renews_at", "INTEGER"],
   // The login whose conversation message the reply that wrote the choices answered.
@@ -691,6 +695,28 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["workspaces", "sched_score", "REAL"],
   // whether the latest lease could be steered (Claim.steer of a protocol 6 claude claim, on a call with stream-json output; lease ends leave it as it was, so read it only while state is leased): its heartbeats carry steer messages (remote_steers).
   ["remote_calls", "steer", "INTEGER NOT NULL DEFAULT 0"],
+  // Why a merge train car of one rides alone (src/merge/train/risk.ts aloneText): its PR was flagged risky when it was packed; null: not so.
+  ["merge_batches", "alone", "TEXT"],
+  // The workspace pool size the launcher last derived from cluster capacity (src/build/workspace-launch.ts); NULL: workspaceSlots.
+  ["build_envs", "reported_workspace_slots", "INTEGER"],
+  // When a read of the PR's checks last showed CI starting at the stored head (src/github/pr-checks.ts ciStartedIn): the head
+  // changed, a check turned pending or started to run, the set of checks changed, or waiting runs were approved. NULL: no read
+  // showed it since the column was added. The settle bound of the item's CI wait counts from it (CiFacts.held).
+  ["pr_checks", "ci_started_at", "TEXT"],
+  // The default-branch head an update run pinned, which later executions of the open run merge again while the branch holds it (src/task/kinds/update.ts).
+  ["task_runs", "merged_default", "TEXT"],
+  // The saved-state version (src/runner/saved-state.ts) of the build that last parked the job or handed it over because its saved
+  // state was newer than that build: a build older than it does not claim the job. NULL: written before versioning.
+  ["jobs", "saved_version", "INTEGER"],
+  // The saved-state version a journal stage's data and result were written in (src/data/task/stages.ts).
+  ["task_run_stages", "version", "INTEGER NOT NULL DEFAULT 1"],
+  // A job the runner dispatched to the job workers (src/data/jobs/queue.ts dispatchJobs, under job_host `workers`): when it became
+  // claimable (its dispatch, or the wake or resume that queued it again), and its place in the runner's start order, which the
+  // workers claim by. NULL: not dispatched; a job worker claims only dispatched jobs.
+  ["jobs", "dispatched_at", "TEXT"],
+  ["jobs", "dispatch_rank", "INTEGER"],
+  // Since when a job worker's event-loop delay or memory has been at or over its limit (src/jobworker/main.ts); NULL: under both.
+  ["job_workers", "over_since", "TEXT"],
 ];
 
 const STATE_INDEXES = [
@@ -722,6 +748,8 @@ const STATE_INDEXES = [
   "CREATE UNIQUE INDEX IF NOT EXISTS main.build_tasks_input_open ON build_tasks(input_key) WHERE input_key IS NOT NULL AND state IN ('queued', 'claimed', 'running')",
   // The running jobs whose lease ran out (src/data/jobs/leases.ts expiredHolds).
   "CREATE INDEX IF NOT EXISTS main.jobs_held_until ON jobs(held_until) WHERE state = 'running'",
+  // The dispatched jobs no worker has claimed yet, in the order the workers claim them (src/data/jobs/queue.ts claimReady).
+  "CREATE INDEX IF NOT EXISTS main.jobs_dispatched ON jobs(dispatch_rank, id) WHERE state = 'queued' AND dispatched_at IS NOT NULL",
   // The tasks finished in the last day (the Overview count): the finished ones are a small part of the table.
   "CREATE INDEX IF NOT EXISTS main.tasks_done_ended ON tasks(ended_at) WHERE state = 'done'",
 ];

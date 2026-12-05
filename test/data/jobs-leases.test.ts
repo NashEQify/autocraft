@@ -1,6 +1,6 @@
 import { mock, test } from "node:test";
 import assert from "node:assert/strict";
-import { claimJob, claimReady, clearLeases, expiredHolds, loadHeldLeaseKeys, loadJobs, markResumed, releaseJobHold, markEnded, parkJob, releaseLeases, renewJobHolds, serverNowIso, takeLeases, takenFrom, type ClaimRules, type ReadyJob } from "../../src/data/jobs/index.ts";
+import { claimJob, claimReady, clearLeases, dispatchJobs, expiredHolds, loadHeldLeaseKeys, loadJobs, markResumed, releaseJobHold, markEnded, parkJob, releaseLeases, renewJobHolds, serverNowIso, takeLeases, takenFrom, type ClaimRules, type ReadyJob } from "../../src/data/jobs/index.ts";
 import { queryDb } from "../../src/db/query-db.ts";
 import { expectFlat } from "../helpers/query-count.ts";
 import { both, flat, seedJobs } from "./jobs-fixture.ts";
@@ -133,11 +133,27 @@ both("job leases are written and judged on the server's clock: a process whose c
   return null;
 });
 
+both("dispatchJobs wakes the workers for a newly dispatched job, not for a new rank alone", async (db) => {
+  const ids = await seedJobs(db, [{ step: "review", repo: "app" }]);
+  const notify = mock.method(db, "notify");
+  try {
+    await dispatchJobs(db, [{ id: ids[0]!, rank: 1 }]);
+    const woken = notify.mock.callCount();
+    assert.ok(woken > 0, "a dispatch wakes");
+    assert.equal(await dispatchJobs(db, [{ id: ids[0]!, rank: 2 }]), 1);
+    assert.equal(notify.mock.callCount(), woken, "a new rank alone does not");
+  } finally {
+    notify.mock.restore();
+  }
+  return null;
+});
+
 both("claimReady: two holders claim disjoint jobs, at once too, and a job whose work another claim took stays queued", async (db) => {
   const ids = await seedJobs(db, [
     { step: "review", repo: "app" }, { step: "review", repo: "app" }, { step: "review", repo: "lib" }, { step: "review", repo: "web" }, { step: "sync", repo: null }, { step: "review", repo: "doc" },
   ]);
   const rules = (j: ReadyJob): ClaimRules | null => ({ step: j.step, repo: j.repo, number: null, cap: null, mutexSteps: [], logPath: `/tmp/job-${j.id}.log` });
+  await dispatchJobs(db, ids.map((id, i) => ({ id, rank: i + 1 })));
   const [a, b] = await Promise.all([claimReady(db, { holder: "pod-a:1", limit: 3, rules }), claimReady(db, { holder: "pod-b:1", limit: 3, rules })]);
   const claimed = [...a, ...b].map((j) => j.id);
   assert.equal(new Set(claimed).size, claimed.length, "no job is claimed twice");
@@ -160,6 +176,7 @@ both("claimReady reads past full pages of blocked or unclaimable queued rows", a
     { step: "review", repo: "lib" }, { step: "review", repo: "web" },
   ]);
   const lib = ids.length - 2, web = ids.length - 1;
+  await dispatchJobs(db, ids.map((id, i) => ({ id, rank: i + 1 })));
   const rules = (j: ReadyJob): ClaimRules | null => (j.step === "other" ? null : { step: j.step, repo: j.repo, number: null, cap: null, mutexSteps: [], logPath: `/tmp/job-${j.id}.log` });
   const at = (jobs: { id: number }[]): number[] => jobs.map((j) => ids.indexOf(j.id));
   const first = at(await claimReady(db, { holder: "pod-a:1", limit: 1, rules }));
@@ -169,4 +186,22 @@ both("claimReady reads past full pages of blocked or unclaimable queued rows", a
   const second = at(await claimReady(db, { holder: "pod-a:1", limit: 1, rules }));
   assert.deepEqual(second, [web]);
   return [first, second];
+});
+
+both("claimReady claims only dispatched jobs, in their dispatch order; a claimed job keeps its dispatch, and a resume queues it claimable again", async (db) => {
+  const ids = await seedJobs(db, ["a", "b", "c", "d"].map((repo) => ({ step: "review", repo })));
+  const rules = (j: ReadyJob): ClaimRules | null => ({ step: j.step, repo: j.repo, number: null, cap: null, mutexSteps: [], logPath: `/tmp/job-${j.id}.log` });
+  assert.deepEqual(await claimReady(db, { holder: "pod-a:1", limit: 4, rules }), [], "nothing is claimed before the runner dispatches");
+  // The runner dispatches the last two, the later one first, and leaves the first two queued.
+  assert.equal(await dispatchJobs(db, [{ id: ids[3]!, rank: 1 }, { id: ids[2]!, rank: 2 }]), 2);
+  const first = await claimReady(db, { holder: "pod-a:1", limit: 1, rules });
+  assert.deepEqual(first.map((j) => j.id), [ids[3]], "the dispatch order, not the id order");
+  assert.deepEqual((await claimReady(db, { holder: "pod-a:1", limit: 4, rules })).map((j) => j.id), [ids[2]], "an undispatched job is never claimed");
+  const rows = await loadJobs(db, ids);
+  assert.deepEqual(ids.map((id) => rows.get(id)!.state), ["queued", "queued", "running", "running"]);
+  assert.equal(rows.get(ids[0]!)!.dispatched_at, null);
+  assert.notEqual(rows.get(ids[3]!)!.dispatched_at, null, "a claimed job keeps its dispatch");
+  assert.equal((await markResumed(db, [{ id: ids[3]!, kind: "crash" }]))[0]!.dispatched_at !== null, true);
+  assert.deepEqual((await claimReady(db, { holder: "pod-b:1", limit: 4, rules })).map((j) => j.id), [ids[3]], "a resumed dispatched job is claimed with no new dispatch");
+  return null;
 });

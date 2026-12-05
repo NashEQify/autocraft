@@ -26,6 +26,7 @@ import { withdrawCall } from "../remote/calls.ts";
 import { takeReplies } from "../data/runners/index.ts";
 import { earlierCallOf, HarnessFault } from "../task/session.ts";
 import { ParkedError, parkAlso, wakeKey } from "./park.ts";
+import { NewerStateError } from "./saved-state.ts";
 import { codeVersion, loadCoreHealth, released, releaseFaults, storeLayerHealth } from "./core-health.ts";
 import { emitAutoEligible } from "../item/auto-rule.ts";
 import { probedLayers, probeLayers } from "../effects/infra.ts";
@@ -35,7 +36,7 @@ import { dueEffects, insertEffects } from "../data/effects/index.ts";
 import { endedRunsOfRunningTasks, endRun, insertRun, liveRuns, loadTask, moveTask, pruneStages, takeOverRun } from "../data/task/index.ts";
 import { freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { activeBatchRepos } from "../data/merge/index.ts";
-import { loadLaneState, loadLiveJobs, loadSweepCursor, saveLaneState, saveSweepCursor, saveSweepMark } from "../data/jobs/index.ts";
+import { loadLaneState, loadLiveJobs, loadSweepCursor, loadSweepMark, saveLaneState, saveSweepCursor, saveSweepMark } from "../data/jobs/index.ts";
 import { MESSAGE_PREFIX, READ_STEP } from "../commands/request.ts";
 import { keepAhead, loadRouteView, primeAhead, queuedCands, routeRunnable } from "./core-route.ts";
 import { Client, type Querier } from "../mirror.ts";
@@ -68,7 +69,7 @@ export type StepOptions = {
   log?: (line: string) => void;
   /**
    * True once the job used its slice of its deadline (src/runner/steps.ts StepContext.timeUp): the effects step then starts no
-   * further write or merge pass and leaves them to the next job.
+   * further write or merge pass and leaves them to the next job, and the sweep step re-runs no further item.
    */
   timeUp?: () => Promise<boolean>;
 };
@@ -128,8 +129,9 @@ async function healthFlips(db: Db, now: string, deps?: Partial<CoreDeps>): Promi
   // A flip to failing re-checks the layer's waits; so does every pass, also one that changes nothing stored: a task past its
   // infra retries waits for a pass after its last failure (next.ts queuedHold).
   const sent = new Map<InfraLayer, boolean>([...flips.filter((x) => !x.healthy).map((x) => [x.layer, false] as const), ...[...found].filter(([, ok]) => ok)]);
+  const recovered = new Set(flips.filter((x) => x.healthy).map((x) => x.layer));
   for (const [layer, healthy] of sent) {
-    await emit(db, { kind: "health-changed", layer, healthy, at: now, keys: [{ kind: "infra", ref: layer }] });
+    await emit(db, { kind: "health-changed", layer, healthy, ...(recovered.has(layer) && { recovered: true as const }), at: now, keys: [{ kind: "infra", ref: layer }] });
     n++;
   }
   return n;
@@ -251,7 +253,9 @@ async function claimable(db: Db, now: string, only?: number): Promise<{ task: Ta
  * (the job that ran it ended): it ends as infra on the runner layer, and the retry rule backs it off.
  *
  * With `o.taskId` (a task job) only that task: claimed when it may be; its harness run run; or its open run ended as lost
- * when a job before this one left it (a runner-claimed run, or a harness run when this job resumed: `o.job.resumes > 0`).
+ * when a job before this one left it. A harness run goes on in any job, a resumed one too (a park on the gate's build task, or a
+ * restart): it makes its merge again from the task's starting head, its gate finds the build task it waited for
+ * (src/task/build-check.ts gateTaskOnce), and the push's head lease refuses a second push of a branch an earlier execution moved.
  * A task's jobs never overlap (src/runner/core-schedule.ts), so the Task Runner run a job finds open was begun by a job whose
  * process is gone: this job itself before the runner restarted, or an earlier job of the task that ended. It goes on from its
  * last model call (src/task/session.ts cutOff) instead of being lost: always in a resumed job, and in any other job when that
@@ -281,7 +285,7 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
     const task = await loadTask(db, run.taskId);
     if (!task) continue;
     const resumed = o.taskId !== undefined && (o.job?.resumes ?? 0) > 0;
-    const harness = run.runner === null && HARNESS_KINDS.includes(task.kind) && (o.job?.resumes ?? 0) === 0;
+    const harness = run.runner === null && HARNESS_KINDS.includes(task.kind);
     const goesOn = run.runner !== null && !HARNESS_KINDS.includes(task.kind) && task.state === "running" && (resumed
       || (run.callId !== null && await (deps?.session?.earlierCall ?? earlierCallOf)(db, run.callId) === "open" && await takeOverRun(db, run.id, RUN_TAKEOVERS_MAX)));
     if ((harness || goesOn) && task.state === "running") work.push({ task, run });
@@ -301,15 +305,19 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
   }
 
   // A run that parked (src/runner/park.ts) stays open: the job parks once every run here settled, and goes on from it when woken.
-  let parked: ParkedError | null = null;
+  // A run whose saved state is newer than this build (NewerStateError) stays open too, and the job is handed over to a newer
+  // worker: that wins over a park, since the resumed job parks again on its own wait.
+  let parked: ParkedError | null = null, newer: NewerStateError | null = null;
   await Promise.all(work.map(async ({ task, run }) => {
     try {
       await execute(db, task, run, deps, clock, log);
     } catch (e) {
       if (e instanceof ParkedError) parked ??= e;
+      else if (e instanceof NewerStateError) newer ??= e;
       else log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: ${e instanceof Error ? e.message : String(e)}`);
     }
   }));
+  if (newer) throw newer;
   if (parked) throw parked;
   return { did: work.length + lost };
 }
@@ -350,7 +358,7 @@ async function execute(db: Db, task: Task, run: TaskRun, deps: Partial<CoreDeps>
     const kind = deps?.kinds?.[task.kind] ?? KINDS[task.kind];
     end = kind.run ? await kind.run(db, task, run, { session, gate: g }) : await runTask(db, task, run, kind, session);
   } catch (e) {
-    if (e instanceof ParkedError) throw e;
+    if (e instanceof ParkedError || e instanceof NewerStateError) throw e;
     // runTask ends every failure itself, except a stop of its job (StoppedError), AutoCraft's own fault (HarnessFault) and a
     // fault before it ran. An own fault (FaultEnd) holds `harness` on health, and the task waits for a deploy of new code
     // (src/runner/core-health.ts releaseFaults), with no backoff and no try.
@@ -431,8 +439,8 @@ export async function taskWork(db: Db, now: string): Promise<Task[]> {
 
 /**
  * Sends due effects (src/effects/outbox.ts) through `send`, reads the CI of PRs with a goal that is due (src/item/ci-poll.ts)
- * through `querier`, then runs a merge pass for each repo whose queue a `request-merge` woke, or that has a queue or an active
- * batch (whose CI may have moved), through `merge`. What the merge mechanics did comes back as item events and batch
+ * through `querier`, then runs a merge pass for each repo whose queue a `request-merge` or `leave-merge` woke, or that has a queue
+ * or an active batch (whose CI may have moved), through `merge`. What the merge mechanics did comes back as item events and batch
  * re-checks. A repo whose CI read or merge pass fails is logged and listed on health until that pass succeeds there
  * (src/runner/core-pass-faults.ts); the other repos and the status comments go on. Once `o.timeUp` is true no further write is
  * sent, and each merge-pass worker starts no repo after its first (so up to MERGE_PASSES_AT_ONCE passes may still start):
@@ -449,10 +457,11 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
   // The items an effect or a merge pass touched: their status comments are brought up to date after the pass.
   const touched = new Map<string, ItemKey>();
   const touch = (item: ItemKey) => { if (item.number !== 0) touched.set(itemId(item), item); };
-  // A request-merge only wakes the repo's pass; its outcome never reports a refusal (design 3.6).
+  // A request-merge or a leave-merge only wakes the repo's pass, which takes a PR that left the queue out of its car; its outcome
+  // never reports a refusal (design 3.6).
   const wrapped: EffectSender = async (d, row, batch) => {
     if (row.effect.kind !== "status-comment" && row.effect.kind !== "merge-check") touch(row.effect.item);
-    if (row.effect.kind !== "request-merge") return await send(d, row, batch);
+    if (row.effect.kind !== "request-merge" && row.effect.kind !== "leave-merge") return await send(d, row, batch);
     woken.add(row.effect.item.repo);
     return { ok: true, result: null };
   };
@@ -593,20 +602,28 @@ export async function effectsWork(db: Db, now: string, check: { queues: boolean;
 
 /**
  * The 10-minute sweep (src/item/sweep.ts): a state it changes is a missed event, logged with its wait kind and stored with its
- * broken invariants for the `core` health check.
+ * broken invariants for the `core` health check. Its re-runs stop at the job's time slice (`o.timeUp`) and the next sweep goes
+ * on after the last item re-run (the mark's `resumeAfter`); the mark and the passes after the re-runs run either way.
  */
 export async function sweepStep(db: Db, now: string, _deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
   if (!(await coreOn(db))) return OFF;
+  const prev = await loadSweepMark(db);
   // A deploy restarts the runner, and a sweep takes minutes: a resumed sweep job goes on after the last item its earlier run saved.
   const job = o.job;
   const from = job && job.resumes > 0 ? sweepCursorOf(await loadSweepCursor(db, job.id)) : null;
-  const r = await sweep(db, now, undefined, job ? { from, save: (c) => saveSweepCursor(db, job.id, JSON.stringify(c)) } : {});
+  const r = await sweep(db, now, undefined, {
+    timeUp: o.timeUp, after: prev?.resumeAfter ?? null,
+    ...job ? { from, save: (c: SweepCursor) => saveSweepCursor(db, job.id, JSON.stringify(c)) } : {},
+  });
   await saveSweepMark(db, {
     at: now, checked: r.checked,
     corrected: r.corrected.map((c) => ({ ref: itemId(c.item), waitKind: c.waitKind })),
     violations: r.violations.map((v) => ({ ref: itemId(v.item), invariant: v.invariant, detail: v.detail })),
+    resumeAfter: r.resumeAfter,
   });
   const log = o.log ?? (() => {});
+  const left = r.resumeAfter ? `stopped after ${itemId(r.resumeAfter)} at its time slice; the rest go in the next sweep` : null;
+  if (left) log(`sweep: ${left}`);
   // The automatic rule's new work: idle PRs that meet it now (a verdict, an opt-in, a switch or a tier changed since).
   const eligible = await emitAutoEligible(db, now).catch((e) => (log(`automatic rule: ${e instanceof Error ? e.message : String(e)}`), 0));
   // Status comments whose state line changed without a row change (CI counts, a runner's state): open started items, and rows
@@ -622,7 +639,7 @@ export async function sweepStep(db: Db, now: string, _deps?: Partial<CoreDeps>, 
   await pruneStages(db, now).catch((e) => log(`task run stages: ${e instanceof Error ? e.message : String(e)}`));
   for (const c of r.corrected) log(`sweep: ${itemId(c.item)} changed (a missed event${c.waitKind ? `, wait ${c.waitKind}` : ""})`);
   for (const v of r.violations) log(`sweep: ${itemId(v.item)} ${v.invariant}: ${v.detail}`);
-  return { did: r.corrected.length + eligible, note: `${r.checked} items checked, ${r.corrected.length} corrected, ${r.violations.length} invariant faults, ${eligible} taken up by the automatic rule, ${notices} overdue notices, ${sessions} item sessions ended, ${lost} lost readings answered` };
+  return { did: r.corrected.length + eligible, note: `${r.checked} items checked${left ? ` (${left})` : ""}, ${r.corrected.length} corrected, ${r.violations.length} invariant faults, ${eligible} taken up by the automatic rule, ${notices} overdue notices, ${sessions} item sessions ended, ${lost} lost readings answered` };
 }
 
 /** A stored sweep cursor, or null when it is unreadable. */
@@ -630,7 +647,8 @@ function sweepCursorOf(value: string | null): SweepCursor | null {
   if (!value) return null;
   try {
     const c = JSON.parse(value) as SweepCursor;
-    return typeof c.after?.repo === "string" && typeof c.after.number === "number" && typeof c.checked === "number" && Array.isArray(c.corrected) ? c : null;
+    const startOk = c.start === null || (typeof c.start?.repo === "string" && typeof c.start.number === "number");
+    return typeof c.after?.repo === "string" && typeof c.after.number === "number" && startOk && typeof c.checked === "number" && Array.isArray(c.corrected) ? c : null;
   } catch { return null; }
 }
 
