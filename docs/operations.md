@@ -404,6 +404,7 @@ The move (`autocraft migrate`, also run at the first start of 1.3.0, before the 
 | `repos resume-breaker merge:<repo>\|outside-surge` | `resume_breaker` | Resumes a tripped breaker. |
 | `stats` | `stats` | Items per state and repo, the tasks running now, and the last 7 days of tasks. |
 | `overview` | `overview` | AutoCraft health: capacity, flow of work, throughput, merge trains, queues and service. |
+| `monitor [--repo R] [--since T]` | `monitor` | What is wrong right now and where: the current problems ranked by impact (items blocked × time), each with its rule, evidence and dashboard links, first and last seen and count, the problems it causes folded under it; each repo's train line; capacity for operators and maintainers. `--since` is an ISO time or a duration (`90m`, `6h`, `2d`). |
 | `jobs [--state S] [--step S] [--limit N] [--cursor C]`, `jobs cancel <id>` | `list_jobs`, `cancel_job` | Pipeline jobs as on the Pipeline page; cancel one. |
 | `tasks [--repo R] [--state S] [--limit N] [--cursor C]`, `tasks cancel <task-id>\|<item>` | `list_tasks`, `cancel_task` | Build tasks as on the Tasks page; cancel one, or an item's queued and running ones. |
 | `tokens`, `tokens revoke <id>` | `list_tokens`, `revoke_token` | Your MCP Connector tokens: list, revoke. |

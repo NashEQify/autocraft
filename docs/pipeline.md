@@ -484,6 +484,17 @@ Once an hour the `eval` step looks for stalls, loops, repeated failures, slow st
 | `pod-start-slow` | A build or workspace pod is scheduled or ready more than 3 minutes after its task was claimed. | `pod-start:build:<step>`, `pod-start:workspace:<kind>` |
 | `task-start-gap` | An item task's first model call starts more than 2 minutes after its workspace was ready. | `task-start-gap:<kind>` |
 | `task-waits-free-runner` | An item task waits 5 minutes or more for a Task Runner while a runner that may take it reports free slots. | `runner-wait:<why>` |
+| `stalled-item` | An open item stays in one wait (a Task Runner, a pod, GitHub, infrastructure, an ended backoff) or working with no live task, unchanged past its wait kind's bound; waits on people, CI and other items are left out. | `stalled:item:<wait kind>` |
+| `stalled-task` | An item task's run stays claimed past the 24-hour p95 run time of its kind (at least 90 minutes). | `stalled:task:<kind>` |
+| `stalled-job` | A pipeline job stays running past the 24-hour p95 run time of its step (at least 2 hours). | `stalled:job:<step>` |
+| `stalled-call` | A model call stays leased past its time limit and the 24-hour p95 run time of its prompt (at least 30 minutes). | `stalled:call:<prompt>` |
+| `car-stalled` | An open merge train car with nothing running on it or below it: its first failure is older than twice the repo's car CI p95 (at least 30 minutes) with no CI run, build or fix started after it, or it has not changed for twice that p95 (at least 45 minutes). | `car-stalled:<repo>` |
+| `rate-drop` | Model calls of one step and harness, item tasks of one kind or jobs of one step finish far fewer per hour than their 24-hour rate while they fail, or succeed far less often, over the last 15 or 60 minutes. | `rate-drop:call:<step>:<harness>`, `rate-drop:task:<kind>`, `rate-drop:job:<step>` |
+| `repeated-asks` | Questions of one kind with the same cause (the error of the task that asked) are asked 3 or more times on 2 or more items in 24 hours. | `asks:<kind>:<hash>` |
+| `stale-ci-wait` | A PR waits on CI at a head whose stored checks are complete or that conflicts, read 10 minutes or more after the item last changed; or waits on CI longer than three times the repo's car CI p95 (at least 2 hours) with no check running. | `ci-wait:<repo>` |
+| `question-flip-flop` | One item is asked 3 or more questions of one kind in 6 hours, or two questions of one kind withdrawn within 30 minutes of being asked. | `asks-flip:<kind>` |
+| `infra-retries` | A live task has 6 or more infrastructure failures at its head, or 3 or more task runs end on one infrastructure layer in an hour while other runs end normally. | `infra:<layer>` |
+| `merge-drought` | A repo's approved PRs wait in its merge queue longer than twice its landed cars' 7-day p95 (at least 2 hours) and no car has landed since the oldest of them was queued. | `drought:<repo>` |
 <!-- stages:end eval-detectors -->
 
 - **What they read.** Jobs (the item core's `item`, `effects`, `sweep` and `task` jobs and the autopilot's), queued model calls and the Task Runners' reports, audit rows, health checks, merged pull requests with their Claude runs, the item core's task runs (`task_runs` with their tasks, and each run's first model call), build tasks of the last 7 days with each step's reported time, and the pod phase times below.

@@ -66,7 +66,7 @@ test("commands send their tool with their arguments", async () => {
   try {
     const file = join(mkdtempSync(join(tmpdir(), "ac-prompt-")), "review.txt");
     writeFileSync(file, "Look closer.\n⟦locked:output⟧{}⟦/locked⟧");
-    for (const args of [["queue", "--repo", "photocraft"], ["repos"], ["prompts", "edit", "review.opus", "--file", file, "--note", "stricter"], ["do", "photocraft#1", "yes", "--asked", "12"], ["do", "photocraft#1", "yes", "--dry-run"], ["skill", "photocraft#12"], ["repos", "optional-check", "photocraft", "Lint", "off"], ["skill", "photocraft#12", "fix-up", "--parts", "1,3", "--merge", "--instructions", "merge main first"],
+    for (const args of [["queue", "--repo", "photocraft"], ["monitor", "--repo", "photocraft", "--since", "2h"], ["repos"], ["prompts", "edit", "review.opus", "--file", file, "--note", "stricter"], ["do", "photocraft#1", "yes", "--asked", "12"], ["do", "photocraft#1", "yes", "--dry-run"], ["skill", "photocraft#12"], ["repos", "optional-check", "photocraft", "Lint", "off"], ["skill", "photocraft#12", "fix-up", "--parts", "1,3", "--merge", "--instructions", "merge main first"],
       ["workspace", "build", "7", "cargo build -p a,b", "cargo test", "--files", "shots/*.png"]]) {
       const r = await cli(url, args);
       assert.equal(r.code, 0, `${args.join(" ")}: ${r.err}`);
@@ -74,6 +74,7 @@ test("commands send their tool with their arguments", async () => {
     rmSync(file);
     assert.deepEqual(calls, [
       { name: "list_merge_queue", arguments: { repo: "photocraft" } },
+      { name: "monitor", arguments: { repo: "photocraft", since: "2h" } },
       { name: "list_repos", arguments: {} },
       { name: "edit_prompt", arguments: { id: "review.opus", body: "Look closer.\n⟦locked:output⟧{}⟦/locked⟧", note: "stricter" } },
       { name: "command", arguments: { asked: "12", item: "photocraft#1", text: "yes" } },
@@ -87,7 +88,7 @@ test("commands send their tool with their arguments", async () => {
     // A tool the credential lacks gets one line.
     tools = [...TOOLS];
     assert.equal((await cli(url, ["queue", "nope"])).code, 2);
-    assert.equal(calls.length, 9);
+    assert.equal(calls.length, 10);
     // A missing argument says what is missing, the usage, and the way back.
     tools = [...WORKFLOW_READ_TOOLS];
     const m = await cli(url, ["item"]);
@@ -103,7 +104,7 @@ test("commands send their tool with their arguments", async () => {
     const bad = await cli(url, ["skill", "photocraft#12", "deploy"]);
     assert.equal(bad.code, 2);
     assert.match(bad.err, /`autocraft skill <item>` lists the skills/);
-    assert.equal(calls.length, 9);
+    assert.equal(calls.length, 10);
   } finally { server.close(); }
 });
 

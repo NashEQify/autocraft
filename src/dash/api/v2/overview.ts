@@ -43,7 +43,7 @@ function slotsOf(runners: OverviewFacts["runners"], runs: OverviewFacts["runs"],
   };
 }
 
-function capacity(f: OverviewFacts, staff: boolean): OverviewResponse["capacity"] {
+export function capacity(f: OverviewFacts, staff: boolean): OverviewResponse["capacity"] {
   const waiting = { ...count(f.calls.n, "/agents"), oldest: f.calls.oldestMs === null ? null : new Date(f.calls.oldestMs).toISOString() };
   if (!staff) return { runners: null, slots: null, families: null, waiting };
   const harnesses = [...new Set([...f.runners.map((r) => r.harness), ...f.runs.map((r) => r.harness)].filter((h): h is string => !!h))].sort();
@@ -166,7 +166,7 @@ function queues(f: OverviewFacts, r: Reader, repos: readonly string[]): Overview
   };
 }
 
-function service(f: OverviewFacts): NonNullable<OverviewResponse["service"]> {
+export function service(f: OverviewFacts): NonNullable<OverviewResponse["service"]> {
   const scale = scaleOf(f.marks?.scale);
   const builds = f.envs.filter((e) => e.enabled);
   const kube = builds.filter((e) => e.kind === "kubernetes").map((e) => envSettings(e)).filter((s) => !s.warmWriter);

@@ -63,6 +63,8 @@ import { ITEMS_MAX } from "../api/v2/request.ts";
 import * as v2Github from "../api/v2/github.ts";
 import * as v2Home from "../api/v2/home.ts";
 import * as v2Overview from "../api/v2/overview.ts";
+import * as v2Monitor from "../api/v2/monitor.ts";
+import { monitorLines } from "../../eval/monitor.ts";
 import * as v2Stats from "../api/v2/stats.ts";
 import * as tokenApi from "../api/mcp.ts";
 import * as pipelineApi from "../api/pipeline.ts";
@@ -108,7 +110,7 @@ export type ToolResult = { text: string; isError?: boolean; images?: readonly To
 const INSTRUCTIONS = `AutoCraft's MCP Connector. AutoCraft carries GitHub issues and pull requests of the tracked repos through review, fix-ups, implementation and merge. A maintainer starts or approves work with a command in plain words, the same on GitHub, Discord, the dashboard and here. You act as the signed-in dashboard user who made this token, with their role and permissions. An item is an issue or pull request, written repo#number. For builds and tests, prefer the workspace tools (workspace_open, workspace_build, ...) over building locally, when your user has the workspaces permission.
 
 The loop:
-1. Find work: my_items lists your user's items and the ones waiting for an answer, search_items lists issues and PRs as the Items page does (by view, state, step, label, author, since or words in the title); list_repos gives an overview, stats the counts and the work of the last days, overview whether AutoCraft is healthy or stuck, list_merge_queue shows the merge queue.
+1. Find work: my_items lists your user's items and the ones waiting for an answer, search_items lists issues and PRs as the Items page does (by view, state, step, label, author, since or words in the title); list_repos gives an overview, stats the counts and the work of the last days, overview whether AutoCraft is healthy or stuck, monitor what is wrong right now and where, list_merge_queue shows the merge queue.
 2. Read one: get_item gives an item's state, the open recommendation, who it asks and how to answer it; item_history gives its whole history, or with github its GitHub conversation; read_item gives it as GitHub shows it (body, comments, CI), with refresh or max_age_minutes read from GitHub again first.
 3. Act: command sends your user's own words to the item ("review and merge", or "yes" to accept the open recommendation). A command runs only on an unambiguous instruction; an unclear text runs nothing and the reply says what was understood. Pass asked with the question id get_item showed when you answer a question. Send a command only when your user asked for it.
 4. Follow up: call get_item again to see what the command started.
@@ -261,6 +263,18 @@ export const TOOLS = [
     name: "overview",
     description: "Whether AutoCraft is healthy or stuck, as on the dashboard's Overview page, over the repositories you can see: capacity (connected Task Runners, call slots in total, in use now and on average over the last hour and day, per model family, staff only; model calls waiting for a slot and the oldest wait), the flow of work (items working, waiting by wait kind, needing an answer and held, the oldest of each and how many did not move for 2 hours), the last 24 hours' throughput (PRs merged by AutoCraft and by others per hour and repo, approval-to-merge p50 and p90 in minutes, reviews, fix-ups and implementations finished), each merge train (PRs queued, cars in CI and minutes left, cars rebuilt by reason, car CI jobs waiting for a runner over 10 minutes), AutoCraft's queues (tasks, jobs against the job ceiling, pending GitHub writes, the write budget per owner (staff only), failed jobs of the last hour by step, tripped breakers) and, for staff, the service (runner copies, database connections, writer-lock wait, build and workspace pods, when the runner started). Each count comes with the dashboard link of the list behind it.",
     inputSchema: { type: "object", additionalProperties: false, properties: {} },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "monitor",
+    description: "What is wrong right now and where, across the repositories you can see, from the same detectors as the hourly self-evaluation (no model call): each current problem ranked by impact (the items it blocks times how long), with its rule, the items blocked, first seen, last seen, how many pieces of evidence and the newest with their dashboard links, and the problems it causes folded under it (items behind a stalled merge car, questions after a failing step). Detectors: stalled items, tasks, jobs, model calls and merge train cars past a bound from history (waits on people left out), rate drops of model calls, tasks and jobs, repeated and flip-flopping questions, stale CI waits, infrastructure retries and merge droughts, beside the eval's own. Also each merge train's line (last landing, open cars, oldest red car, ejections in 24 hours) and, for staff, the capacity line (Task Runners, call slots, calls waiting and the oldest, build and workspace pods). Problems tied to no repository are staff only.",
+    inputSchema: {
+      type: "object", additionalProperties: false,
+      properties: {
+        repo: { type: "string", description: "Only this repository, e.g. photocraft." },
+        since: { type: "string", description: "Only problems last seen at or after this: an ISO time or a duration before now, such as 90m, 6h or 2d." },
+      },
+    },
     annotations: { readOnlyHint: true },
   },
   {
@@ -1157,7 +1171,7 @@ function helpText(): ToolResult {
   const lines = listed().map((e) => `${e.usage}${e.kind === "skill" && e.answer ? " (answer to a plan only)" : ""}: ${t(e.does)} ${t(e.back)} Example: ${e.example}`);
   return { text: [t("Reply to go ahead with an open recommendation, or write what to do instead. AutoCraft waits for an unambiguous instruction."), ...lines, "",
     "To see what a command or a skill would run without sending it, add dry_run to command or run_skill (--dry-run on autocraft do and autocraft skill). run_skill with only the item (autocraft skill <item>) lists the skills that fit it now, with their arguments and an example each.",
-    "The other tools do what the dashboard's pages do: get_item, item_history, read_item and mark_notes_read for an item; my_items, search_items, list_repos, stats, overview and list_merge_queue to find work; get_merge_report for a repository's merge report; set_repo_switch, set_fix_red_main, set_optional_check, set_build_feature, set_merge_settings, set_merge_dry_run, set_merge_check and resume_breaker for a repository's settings; list_jobs, cancel_job, list_tasks and cancel_task for pipeline jobs and build tasks; list_prompts, get_prompt, check_prompt and edit_prompt for prompts; my_settings and the model call tools for Task Runners; list_tokens, create_token and revoke_token for your user's tokens; list_runners, rename_runner, set_runner_settings and revoke_runner for their Task Runners. The tools your user's role and credential may not use are not listed."].join("\n") };
+    "The other tools do what the dashboard's pages do: get_item, item_history, read_item and mark_notes_read for an item; my_items, search_items, list_repos, stats, overview, monitor and list_merge_queue to find work; get_merge_report for a repository's merge report; set_repo_switch, set_fix_red_main, set_optional_check, set_build_feature, set_merge_settings, set_merge_dry_run, set_merge_check and resume_breaker for a repository's settings; list_jobs, cancel_job, list_tasks and cancel_task for pipeline jobs and build tasks; list_prompts, get_prompt, check_prompt and edit_prompt for prompts; my_settings and the model call tools for Task Runners; list_tokens, create_token and revoke_token for your user's tokens; list_runners, rename_runner, set_runner_settings and revoke_runner for their Task Runners. The tools your user's role and credential may not use are not listed."].join("\n") };
 }
 
 async function setRepoSwitch(env: McpEnv, raw: unknown): Promise<ToolResult> {
@@ -1676,6 +1690,23 @@ async function overview(env: McpEnv, raw: unknown): Promise<ToolResult> {
   return show(header, "overview", { ...o, link: link(env, "/overview") });
 }
 
+/** monitor: GET /api/v2/monitor. */
+async function monitor(env: McpEnv, raw: unknown): Promise<ToolResult> {
+  const a = args(raw, { repo: "repo", since: "id" });
+  spend(env);
+  const user = await env.user(false);
+  const req = reqOf(user, { query: { repo: a.repo as string | undefined, since: a.since as string | undefined } });
+  if (a.repo !== undefined) await needVisible(env.db, req, a.repo as string);
+  const m = await v2Monitor.get(env.db, req);
+  const top = m.findings[0];
+  const nowMs = Date.parse(m.now);
+  const header = [`${m.findings.length} problem${m.findings.length === 1 ? "" : "s"}${m.repo ? ` on ${m.repo}` : ""}${m.since ? ` last seen since ${m.since}` : ""}${top ? `; the top one: ${top.key}, ${top.blockedCount} blocked for ${Math.round(top.ageMs / 60_000)} min` : ""}.`,
+    ...monitorLines(m, nowMs),
+    ...(m.capacity ? [`capacity: ${m.capacity.runners} Task Runners, ${m.capacity.slots.busy} of ${m.capacity.slots.total} call slots busy, ${m.capacity.waiting} calls waiting${m.capacity.oldestWait ? ` (oldest since ${m.capacity.oldestWait})` : ""}, build pods ${m.capacity.buildPods.inUse} of ${m.capacity.buildPods.slots}, workspace pods ${m.capacity.workspacePods.inUse} of ${m.capacity.workspacePods.slots}`] : []),
+    "Links are dashboard paths."].join("\n");
+  return show(header, "monitor", { ...m, link: link(env, "/overview") });
+}
+
 // ---- repository settings ------------------------------------------------------------
 
 /** The repo argument of a settings tool: a repository the user can see. */
@@ -1967,6 +1998,7 @@ async function callTool(env: McpEnv, name: unknown, raw: unknown): Promise<ToolR
       case "mark_notes_read": return await markNotesRead(env, raw);
       case "stats": return await stats(env, raw);
       case "overview": return await overview(env, raw);
+      case "monitor": return await monitor(env, raw);
       case "set_fix_red_main": return await setFixRedMain(env, raw);
       case "set_optional_check": return await setOptionalCheck(env, raw);
       case "set_build_feature": return await setBuildFeature(env, raw);

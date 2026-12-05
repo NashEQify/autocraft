@@ -1,7 +1,7 @@
 // The self-evaluation's detectors: deterministic rules over what the records show, each yielding candidate groups keyed by
 // the cause (never by an item), with their evidence. Pure: the facts come from src/data/eval, the health checks from the caller.
 import { createHash } from "node:crypto";
-import type { EvalEvidence, EvalFacts } from "../data/eval/index.ts";
+import type { EvalEvidence, EvalFacts, MonitorFacts } from "../data/eval/index.ts";
 import { PACED_SUMMARY } from "../data/jobs/index.ts";
 import { DETECTOR_RULES, type Detector } from "./rules.ts";
 
@@ -32,7 +32,15 @@ export const EVAL_LIMITS = {
 
 export { CAUSE_KEYS, DETECTOR_RULES, type Detector } from "./rules.ts";
 
-export type Group = { key: string; detector: Detector; summary: string; evidence: EvalEvidence[] };
+/**
+ * One cause's candidate group. The monitor's detectors also give `blocked` (the items it holds up beyond its evidence's), `since`
+ * (when it began; else its oldest evidence), `marks` (names of what it is, such as `batch:<id>`, beside its key) and `causes` (the
+ * keys or marks of what it waits behind), from which the report folds a finding under the one that causes it. The eval stores none of them.
+ */
+export type Group = {
+  key: string; detector: Detector; summary: string; evidence: EvalEvidence[];
+  blocked?: { repo: string; number: number }[]; since?: string; marks?: string[]; causes?: string[];
+};
 export type HealthCheck = { id: string; state: "ok" | "warn" | "fail"; brief: string; since: string | null };
 /**
  * A queued item task whose item waits for a Task Runner for it, since `since`, with each login's answer for it (src/runner/why-queued.ts
@@ -44,12 +52,12 @@ export type RunnerWaitFact = {
   taskId: number; kind: string; item: { repo: string; number: number }; since: string;
   reasons: { login: string; takes: boolean; why: string | null; text: string; numbers: { maxCalls: number; userLeased: number } | null; runners: { slots: number | null; busy: number | null; skip: string | null }[] }[];
 };
-export type DetectInput = { facts: EvalFacts; checks: HealthCheck[]; nowMs: number; runnerFreshMs: number; runnerWaits?: readonly RunnerWaitFact[] };
+export type DetectInput = { facts: EvalFacts; checks: HealthCheck[]; nowMs: number; runnerFreshMs: number; runnerWaits?: readonly RunnerWaitFact[]; monitor?: MonitorFacts };
 
 const iso = (ms: number): string => new Date(ms).toISOString();
 const mins = (ms: number): number => Math.floor(ms / MIN);
 const plural = (n: number, w: string): string => `${n} ${w}${n === 1 ? "" : "s"}`;
-const hash8 = (s: string): string => createHash("sha1").update(s).digest("hex").slice(0, 8);
+export const hash8 = (s: string): string => createHash("sha1").update(s).digest("hex").slice(0, 8);
 const REF = /^([A-Za-z0-9._-]+)#([1-9][0-9]*)$/;
 const refOf = (s: string | null): { repo: string; number: number } | undefined => {
   const m = s ? REF.exec(s) : null;
