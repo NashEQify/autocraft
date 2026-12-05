@@ -79,23 +79,31 @@ const short = (sha: string): string => sha.slice(0, 8);
 const filesLine = (paths: string[]): string =>
   paths.length > INDEX_FILES_MAX ? `${paths.slice(0, INDEX_FILES_MAX).join(", ")} and ${paths.length - INDEX_FILES_MAX} more (\`grep '^diff --git' ${DELTA_PATH}\` lists them all)` : paths.join(", ");
 
-type Delta = { from: string; to: string; base: string; delta: string };
+export type Delta = { from: string; to: string; base: string; delta: string };
 /** The commits after the accepted head could not be told apart from the PR's own diff (`error` says why). */
-type Unseparated = { from: string; to: string; unseparated: string };
+export type Unseparated = { from: string; to: string; unseparated: string };
+
+/**
+ * What the commits from `from` up to `to` changed in the PR's own diff of the task's item (empty when nothing): each head's diff
+ * against its merge base with the PR's base branch. Own diffs neither git nor GitHub can give are `Unseparated`. A base branch
+ * the mirror does not know yet is an infra failure of layer github.
+ */
+export async function ownDelta(db: Db, task: Task, from: string, to: string, deps: ReviewContextDeps = reviewContextDeps): Promise<Delta | Unseparated> {
+  const base = await deps.baseRef(db, task);
+  if (!base) throw new InfraError("github", `the base branch of ${task.item.repo}#${task.item.number} is not known yet`);
+  const own = await deps.ownDiffs(task.item.repo, task.item.number, base, from, to);
+  if (!own.ok) return { from, to, unseparated: own.error };
+  return { from, to, base, delta: changedHunks(own.before, own.after) };
+}
 
 /**
  * What the commits after the accepted head changed in the PR's own diff (empty when nothing); null for a delta with no
  * accepted head. Own diffs neither git nor GitHub can give are `Unseparated`: the review judges the whole diff instead.
  */
 async function deltaOf(db: Db, task: Task, deps: ReviewContextDeps): Promise<Delta | Unseparated | null> {
-  const ref = `${task.item.repo}#${task.item.number}`;
   const from = task.trigger.from, to = task.headAtStart;
   if (!from || !to) return null;
-  const base = await deps.baseRef(db, task);
-  if (!base) throw new InfraError("github", `the base branch of ${ref} is not known yet`);
-  const own = await deps.ownDiffs(task.item.repo, task.item.number, base, from, to);
-  if (!own.ok) return { from, to, unseparated: own.error };
-  return { from, to, base, delta: changedHunks(own.before, own.after) };
+  return await ownDelta(db, task, from, to, deps);
 }
 
 /**

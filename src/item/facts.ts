@@ -6,7 +6,7 @@ import { currentPlan } from "../task/plan.ts";
 import { MERGE_LIMIT_DEFAULTS } from "../merge/day-limit.ts";
 import type { Db } from "../db/index.ts";
 import {
-  AUTO_RULE, automatic, startedByPerson, BUILD_CHECK_NAME, itemId, refs, runsAs, type AfterUpdate, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
+  AUTO_RULE, automatic, startedByPerson, BUILD_CHECK_NAME, ciSettleBoundMs, forkApprovalKey, isStuckRestartKey, itemId, noCheckReported, refs, runsAs, type AfterUpdate, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
   type Ignored, type Landing, type LinkFacts, type OffDefaultPin, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Wait,
 } from "./contract.ts";
 import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, isIssueReview, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
@@ -14,7 +14,7 @@ import { REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
 import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
-import { ciMedianMsOf, effectsOf, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestion } from "../data/item/index.ts";
+import { ciTimesMsOf, effectsOf, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestion } from "../data/item/index.ts";
 import { liveRuns, liveSessions, liveTasksMany, tasksOf, triesAt, unplacedRunTasks } from "../data/task/index.ts";
 import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import type { MainHeadSummary } from "../data/mirror/types.ts";
@@ -23,9 +23,9 @@ import type { Settled } from "../data/triage/types.ts";
 import { isTypeLabel, sameLabel } from "../core/item-rules.ts";
 import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig, REPO_SETTINGS, settingKey } from "../data/control/index.ts";
 import { mergeBreakerKey } from "./merge-breaker.ts";
-import { countMerges, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRunApprovals, RUNS_DENIED, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
+import { countMerges, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRequiredCheckNames, loadRunApprovals, RUNS_DENIED, runsSig, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
 import type { CarPlace } from "../merge/train/events.ts";
-import { loadPermissions, permKey } from "../data/access/index.ts";
+import { loadOwnLogins, loadPermissions, permKey } from "../data/access/index.ts";
 import { BUILD_CHECK_STEP, ciRunKey, loadCiRunsAt, loadEnvs, loadTasks, loadStepTasks, loadWorkspaces, POD_STATES, type EnvRecord, type TaskRecord, type WorkspaceStateName } from "../data/build/index.ts";
 import { readBuildTest, readKnownBuild, type BuildTestRead, type KnownBuildRead } from "../task/build-check.ts";
 import { buildManifestOf, repoToolchain } from "../build/toolchain-choice.ts";
@@ -37,6 +37,8 @@ import { isOutsideAuthor, loadInsiders } from "../data/intake/index.ts";
 import { optionalChecksOf } from "../optional-checks.ts";
 import { optionalMatcher } from "../core/optional-checks.ts";
 import { CI_CHECK_NAME, CI_RERUN_ID } from "../autoci/report.ts";
+import { GATE_CHECK } from "../task/ci-logs.ts";
+import { recalledRequired } from "../merge/required-checks.ts";
 import { repoHasNoCi, reposWithNoCi } from "../merge/no-ci.ts";
 import { mainMark } from "../merge/ci-state.ts";
 import { flakeConfig, knownFlakesIn, testsOf } from "../merge/flakes.ts";
@@ -66,7 +68,7 @@ import { aheadFor, ownRunner, runnerRoute, viewFor } from "../runner/core-route.
 import { loadQuiet } from "../data/security/index.ts";
 import { ownerOf } from "../owners.ts";
 import { isFork } from "../github/pushable.ts";
-import { githubIdentity } from "../github/identity.ts";
+import { githubIdentity, plainLogin } from "../github/identity.ts";
 import { loadLanding, type LandingRefusal, type Resolution } from "../data/landing/index.ts";
 import type { StoredCheck } from "../github/pr-checks.ts";
 
@@ -400,14 +402,14 @@ export function unseenBase(row: ItemRow, head: string, edges: readonly OwnEdge[]
     ...tasks.filter((t) => person(t.requestedBy)).map((t) => t.createdAt),
   );
   const deltas = tasks.filter((t) => t.kind === "review" && t.scope === "delta" && t.state === "done" && t.result?.accepted === true
-    && t.headAtStart !== null && (seenAt === null || (t.endedAt ?? t.createdAt) > seenAt));
+    && coveredHead(t) !== null && (seenAt === null || (t.endedAt ?? t.createdAt) > seenAt));
   const reached = new Set([head]);
   const froms = new Set<string>();
   let unnamed = false;
   for (const h of reached) {
     for (const e of edges) if (e.to === h && e.from !== h) reached.add(e.from);
     for (const t of deltas) {
-      if (t.headAtStart !== h) continue;
+      if (coveredHead(t) !== h) continue;
       const from = t.trigger.from;
       if (!from) { unnamed = true; continue; }
       froms.add(from);
@@ -427,7 +429,7 @@ function reachedByOwnOrDelta(edges: readonly OwnEdge[], deltas: readonly Task[],
   for (const h of reached) {
     if (h === base) return true;
     for (const e of edges) if (e.to === h && e.from !== h) reached.add(e.from);
-    for (const t of deltas) if (t.headAtStart === h && t.trigger.from) reached.add(t.trigger.from);
+    for (const t of deltas) if (coveredHead(t) === h && t.trigger.from) reached.add(t.trigger.from);
   }
   return false;
 }
@@ -451,6 +453,12 @@ export function workflowDiffChanged(before: string, after: string): boolean {
 
 // ---- pure: review cover -----------------------------------------------------------------------------------------------------
 
+/**
+ * The head a review read up to: the newer head its calls were steered to when it was kept through someone else's push
+ * (TaskResult.steeredTo), else its start head.
+ */
+export const coveredHead = (t: Pick<Task, "headAtStart" | "result">): string | null => t.result?.steeredTo ?? t.headAtStart;
+
 /** A review task that ended with a reading of the code (not failed, not cancelled). */
 const readCode = (t: Task): boolean => t.kind === "review" && t.state === "done" && (t.outcome === "replied" || t.outcome === "needs-decision" || t.outcome === "nothing-to-do");
 
@@ -466,14 +474,14 @@ export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], 
   const since = row.started?.at ?? null;
   const reviews = tasks.filter((t) => readCode(t) && (since === null || t.createdAt >= since)).sort((a, b) => b.id - a.id);
   const full = reviews.filter((t) => t.scope === "full");
-  const covers = (t: Task) => t.headAtStart !== null && reachedByOwn(edges, t.headAtStart, head);
+  const covers = (t: Task) => { const h = coveredHead(t); return h !== null && reachedByOwn(edges, h, head); };
   const final = reviews.filter((t) => (t.scope === "final" || t.scope === "full" || (t.scope === "delta" && t.result?.accepted === true)) && covers(t));
   return {
     headAccepted: acceptedBy(edges, row.acceptedHead, head, readAt),
     aheadOfMirror: aheadOfMirror(edges, row.acceptedHead, head, readAt),
     ownPushUndone: ownPushUndone(edges, row.acceptedHead, head, readAt),
     fullCovered: full.length > 0,
-    fullHeads: full.flatMap((t) => (t.headAtStart ? [t.headAtStart] : [])),
+    fullHeads: full.flatMap((t) => { const h = coveredHead(t); return h ? [h] : []; }),
     finalCovered: final.length > 0,
     reviewDone: row.goal === "review" && full.some((t) => t.outcome === "replied"),
     lastReviewTaskId: reviews[0]?.id ?? null,
@@ -631,6 +639,23 @@ function ciEffects(effects: readonly EffectRow[], head: string, checksFetchedAt:
     if (x.kind === "approve-runs" && x.head === head && e.state === "failed" && !retired(e)) refused = { at: e.doneAt ?? e.createdAt, reason: e.error ?? "GitHub refused the approval" };
   }
   return { reruns, rerunAfter, rerunInFlight, refused };
+}
+
+/** Effects that start CI at a head: the settle bound of a held reading counts from the latest (CiFacts.held). */
+const CI_STARTS: ReadonlySet<string> = new Set(["approve-runs", "rerun-failed", "restart-ci"]);
+
+/**
+ * The latest thing that started CI at `head`: the head first seen, an approval of its fork runs, a rerun or restart AutoCraft
+ * sent there, or a read of its checks that showed CI starting (`readAt`, pr_checks.ci_started_at: a rerun or an approval on
+ * GitHub, a check that started to run). Null when none is known, so no bound applies.
+ */
+function ciStartedAt(head: string, seenAt: string | undefined, approval: RunApproval | undefined, effects: readonly EffectRow[], readAt: string | null): string | null {
+  const times: string[] = [];
+  if (seenAt) times.push(seenAt);
+  if (readAt) times.push(readAt);
+  if (approval?.head === head && approval.approvedAt) times.push(approval.approvedAt);
+  for (const e of effects) if (CI_STARTS.has(e.effect.kind) && "head" in e.effect && e.effect.head === head) times.push(e.doneAt ?? e.createdAt);
+  return times.length ? times.reduce((a, b) => (Date.parse(b) > Date.parse(a) ? b : a)) : null;
 }
 
 /** The `restart-ci` effects at a head (design 5.1): how many were sent, and the newest one the outbox did not skip. */
@@ -1345,7 +1370,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     return [key, now?.red && now.at && now.at !== cut ? [now.at, cut] : [cut]];
   }));
   const prHeads = prKeys.flatMap((k) => { const head = headOfItem(k); return head ? [{ ...k, head }] : []; });
-  const [commentStats, batchRows, mainFails, tries, outside, pool, landings, identity, ejections, released] = await db.together(() => Promise.all([
+  const [commentStats, batchRows, mainFails, tries, outside, pool, landings, identity, ejections, released, selfLogins] = await db.together(() => Promise.all([
     Promise.all([...byAuthor].map(([author, ks]) => loadCommentStats(db, ks, { authors: [author] }))).then((ms) => new Map(ms.flatMap((m) => [...m]))),
     loadBatches(db, [...new Set([...batches.values()].map((b) => b.batchId))]),
     Promise.all([...targetHeads].map(async ([key, shas]) => {
@@ -1362,7 +1387,9 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     prKeys.length ? githubIdentity(db) : Promise.resolve(null),
     loadEjectionsAt(db, prHeads),
     loadReleasedHeads(db, prKeys),
+    prKeys.length ? loadOwnLogins(db) : Promise.resolve(new Set<string>()),
   ]));
+  const ours = new Set([...selfLogins].map(plainLogin));
   // The car the train ejected this PR from at its head as a culprit, unless set aside (`batch-again`).
   const aloneOf = new Map<string, { car: number; reason: string | null }>();
   for (const k of prKeys) {
@@ -1424,8 +1451,18 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   // A repo with no CI: AutoCraft's build and test is the check of a merge-goal PR head that has no GitHub check (design Q5).
   const noCiKeys = prKeys.filter((k) => noCi.has(k.repo) && rowOf(k).goal === "merge");
   const builds = noCiKeys.length ? await loadStepTasks(db, BUILD_CHECK_STEP, noCiKeys) : new Map<string, TaskRecord[]>();
-  const medians = new Map<string, Promise<number | null>>();
-  const medianOf = (repo: string): Promise<number | null> => medians.get(repo) ?? medians.set(repo, ciMedianMsOf(db, repo)).get(repo)!;
+  const ciTimes = new Map<string, Promise<number[]>>();
+  const timesOf = (repo: string): Promise<number[]> => ciTimes.get(repo) ?? ciTimes.set(repo, ciTimesMsOf(db, repo)).get(repo)!;
+  const medianOf = async (repo: string): Promise<number | null> => medianMs(await timesOf(repo));
+  const p95Of = async (repo: string): Promise<number | null> => p95Ms(await timesOf(repo));
+  // The checks the default branch requires: the merge train's reading of its rules, else what its recent cars stored, else the gate checks.
+  const required = new Map<string, Promise<(name: string) => boolean>>();
+  const requiredOf = (repo: string): Promise<(name: string) => boolean> => required.get(repo) ?? required.set(repo, (async () => {
+    const rules = recalledRequired(repo)?.names;
+    if (rules) return (n: string) => rules.has(n);
+    const cars = await loadRequiredCheckNames(db, repo);
+    return cars.size ? (n: string) => cars.has(n) : (n: string) => GATE_CHECK.test(n);
+  })()).get(repo)!;
 
   const mergeLimitHit = mergeLimit !== null && merged !== null && merged >= mergeLimit ? { until: nextDayOf(now) } : null;
   const tripSet = new Set(trips.keys());
@@ -1576,23 +1613,66 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     // Check 14 reads it only for fork runs awaiting approval at an accepted head; elsewhere it is not read from git.
     const touchesWorkflows = !accepted || !fork.awaiting ? !accepted && (files.get(key) ?? []).some((f) => f.path.startsWith(".github/"))
       : await workflowsSinceSeen(deps.ownDiffs, { row, head, baseRef: it.base_ref ?? defaultBranch, edges, tasks }, deferred ? (read) => deps.readLater!(`workflows:${keyOf(k)}@${head}`, read) : undefined);
+    const seenAt = headSeenAt(head, commits.get(key) ?? [], madeHere, row);
+    // Runs a person must approve (a refused approval, workflow changes) are a question, never settled by time. A rerun in flight
+    // is not held: its effect ends it, and the facts read from a red head (noNewFailures) are read only once it ended.
+    const personApproves = !!(refusedRun ?? fork.denied) || (fork.awaiting && touchesWorkflows);
+    const forkRunsSig = fork.awaiting && approval ? runsSig(approval.runs) : undefined;
+    const approvalSent = forkRunsSig !== undefined && effects.some((e) => e.effect.kind === "approve-runs" && e.effect.key === forkApprovalKey(k, head, forkRunsSig));
+    const storedAt = atHead ? parseStoredChecks(atHead.checks) : [];
+    // A check that started, waits for an environment's approval, or is an app's check run queued with no workflow run behind it
+    // can get stuck. An Actions job still queued waits for a runner however long that takes (GitHub cancels it after a day), and
+    // a wait whose pending checks are all such jobs has no settle bound.
+    const isOptional = optionalMatcher(optionalOf(k.repo));
+    const started = storedAt.filter((c) => c.state === "pending" && !isOptional(c.name)
+      && (c.status === "running" || c.status === "waiting" || (c.status === "queued" && c.run === undefined)));
+    const since = raw && sum === raw && !personApproves && (sum.running > 0 ? started.length > 0 : fork.awaiting || sum.state === "pending")
+      ? ciStartedAt(head, seenAt, approval, effects, atHead?.ci_started_at ?? null) : null;
+    const boundMs = since ? ciSettleBoundMs(await p95Of(k.repo)) : 0;
+    // Such a check still pending past the settle bound is stuck and no longer counts as running: a required one means CI did
+    // not report at the head, one in a workflow run where a job failed holds that run, and any other (a third-party app's
+    // status) is left out.
+    let stuck: CiFacts["stuck"];
+    if (since && started.length && nowMs >= Date.parse(since) + boundMs) {
+      const failedRuns = new Set(storedAt.flatMap((c) => (c.state === "failure" && c.run !== undefined ? [c.run] : [])));
+      const names = [...new Set(started.map((c) => c.name))];
+      const inFailedRun = [...new Set(started.filter((c) => c.run !== undefined && failedRuns.has(c.run)).map((c) => c.name))];
+      const isRequired = await requiredOf(k.repo);
+      stuck = {
+        names, required: names.filter((n) => !inFailedRun.includes(n) && isRequired(n)), ...(inFailedRun.length ? { inFailedRun } : {}),
+        restart: restartAt(effects.filter((e) => isStuckRestartKey(e.effect.key ?? "")), head),
+      };
+    }
+    // With a required check stuck the head counts as not reported once no queued check is left to wait for.
+    const settledSum = (approvedRunsPending: boolean): typeof sum => {
+      if (!atHead) return ciSummary({ head, optional: optionalOf(k.repo), noCi: noCi.has(k.repo), approvedRunsPending, stored: null });
+      const left = stuck ? storedAt.filter((c) => !started.includes(c)) : storedAt;
+      const s = ciSummary({ head, optional: optionalOf(k.repo), noCi: noCi.has(k.repo), approvedRunsPending, stored: { head, overall: stuck ? "none" : atHead.overall, checks: left } });
+      return stuck?.required.length && s.state !== "red" && s.running === 0 ? { ...s, state: "unreported" } : s;
+    };
+    const ciSum = stuck ? settledSum(!!approval?.approved.length) : sum;
+    const held = since ? { held: { state: settledSum(false).state, since, boundMs } } : {};
     const ci: CiFacts = {
-      ...sum,
+      ...ciSum,
+      ...held,
+      ...(stuck ? { stuck } : {}),
       rerunsAtHead: reruns,
       ...(rerunAfter.length ? { rerunAfter } : {}),
       ...(own.unrun ? { ownCiUnrun: own.unrun } : {}),
       // Logs are read only once every check at the head ended (check 15 waits until then): GitHub serves no log of a run in progress.
       // A repo with no CI has no default-branch failures to compare with: a failed build and test is new.
-      noNewFailures: sum.state !== "red" ? true : build ? false : sum.running > 0 ? "unknown" : await noNew(db, k.repo, head, sum.failing, sum.failingChecks, redMain, deps.readHead, deferred ? {
+      noNewFailures: ciSum.state !== "red" ? true : build ? false : ciSum.running > 0 || stuck?.inFailedRun ? "unknown" : await noNew(db, k.repo, head, ciSum.failing, ciSum.failingChecks, redMain, deps.readHead, deferred ? {
         given: deps.headRead,
-        missed: () => deps.readLater!(`logs:${headReadKey(k.repo, head)}`, () => noNew(db, k.repo, head, sum.failing, sum.failingChecks, redMain, deps.readHead)),
+        missed: () => deps.readLater!(`logs:${headReadKey(k.repo, head)}`, () => noNew(db, k.repo, head, ciSum.failing, ciSum.failingChecks, redMain, deps.readHead)),
       } : {}),
-      ...(build ? {} : await triageAt(db, k.repo, sum, (files.get(key) ?? []).map((f) => f.path))),
+      ...(build ? {} : await triageAt(db, k.repo, ciSum, (files.get(key) ?? []).map((f) => f.path))),
       forkRunsAwaiting: fork.awaiting,
+      ...(forkRunsSig !== undefined ? { forkRunsSig } : {}),
+      ...(approvalSent ? { forkRunsApprovalSent: true as const } : {}),
       forkApprovalRefused: refusedRun ?? fork.denied,
       touchesWorkflows,
-      seenAt: headSeenAt(head, commits.get(key) ?? [], madeHere, row),
-      medianMs: sum.total === 0 && (sum.state === "pending" || sum.state === "unreported") ? await medianOf(k.repo) : null,
+      seenAt,
+      medianMs: noCheckReported(ciSum) ? await medianOf(k.repo) : null,
       restart: restartAt(effects, head),
       ...(build ? { build } : {}),
     };
@@ -1639,6 +1719,8 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
         state: prState(it.state), draft: !!(atHead ? atHead.is_draft : it.is_draft), head, base: it.base_ref ?? "", defaultBranch, defaultHead: latestMain.get(k.repo)?.head_sha ?? null, author,
         authorActiveAt: maxIso(pushedAt, commented), fork: isFork({ repo: k.repo, head_repo: it.head_repo }),
         maintainerCanModify: !!(atHead ? atHead.maintainer_can_modify : it.maintainer_can_modify), ownHead: ownHeadRepo(k.repo, it.head_repo, cfg.pipelineLogin),
+        // The mirror's author, who opened the PR on GitHub (`author` names the carried PR's author).
+        ...(it.author && ours.has(plainLogin(it.author)) ? { ownPr: true } : {}),
       },
       app: identity === "app",
       ...(afterUpdate ? { afterUpdate } : {}),

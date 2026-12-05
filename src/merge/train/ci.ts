@@ -6,6 +6,7 @@
 // succeeded. A workflow run is judged by its newest run per workflow and event, so a run that a newer one of the same workflow
 // replaced does not count. The repo's optional checks and AutoCraft's own merge check play no part. In a repo with no CI,
 // AutoCraft's build and test of the tip is the check (src/merge/no-ci.ts).
+import { recalledRequired, rememberRequired, REQUIRED_KEEP_MS } from "../required-checks.ts";
 import { cancelTasks, ciRunKey, loadCiRunsAt, type CiConclusion, type CiRunRow } from "../../data/build/index.ts";
 import { CI_CHECK_NAME, ciRepos, rerunCi } from "../../autoci/index.ts";
 import { loadItemRows } from "../../data/item/index.ts";
@@ -252,9 +253,6 @@ type JobJson = { name?: string; status?: string; conclusion?: string | null; com
 
 /** The jobs of a run are read while it goes on (to find a failed job before it ends) and when it did not pass. */
 const readsJobs = (r: TipRun): boolean => !awaitsApproval(r) && (r.status !== "completed" || !PASSED.has(r.conclusion ?? ""));
-/** The required checks of a default branch are read at most once per period per repo: rules change rarely. */
-const REQUIRED_KEEP_MS = 10 * 60_000;
-const requiredMemo = new Map<string, { at: number; names: Set<string> | null }>();
 
 /** `readHead`: reads a head's failed logs for its failing set (tests replace it). */
 export type CarCiOptions = { log?: (line: string) => void; readHead?: HeadRead };
@@ -276,7 +274,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
 
   /** Checks the default branch's rules and protection require, or null when neither could be read. */
   async function requiredOf(repo: string): Promise<Set<string> | null> {
-    const memo = requiredMemo.get(repo);
+    const memo = recalledRequired(repo);
     if (memo && now().getTime() - memo.at < REQUIRED_KEEP_MS) return memo.names;
     const branch = await branchOf(db, repo);
     let names: Set<string> | null = null;
@@ -300,7 +298,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
         for (const c of v.checks ?? []) if (c.context) names.add(c.context);
       } catch { /* not read */ }
     }
-    requiredMemo.set(repo, { at: now().getTime(), names });
+    rememberRequired(repo, now().getTime(), names);
     return names;
   }
 

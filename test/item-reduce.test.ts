@@ -205,6 +205,31 @@ test("a re-check key re-runs exactly the items waiting on it", async () => {
   }
 });
 
+test("someone else's push on top of a running review steers it once the step committed; a rewrite cancels it and steers nothing", async () => {
+  const db = await testDb();
+  try {
+    const { s, deps } = world([rowOf(1, { state: "working", goal: "review", acceptedHead: "h1" })], () => ({ type: "done", state: "working", why: "the review runs" }));
+    const review: Task = { item: key(1), kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "h1", id: 50, state: "running", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: T0, endedAt: null };
+    s.tasks.set(review.id, review);
+    const steered: { ids: number[]; head: string; outside: boolean }[] = [];
+    const run = (head: string, starts: string[]) => {
+      s.head = head;
+      return reduceItem(db, { item: key(1), at: at(1), key: `head:${head}`, kind: "head-moved", head, own: false, pusher: "lee" }, {
+        ...deps, droppedPushes: async () => null, reviewStartsUnder: async () => new Set(starts), stopTasks: async () => {},
+        steerReviews: async (d, _item, ids, h) => { steered.push({ ids: [...ids], head: h, outside: !d.inTransaction() }); },
+      });
+    };
+    await run("h2", ["h1"]);
+    assert.equal(s.tasks.get(review.id)!.state, "running", "the review goes on");
+    assert.deepEqual(steered, [{ ids: [review.id], head: "h2", outside: true }], "steered once, after the commit");
+    await run("h3", []);
+    assert.equal(s.tasks.get(review.id)!.state, "cancelled", "a force-push cancels it");
+    assert.equal(steered.length, 1, "and steers nothing");
+  } finally {
+    await db.close();
+  }
+});
+
 // ---- on the real tables -------------------------------------------------------------------------------------------------
 
 /**

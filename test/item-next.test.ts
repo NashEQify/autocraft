@@ -5,7 +5,7 @@ import { describe, test } from "node:test";
 import { AUTO_RULE, INFRA_RECHECK_MS, WAIT_KINDS, type Facts, type IssueFacts, type ItemRow, type Next, type PrFacts, type Question } from "../src/item/contract.ts";
 import { causeHolds, next, queuedHold } from "../src/item/next.ts";
 import { sameQuestion } from "../src/item/questions.ts";
-import { pausesOf, podsOf, pushesBetween, reviewFacts } from "../src/item/facts.ts";
+import { pausesOf, podsOf, pushesBetween, reviewFacts, unseenBase } from "../src/item/facts.ts";
 import type { EnvRecord } from "../src/data/build/index.ts";
 import { applyIntent } from "../src/item/reduce.ts";
 import { applyCommands } from "../src/commands/apply.ts";
@@ -1136,6 +1136,50 @@ describe("next() on a pull request", () => {
     assert.ok(cancels(push(c), running.id), "no read: cancelled");
     const onlyQueued = at(r, a, { pushing: null, readOnly: [{ task: queued, claimed: false }] }, []);
     assert.ok(cancels(push(b, new Set([a]), onlyQueued), queued.id), "a queued review starts again at the new head");
+  });
+
+  test("a kept review whose calls took the new commits covers the new head: no delta review follows it", () => {
+    const [a, b, c] = ["a000000", "b111111", "c222222"];
+    const r = row({ goal: "review", started: MIRA, acceptedHead: a });
+    const running = task("review", { id: 90, scope: "full", state: "running", headAtStart: a });
+    const at = (rw: ItemRow, head: string, live: PrFacts["live"], tasks: Task[]) =>
+      pr({ row: rw, live, review: reviewFacts(rw, head, tasks, []), github: { ...pr().github, head }, ci: { ...pr().ci, head } });
+    const onB = at(r, b, { pushing: null, readOnly: [{ task: running, claimed: true }] }, []);
+    const pushed = applyIntent(r, { item: r.item, at: NOW, kind: "head-moved", head: b, own: false, pusher: "lee" }, { facts: at(r, a, onB.live, []), kept: new Set([a]) });
+    assert.deepEqual(pushed.steer, { taskIds: [running.id], head: b }, "the kept review is steered to the new head");
+    assert.equal(applyIntent(r, { item: r.item, at: NOW, kind: "head-moved", head: c, own: false, pusher: "lee" }, { facts: at(r, a, onB.live, []), kept: new Set() }).steer, undefined, "a rewrite steers nothing");
+
+    const none = { pushing: null, readOnly: [] };
+    const result = { summary: "Nothing to fix", recommendation: { text: "Merge it", commands: [] }, steeredTo: b };
+    const ended = applyIntent(r, { item: r.item, at: NOW, kind: "run-ended", taskId: running.id, runId: 1 }, { facts: onB, task: running, end: { end: "outcome", outcome: "replied", result } });
+    assert.equal(ended.row.acceptedHead, b, "the commits it read are accepted");
+    const reviewed = { ...running, state: "done" as const, outcome: "replied" as const, result, endedAt: NOW };
+    const after = decide(at(ended.row, b, none, [reviewed]));
+    assert.ok(!(after.type === "start-task" && after.task.kind === "review"), JSON.stringify(after));
+    assert.deepEqual(reviewFacts(ended.row, b, [reviewed], []).fullHeads, [b], "a full review read the new head");
+    const later = decide(at(ended.row, c, none, [reviewed]));
+    assert.ok(later.type === "start-task" && later.task.scope === "delta" && later.task.trigger.from === b, "a push after it gets a delta from the steered head");
+
+    // A steered full review that flags something, or ends with a question, has no accept verdict on the new commits: the accepted head stays.
+    const flagged = { summary: "One finding", findings: [{ title: "A bug", detail: "It breaks", blocking: true }], steeredTo: b };
+    const flaggedEnd = applyIntent(r, { item: r.item, at: NOW, kind: "run-ended", taskId: running.id, runId: 1 }, { facts: onB, task: running, end: { end: "outcome", outcome: "replied", result: flagged } });
+    assert.equal(flaggedEnd.row.acceptedHead, a, "a finding leaves the accepted head");
+    const asked = { summary: "Unclear", question: { kind: "decision" as const, text: "Is this wanted?", recommendation: [], options: [] }, steeredTo: b };
+    const askedEnd = applyIntent(r, { item: r.item, at: NOW, kind: "run-ended", taskId: running.id, runId: 1 }, { facts: onB, task: running, end: { end: "outcome", outcome: "needs-decision", result: asked } });
+    assert.equal(askedEnd.row.acceptedHead, a, "a question leaves the accepted head");
+
+    // A review that started at a head nobody accepted leaves the accepted head: the delta from it still runs.
+    const elsewhere = applyIntent(row({ ...r, acceptedHead: "a999999" }), { item: r.item, at: NOW, kind: "run-ended", taskId: running.id, runId: 1 }, { facts: onB, task: running, end: { end: "outcome", outcome: "replied", result } });
+    assert.equal(elsewhere.row.acceptedHead, "a999999");
+
+    // A kept delta review that accepts with its calls steered accepts up to the steered head.
+    const delta = task("review", { id: 91, scope: "delta", state: "running", headAtStart: a, trigger: { from: "a999999" }, createdAt: NOW });
+    const accepted = { summary: "A fix", accepted: true, steeredTo: b };
+    const deltaEnd = applyIntent(row({ ...r, acceptedHead: "a999999" }), { item: r.item, at: NOW, kind: "run-ended", taskId: delta.id, runId: 2 },
+      { facts: at(r, b, { pushing: null, readOnly: [{ task: delta, claimed: true }] }, []), task: delta, end: { end: "outcome", outcome: "replied", result: accepted } });
+    assert.equal(deltaEnd.row.acceptedHead, b);
+    const deltaDone = { ...delta, state: "done" as const, outcome: "replied" as const, result: accepted, endedAt: NOW };
+    assert.deepEqual(unseenBase(deltaEnd.row, b, [], [deltaDone]), { base: "a999999" }, "the acceptance is read at the steered head");
   });
 
   test("a question or rejection from a kept review is asked at the head the PR has now, so it is not withdrawn at once", () => {

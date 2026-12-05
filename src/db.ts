@@ -397,6 +397,8 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["task_runs", "first_call_id", "TEXT"],
   // JSON PassRecord: a try's passes plan and each pass's latest call (src/task/session.ts), so a resumed try or a continuation rebuilds the plan and adopts the calls.
   ["task_runs", "pass_record", "TEXT"],
+  // JSON ReviewSteer: how a review run kept through someone else's push was steered to the new head (src/task/review/steer.ts).
+  ["task_runs", "steer_record", "TEXT"],
   // When a Task Runner's harness login renews, while its claims name less room on that login than a longer call needs; null after a claim with room.
   ["remote_helpers", "login_renews_at", "INTEGER"],
   // The login whose conversation message the reply that wrote the choices answered.
@@ -697,6 +699,12 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["merge_batches", "alone", "TEXT"],
   // The workspace pool size the launcher last derived from cluster capacity (src/build/workspace-launch.ts); NULL: workspaceSlots.
   ["build_envs", "reported_workspace_slots", "INTEGER"],
+  // When a read of the PR's checks last showed CI starting at the stored head (src/github/pr-checks.ts ciStartedIn): the head
+  // changed, a check turned pending or started to run, the set of checks changed, or waiting runs were approved. NULL: no read
+  // showed it since the column was added. The settle bound of the item's CI wait counts from it (CiFacts.held).
+  ["pr_checks", "ci_started_at", "TEXT"],
+  // The default-branch head an update run pinned, which later executions of the open run merge again while the branch holds it (src/task/kinds/update.ts).
+  ["task_runs", "merged_default", "TEXT"],
   // The saved-state version (src/runner/saved-state.ts) of the build that last parked the job or handed it over because its saved
   // state was newer than that build: a build older than it does not claim the job. NULL: written before versioning.
   ["jobs", "saved_version", "INTEGER"],

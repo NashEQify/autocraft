@@ -974,11 +974,19 @@ export class WorkspaceSession {
     let r = await this.exec(["status", String(n), "--wait", String(wait), "--since", String(this.seen.get(id) ?? 0)], { maxOut: RUN_OUT, timeoutMs });
     if (r.header?.kind === "error" && r.header.code === "nocall") await this.relaunch(id, n);
     // A background command whose build pod has not started it: the wait is its status, until wait_sec has passed.
+    let waitedForPod = false;
     for (let why: string | null; r.header?.kind === "error" && r.header.code === "nocall" && (why = await this.buildWaiting(n));) {
       const left = wait * 1000 - (Date.now() - from);
       if (left <= 0) return { text: `${why}; the command has not started`, acct: { ref: id, ms: 0, bytes: 0, ended: 0 } };
       await new Promise((res) => setTimeout(res, Math.min(2000, left)));
+      waitedForPod = true;
       r = await this.exec(["status", String(n), "--since", String(this.seen.get(id) ?? 0)], { maxOut: RUN_OUT, timeoutMs: 30_000 });
+    }
+    // The build pod started the command during the wait: the rest of wait_sec waits for its end, as a read in the workspace
+    // pod does, so a command that ends within wait_sec comes back in one read with all its output and exit status.
+    const left = wait * 1000 - (Date.now() - from);
+    if (waitedForPod && r.header?.kind === "status" && r.header.state === "running" && left > 0) {
+      r = await this.exec(["status", String(n), "--wait", String(Math.min(300, Math.ceil(left / 1000))), "--since", String(this.seen.get(id) ?? 0)], { maxOut: RUN_OUT, timeoutMs: left + JOB_GRACE_MS });
     }
     // A command whose pod was never made: no call files, or the call marked killed when it was not run (relaunchOnce).
     const entry = this.creating.get(id);

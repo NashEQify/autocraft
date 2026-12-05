@@ -15,16 +15,19 @@ import type { Seed, WorkspaceDeps } from "../src/task/workspace.ts";
 import { resolvedRef, runConflict } from "../src/task/kinds/conflict.ts";
 import { runCiFix } from "../src/task/kinds/ci-fix.ts";
 import type { TreeReader } from "../src/task/protected.ts";
-import { reportEnd, runUpdate, updateKind, type MergeSide } from "../src/task/kinds/update.ts";
+import { defaultHeadOf, reportEnd, runUpdate, updateKind, type MergeSide, type MergeSource } from "../src/task/kinds/update.ts";
 import { TAKEOVER_BEHIND_COMMITS } from "../src/task/takeover-text.ts";
 import type { Facts, ItemKey } from "../src/item/contract.ts";
 import { recheckItem, reduceItem, type ReduceDeps } from "../src/item/reduce.ts";
 import { ownEdges, reviewFacts } from "../src/item/facts.ts";
 import { loadItemRow, openQuestion } from "../src/data/item/index.ts";
-import { endsWithoutProgress, insertRun, insertTask, loadRun, loadTask, moveTask, stopsOfRuns, tasksOf, triesAt } from "../src/data/task/index.ts";
+import { endRun, endsWithoutProgress, insertRun, insertTask, loadRun, loadTask, moveTask, pinMergedDefault, stopsOfRuns, tasksOf, triesAt } from "../src/data/task/index.ts";
 import { saveSettings } from "../src/data/control/settings.ts";
 import { failQueuedTasks } from "../src/data/build/index.ts";
-import { awaitBuildTask, gateTaskOnce, LINT_STEP } from "../src/task/build-check.ts";
+import { awaitBuildTask, gateTaskOnce, LINT_STEP, SourceRefusedError } from "../src/task/build-check.ts";
+import { readLint } from "../src/task/lint/index.ts";
+import { InfraError } from "../src/effects/infra.ts";
+import { downloadAndExtract, SourceRefused, sourceFailure, TarError } from "../src/worker/tarball.ts";
 import { taskStep } from "../src/runner/core-steps.ts";
 import { JobScope } from "../src/runner/job-scope.ts";
 import { ParkedError, parkJob, withParking } from "../src/runner/park.ts";
@@ -48,7 +51,7 @@ async function repo(root: string) {
   const clean = await commit({ "a.txt": "one\ntwo\nthree\n", "b.txt": "y\n" }, [base]);
   const conflicting = await commit({ "a.txt": "uno\ntwo\nthree\n", "b.txt": "y\n" }, [base]);
   const side = (head: string): MergeSide => ({ git, head, defaultBranch: "main", defaultHead: main });
-  return { git, main, clean, conflicting, side };
+  return { git, base, main, clean, conflicting, side };
 }
 
 const task = (kind: Task["kind"], head: string): Task => ({
@@ -172,6 +175,60 @@ test("an update whose gate waits for a queued build task parks its job and does 
     assert.equal(ended?.end === "outcome" && ended.outcome, "pushed", "the woken job runs the run on to its push");
     assert.equal(pushed.length, 1, "the merge was pushed once");
     assert.equal((await db.all(db.k.selectFrom("build_tasks").select("id"))).length, 1, "the resumed run read the build task it waited for and queued none");
+  } finally {
+    await t.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an update run merges the default head of its first execution again when it runs again; a pinned head the branch no longer holds falls back to the tip", async () => {
+  const root = mkdtempSync(join(tmpdir(), "merge-kinds-"));
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    const r = await repo(root);
+    await putRepos(db, { name: "demo" });
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(r.clean);
+    await leased(db, "update", r.clean);
+    const open = await insertRun(db, { taskId: 1, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: run.claimedAt });
+    const checked: GateInput[] = [], pushed: GateInput[] = [];
+    const seams = gateSeams(checked, pushed, r.git);
+    const deps = { recordGate: async () => {}, identity: async () => who };
+    const pins: (string | undefined)[] = [];
+    let tip = r.main;
+    const source: MergeSource = async (_db, _task, pin) => { pins.push(pin); return { ...r.side(r.clean), defaultHead: pin ?? tip }; };
+    await saveSettings(db, [{ key: "core_v2", value: "1" }], "test");
+    const kinds = (g: GateDeps) => ({ update: { ...updateKind, run: (d: Db, tk: Task, rn: TaskRun) => runUpdate(d, tk, rn, { ...deps, source, gate: g }) } });
+    const openRun = async () => (await loadRun(db, open.id))!;
+
+    // The first execution parks at the gate (its build task still runs): the run stays open with the head it merged recorded.
+    const parkedAt = new ParkedError({ on: ["build:1"], until: Date.now() + 60_000 });
+    await assert.rejects(taskStep(db, new Date().toISOString(), { kinds: kinds({ ...seams, lint: async () => { throw parkedAt; } }) }, { taskId: 1, job: { id: 1, resumes: 0 } }), (e) => e === parkedAt);
+    assert.equal(pins[0], undefined, "the first execution has no pinned head");
+    assert.equal((await openRun()).endedAt, null, "a parked update run is not ended");
+    assert.equal((await openRun()).mergedDefault, r.main, "the first execution records the head it merged");
+
+    // The default branch moves on; the job, woken, goes on with the open run and merges the head it merged before.
+    const tree = await r.git.withFiles(EMPTY_TREE, [{ path: "a.txt", mode: "100644", content: "ONE\ntwo\nthree\n" }, { path: "b.txt", mode: "100644", content: "x\n" }, { path: "c.txt", mode: "100644", content: "new\n" }], join(root, "index-moved"));
+    tip = await r.git.commitMerge(tree, [r.main], "moved\n", who);
+    await taskStep(db, new Date().toISOString(), { kinds: kinds(seams) }, { taskId: 1, job: { id: 1, resumes: 1 } });
+    assert.equal(pins[1], r.main, "a later execution of the open run gets the recorded head");
+    const end = (await openRun()).end;
+    assert.equal(end?.end === "outcome" && end.outcome, "pushed", "a woken job runs the open update run again instead of losing it");
+    const sha = end?.end === "outcome" && end.outcome === "pushed" ? end.pushedHead! : "";
+    assert.deepEqual((await r.git.must(["rev-list", "--parents", "-n1", sha])).trim().split(" ").slice(1), [r.clean, r.main], "the merge is of the recorded head, not the moved tip");
+
+    // A recorded head the branch no longer holds (a force-push took it off) gives way to the tip; a failed fetch of the branch is no such sign.
+    const moved = await r.git.commitMerge(tree, [r.base], "rewritten\n", who);
+    const branch = (at: string) => ({ fetchBase: async () => at, git: (args: string[]) => r.git.git(args) });
+    assert.equal(await defaultHeadOf(branch(tip), "storytold", "demo", "main", r.main), r.main, "a pin the branch holds is kept");
+    assert.equal(await defaultHeadOf(branch(moved), "storytold", "demo", "main", r.main), moved, "a pin the branch no longer holds gives way to the tip");
+    assert.equal(await defaultHeadOf(branch(tip), "storytold", "demo", "main"), tip, "with no pin the tip is merged");
+    await assert.rejects(defaultHeadOf({ ...branch(tip), fetchBase: async () => { throw new Error("network down"); } }, "storytold", "demo", "main", r.main), /network down/);
+    const again = await insertRun(db, { taskId: 1, try: 2, runner: null, callId: null, workspaceId: null, claimedAt: run.claimedAt });
+    await pinMergedDefault(db, again.id, r.main);
+    await runUpdate(db, task("update", r.clean), (await loadRun(db, again.id))!, { ...deps, source: async (_d, _t, pin) => ({ ...r.side(r.clean), defaultHead: await defaultHeadOf(branch(moved), "storytold", "demo", "main", pin) }), gate: seams });
+    assert.equal((await loadRun(db, again.id))?.mergedDefault, moved, "after a fallback the run records the tip");
   } finally {
     await t.close();
     rmSync(root, { recursive: true, force: true });
@@ -473,6 +530,95 @@ test("a conflict resolved for a batch passes the same gate and goes to AutoCraft
   }
 });
 
+test("a car's conflict onto a base the build pods cannot have or unpack ends with nothing to do; a change of the PR's own they refuse stays the layer's failure", async () => {
+  const root = mkdtempSync(join(tmpdir(), "merge-kinds-"));
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    const r = await repo(root);
+    await putRepos(db, { name: "demo" });
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(r.conflicting);
+    await leased(db, "conflict", r.conflicting);
+    const carTree = await r.git.withFiles(`${r.main}^{tree}`, [{ path: "c.txt", mode: "100644", content: "car\n" }], join(root, `index-${Math.random()}`));
+    const car = await r.git.commitMerge(carTree, [r.main], "car\n", who);
+    const workspace: WorkspaceDeps = {
+      async workspaceFor(_db, s, seed) { return { id: "1", repo: s.item.repo, head: seed.ref! }; },
+      async placeInputs() {},
+      async readChange(_db, _ws, base) {
+        const tree = await r.git.withFiles(`${base}^{tree}`, [{ path: "a.txt", mode: "100644", content: "uno\ntwo\nthree\n" }], join(root, `index-${Math.random()}`));
+        return { commit: await r.git.commit(tree, base, "resolved\n", who), diff: [{ path: "a.txt", status: "modified", patch: "diff --git a/a.txt b/a.txt\n" }] };
+      },
+      async releaseWorkspace() {},
+    };
+    let turns = 0;
+    const session: SessionDeps = {
+      async turn() { turns++; return { callId: String(turns), report: { outcome: "pushed", summary: "Resolve a.txt" } satisfies SessionReport, cost: 0 }; },
+      taskState: async () => "running", workspace, recordGate: async () => {},
+      inputs: {
+        item: async () => ({ title: "Spanish numbers", body: "", comments: [] }), parts: async () => [], question: async () => null,
+        prDiff: async () => ({ ok: true, text: "diff --git a/a.txt b/a.txt\n" }), ciLogs: async () => [], ownerStatements: async () => [],
+      },
+    };
+    const checked: GateInput[] = [], pushed: GateInput[] = [], kept: GateInput[] = [];
+    const resolutionPush = async (_db: unknown, i: GateInput) => { kept.push(i); return { ok: true as const, head: i.commit, remote: "acme/demo", branch: "autocraft/resolved-7" }; };
+    const onCar: Task = { ...task("conflict", r.conflicting), trigger: { batchResolve: true, base: car } };
+    // The gate's lint as the real one ends: a build task on the pod's base with the change as its patch, which ran no step.
+    const lintEndingWith = (summary: string): GateDeps => ({
+      ...gateSeams(checked, pushed, r.git),
+      async lint(input, d) {
+        const id = await gateTaskOnce(d, {
+          step: LINT_STEP, repo: "demo", number: 7, headSha: input.parents?.[0] ?? input.base, baseSha: r.main, requires: { os: "linux", toolchains: ["rust-stable"] },
+          plan: [{ name: "clippy", cmd: ["true"], network: "none", timeoutSec: 60 }], patch: "diff --git a/a.txt b/a.txt\n",
+        }, async () => false);
+        await failQueuedTasks(d, [{ id, summary }], new Date().toISOString());
+        await awaitBuildTask(d, id);
+        const read = await readLint(d, id);
+        assert.ok(read.kind === "infra-failed");
+        throw read.source ? new SourceRefusedError("lint", read.reason, read.source) : new InfraError("lint", read.reason);
+      },
+    });
+    const deps = { session, resolutionPush, identity: async () => who, source: async () => r.side(r.conflicting) };
+
+    // Only in AutoCraft's clone (a dissolved car): no session runs, and the end names the base.
+    const gone = await runConflict(db, onCar, run, { ...deps, gate: gateSeams(checked, pushed, r.git), onGitHub: async () => false });
+    assert.ok(gone.end === "outcome" && gone.outcome === "nothing-to-do" && gone.result.carBase?.base === car && gone.result.carBase.why === "gone", JSON.stringify(gone));
+    assert.equal(turns, 0, "no session runs onto a base the build pods cannot download");
+
+    // On GitHub, but its tree breaks the unpack rules: the gate's build is refused at the source, and the try ends with nothing to do.
+    const refusal = sourceFailure(new SourceRefused("symlink to an absolute path: /srv/app/node_modules"));
+    const unbuildable = await runConflict(db, onCar, run, { ...deps, gate: lintEndingWith(refusal), onGitHub: async () => true });
+    assert.ok(unbuildable.end === "outcome" && unbuildable.outcome === "nothing-to-do" && unbuildable.result.carBase?.base === car && unbuildable.result.carBase.why === "unbuildable", JSON.stringify(unbuildable));
+    assert.match(unbuildable.result.carBase.detail, /symlink to an absolute path/);
+    assert.equal(kept.length, 0, "no resolution is kept onto that base");
+
+    // A download that found no commit: the base is given up only when GitHub itself has no such commit (and no live car will
+    // push it); GitHub having it (a private repository's anonymous download, a car tip not pushed yet) is the layer's failure.
+    const notFound = sourceFailure(await downloadAndExtract("https://example.invalid/x.tar.gz", join(root, "dl-missing"), 1 << 20, undefined,
+      (async () => new Response(null, { status: 404 })) as unknown as typeof fetch).then(() => null, (e: unknown) => e));
+    const unseen = await runConflict(db, onCar, run, { ...deps, gate: lintEndingWith(notFound), onGitHub: async () => true });
+    assert.equal(unseen.end, "infra", JSON.stringify(unseen));
+    let asks = 0;
+    const goneSince = await runConflict(db, onCar, run, { ...deps, gate: lintEndingWith(notFound), onGitHub: async () => asks++ === 0 });
+    assert.ok(goneSince.end === "outcome" && goneSince.outcome === "nothing-to-do" && goneSince.result.carBase?.why === "gone", JSON.stringify(goneSince));
+
+    // The PR's own change refused by the build (its symlink is in the patch, not the source), or a download cut short, is the
+    // layer's failure as before: the try is retried, and the base is not given up.
+    for (const summary of ["patch refused: patch touches a symlink or special file", sourceFailure(new TarError("source download failed: HTTP 502"))]) {
+      const own = await runConflict(db, onCar, run, { ...deps, gate: lintEndingWith(summary), onGitHub: async () => true });
+      assert.equal(own.end, "infra", `${summary}: ${JSON.stringify(own)}`);
+    }
+    // What the build pods report: a commit GitHub does not have is refused for good; a server error is not.
+    const answer = (status: number) => (async () => new Response(status === 404 ? null : "busy", { status })) as unknown as typeof fetch;
+    const missing = await downloadAndExtract("https://example.invalid/x.tar.gz", join(root, "dl-404"), 1 << 20, undefined, answer(404)).then(() => null, (e: unknown) => e);
+    assert.ok(missing instanceof SourceRefused);
+    const busy = await downloadAndExtract("https://example.invalid/x.tar.gz", join(root, "dl-502"), 1 << 20, undefined, answer(502)).then(() => null, (e: unknown) => e);
+    assert.ok(busy instanceof TarError && !(busy instanceof SourceRefused));
+  } finally {
+    await t.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a car's CI fix goes to AutoCraft's own branch with production-shaped deps: the session's gate never pushes to the PR's branch", async () => {
   const root = mkdtempSync(join(tmpdir(), "merge-kinds-"));
   const t = await testDatabase();
@@ -615,7 +761,7 @@ test("an update that finds the default branch not merging cleanly starts a confl
   }
 });
 
-test("a queued PR the train finds not merging onto a car's base gets one conflict task onto that base, and goes back to the queue once resolved", async () => {
+test("a queued PR the train finds not merging onto a car's base gets one conflict task onto that base, and goes back to the queue once resolved or once that base takes no resolution", async () => {
   const db = await connectDb(":memory:");
   const T0 = "2026-11-29T10:00:00.000Z";
   const at = (min: number) => new Date(Date.parse(T0) + min * 60_000).toISOString();
@@ -674,6 +820,30 @@ test("a queued PR the train finds not merging onto a car's base gets one conflic
     const back = await recheckItem(db, pr, at(7), "recheck", { deps });
     assert.equal(back.next.type, "merge", back.next.why);
     assert.equal((await tasksOf(db, pr)).filter((t) => t.kind === "conflict").length, 1);
+
+    // A later car's base cannot take a resolution (a dissolved car, or a tree the build pods refuse): its conflict task ends with
+    // nothing to do, the refusal onto that base ends, and the PR is back in the queue with no conflict started onto it again.
+    // Such ends are no stalled tries of the PR's: another base after two of them still gets a conflict task, not a question
+    // to the author.
+    const detail = "symlink to an absolute path: /srv/app/node_modules";
+    for (const [i, later] of ["d".repeat(40), "e".repeat(40)].entries()) {
+      const t0 = 8 + i * 4;
+      const asked = await reduceItem(db, { ...needs, at: at(t0), event: { ...needs.event, base: later } }, deps);
+      assert.ok(asked.next.type === "start-task" && asked.next.task.trigger.base === later, asked.next.why);
+      const onLater = (await tasksOf(db, pr)).find((t) => t.kind === "conflict" && t.trigger.base === later)!;
+      assert.ok(await moveTask(db, onLater.id, ["queued"], { state: "running", at: at(t0 + 1) }));
+      const tried = await insertRun(db, { taskId: onLater.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: at(t0 + 1) });
+      assert.ok(await endRun(db, tried.id, { end: "outcome", outcome: "nothing-to-do", result: { summary: "base unbuildable", carBase: { base: later, why: "unbuildable", detail } } }, { at: at(t0 + 2) }));
+      const ended = await reduceItem(db, { item: pr, at: at(t0 + 2), kind: "run-ended", taskId: onLater.id, runId: tried.id }, deps);
+      assert.equal((await loadTask(db, onLater.id))?.state, "done", "the try is not retried");
+      assert.equal((await loadItemRow(db, pr))?.mergeRefused, null, "the refusal onto that base ends");
+      assert.equal(ended.next.type, "merge", ended.next.why);
+      await recheckItem(db, pr, at(t0 + 3), "recheck", { deps });
+      assert.equal((await tasksOf(db, pr)).filter((t) => t.kind === "conflict").length, 2 + i, "no conflict starts onto that base again");
+    }
+    const third = await reduceItem(db, { ...needs, at: at(20), event: { ...needs.event, base: "f".repeat(40) } }, deps);
+    assert.ok(third.next.type === "start-task" && third.next.task.kind === "conflict", `no question to the author: ${third.next.type} ${third.next.why}`);
+    assert.equal(await openQuestion(db, pr), null);
   } finally {
     await db.close();
   }
