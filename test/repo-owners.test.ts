@@ -15,6 +15,42 @@ import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { saveSyncState, loadSyncState } from "../src/data/mirror/index.ts";
 import { putRepos } from "./helpers/repos.ts";
+import { testDatabase } from "./test-db.ts";
+
+test("the empty repo seed applies only on first setup", async () => {
+  const seed = process.env.AUTOCRAFT_REPO_SEED;
+  const legacySeed = process.env.CRAFT_AUTO_REPO_SEED;
+  const generic = await testDatabase("", undefined, { empty: true });
+  const craft = await testDatabase("", undefined, { empty: true });
+  try {
+    // Open the raw files first so the SQLite test template does not populate either database.
+    await generic.open();
+    await craft.open();
+    const tracked = async (db: Awaited<ReturnType<typeof craft.open>>) =>
+      (await db.all(db.k.selectFrom("tracked_repos").select("name").orderBy("name"))).map((r) => r.name);
+    process.env.AUTOCRAFT_REPO_SEED = "empty";
+    const first = await generic.open({ app: true });
+    assert.deepEqual(await tracked(first), []);
+
+    delete process.env.AUTOCRAFT_REPO_SEED;
+    delete process.env.CRAFT_AUTO_REPO_SEED;
+    await first.prepare("DELETE FROM settings WHERE key = 'schema_stamp'").run();
+    assert.deepEqual(await tracked(await generic.open({ app: true })), [], "a later migration keeps the empty setup");
+
+    const seeded = await craft.open({ app: true });
+    const names = await tracked(seeded);
+    assert.ok(names.includes("craft-libs"), "the default still seeds Craft repos");
+    process.env.AUTOCRAFT_REPO_SEED = "empty";
+    await seeded.prepare("DELETE FROM settings WHERE key = 'schema_stamp'").run();
+    assert.deepEqual(await tracked(await craft.open({ app: true })), names, "reopening preserves the Craft tracking list");
+  } finally {
+    if (seed === undefined) delete process.env.AUTOCRAFT_REPO_SEED;
+    else process.env.AUTOCRAFT_REPO_SEED = seed;
+    if (legacySeed === undefined) delete process.env.CRAFT_AUTO_REPO_SEED;
+    else process.env.CRAFT_AUTO_REPO_SEED = legacySeed;
+    await Promise.all([generic.close(), craft.close()]);
+  }
+});
 
 test("a tracked repo of another owner is written to under its own owner; storytold repos are unchanged", async () => {
   resetOwners();

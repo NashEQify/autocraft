@@ -1,7 +1,7 @@
 // Once, at the release where a repo's owner is never assumed (src/owners.ts): a database that tracks or knows a repo gets the
 // setting `home_owner` (the AUTOCRAFT_HOME_OWNER environment variable when set, else LEGACY_HOME, the home org until now), and
 // every tracked repo without a `repos` row gets one under LEGACY_HOME, the owner it was read and written under until now. The
-// tracked-repo seed of a new database (src/schema.sql) counts: its repos are LEGACY_HOME's. A row of a table made before the owner
+// Craft's tracked-repo seed of a new database (repo-seed.ts) counts: its repos are LEGACY_HOME's. A row made before the owner
 // column existed gets LEGACY_HOME too. The column has no default: Postgres drops the old one (migratePg); an older SQLite
 // table keeps it, unused, since every insert names the owner. One `owners-explicit` audit row
 // lists the rows. A database that holds no repo only gets the marker: its instance sets the home owner itself

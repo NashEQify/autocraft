@@ -25,6 +25,7 @@ import { repoSwitchPg, REPO_SWITCH_VERSION } from "./repo-switch.ts";
 import { switchOffUnapprovedPg, SWITCH_OFF_VERSION } from "./switch-off-unapproved.ts";
 import { runsRecheckPg, RUNS_RECHECK_VERSION } from "./runs-recheck.ts";
 import { ownersExplicitPg, OWNERS_EXPLICIT_VERSION } from "./owners-explicit.ts";
+import { repoSeedSql } from "./repo-seed.ts";
 import { linksOnRowsPg, LINKS_ON_ROWS_VERSION } from "./links-on-rows.ts";
 import { weightAutoPg, WEIGHT_AUTO_VERSION } from "./weight-auto.ts";
 import { runnerMaxCallsPg, RUNNER_MAX_CALLS_VERSION } from "./runner-max-calls.ts";
@@ -243,7 +244,9 @@ export async function migratePg(client: PgClient, opts: MigrationOpts = {}): Pro
     // Columns are only ever added, which the views over the tables allow, so the views are replaced after the schema.
     // Each index of the schema file is one line.
     const schema = pgSchemaSql().split("\n");
+    const seed = repoSeedSql();
     await m.ddl(schema.filter((l) => !builtAfterCopy(l)).join("\n"), "schema");
+    await m.step({ label: "tracked repo seed", table: "tracked_repos", sql: seed });
     const parts = pgTriggerParts(pgColumns(await rows(PG_COLUMNS_SQL) as { t: string; c: string }[]));
     await m.ddl(parts.ddl, "live tables");
     await m.step({ label: "trigger functions", sql: [...parts.functions, PIN_SEARCH_PATH] });

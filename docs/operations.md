@@ -25,6 +25,7 @@ Each run stores `sync_points_last_run` (a full run: `sync_full_points_last_run`)
 
 `autocraft-server repos track <owner/name>` tracks a repo; `autocraft-server repos track <name>` tracks a known repo, or else one of the home owner's. The name keeps the casing given, and sync compares names case-sensitively, so use the casing GitHub shows.
 
+- `AUTOCRAFT_REPO_SEED=empty` starts a new SQLite or Postgres database with an empty tracked list. The default, `craft`, seeds the Storytold repo list. Set the value before the first CLI command or service opens the database. Later opens retain the database's tracked list.
 - The home owner is the instance's own organization: sync lists its repos, and a bare repo name or item ref (`craft-libs#12`) names one of its repos. `autocraft-server repos home-owner [<owner>|none]` shows or sets it (audited as `home-owner`); without the setting the `AUTOCRAFT_HOME_OWNER` environment variable is used. A database that already tracked repos keeps storytold, its home owner until then.
 - Every repo has an explicit owner in its `repos` row. A tracked repo without one is never read or written under a guessed owner: sync records it as failing ("owner unknown"), and GitHub writes to it are refused.
 - Repo names are unique across owners. Tracking `owner/name` is refused when the name is known under another owner, or when it is new and the home owner has a repo of that name. A known bare name means its recorded owner.
