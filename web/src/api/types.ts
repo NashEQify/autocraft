@@ -1136,7 +1136,8 @@ export type TaskStep = {
 };
 export type TaskState = "queued" | "claimed" | "running" | "done" | "failed" | "cancelled" | "lost";
 /** `cpuMs`: the CPU time the step used (build pods only), which over `durationMs` gives its average cores. */
-export type TaskResult = { step: string; exitCode: number | null; durationMs: number; timedOut: boolean; peakMemBytes?: number; cpuMs?: number; oomKilled?: boolean };
+/** `jobs`: the cargo job count a build pod's step ran with when AutoCraft set it from the step's CPU request. */
+export type TaskResult = { step: string; exitCode: number | null; durationMs: number; timedOut: boolean; peakMemBytes?: number; cpuMs?: number; jobs?: number; oomKilled?: boolean };
 export type TaskArtifact = { name: string; bytes: number; contentType: string };
 export type BuildTask = {
   id: number; jobId: number | null; step: string;   // pipeline step that created it

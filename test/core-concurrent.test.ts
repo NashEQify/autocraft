@@ -1135,10 +1135,16 @@ test("concurrent outbox runs send each effect once and an item's effects in orde
     await runOutbox(runners[0]!, now(), { send: recorder(sent) });
     assert.deepEqual(sendProblems(sent, [...second, ...added]), []);
 
-    // A run past its time gives back what it did not send; the next run sends the rest, nothing twice.
+    // A run past its time gives back what it did not send; the next run sends the rest, nothing twice. The time counts from
+    // the run's start, so its reads and claim before the first send come out of it: on a busy machine they alone can take
+    // 40 ms. The budget adds several times what a run with nothing to send takes here, and each send a quarter of the budget,
+    // so the run starts a send and stops well before the twelfth.
+    const idleStart = performance.now();
+    await runOutbox(runners[1]!, now(), { send: recorder([]) });
+    const budgetMs = 40 + Math.ceil(4 * (performance.now() - idleStart));
     sent.length = 0;
     const third = await enqueue(db, outboxEffects("d", 3, 4), now());
-    await runOutbox(runners[1]!, now(), { send: recorder(sent, () => 30), budgetMs: 40, atOnce: 1 });
+    await runOutbox(runners[1]!, now(), { send: recorder(sent, () => Math.max(30, Math.ceil(budgetMs / 4))), budgetMs, atOnce: 1 });
     assert.ok(sent.length > 0 && sent.length < third.length, `sent ${sent.length} of ${third.length} before the time was over`);
     await runOutbox(runners[2]!, now(), { send: recorder(sent, () => 1) });
     assert.deepEqual(sendProblems(sent, third), []);
