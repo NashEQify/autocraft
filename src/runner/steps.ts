@@ -479,6 +479,26 @@ export const STEPS: StepDef[] = [
       return line;
     },
   },
+  {
+    name: "groom",
+    title: "Groom AutoCraft's own issues",
+    description: "Finds the open issues AutoCraft filed itself that a pull request merged into the default branch names, or (on the daily sweep) a commit on the default branch refers to, and has Sonnet check with a checkout of the default branch whether everything the issue asks for is done. Done closes the issue as completed with a comment naming the change; partly comments what is still missing, once per new reference; not done writes nothing. Never touches issues people opened.",
+    stage: runStage("groom"),
+    requires: "operator",
+    models: ["sonnet"],
+    params: [
+      { name: "repo", label: "Repo", kind: "repo", required: true },
+      { name: "sweep", label: "Sweep", kind: "enum", options: ["no", "yes"], default: "no", help: "also read the issues' timelines for commits on the default branch (the daily sweep)" },
+    ],
+    run: async (ctx) => {
+      const { runGroom } = await import("../groom/index.ts");
+      const r = await runGroom(ctx.db, { repo: String(ctx.params.repo), sweep: ctx.params.sweep === "yes", by: byOfJob(ctx.job.requestedBy), onHandled: ctx.handled, stopping: ctx.stopping }, ctx.log);
+      if (r.note) throw new Error(r.note);
+      ctx.usageRun(r.runId);
+      ctx.acted(r.newRefs + r.closed + r.commented + (r.swept ? 1 : 0));
+      return `${r.issues} own open issues, ${r.candidates} with references (${r.newRefs} new); ${r.checked} checked: ${r.done} done, ${r.partly} partly, ${r.notDone} not done, ${r.noAnswer} without an answer, ${r.waiting} waiting; ${r.closed} closed, ${r.commented} commented${r.failed ? `, ${r.failed} writes failed` : ""}`;
+    },
+  },
   // The item core (core v2). Each step does nothing while the core_v2 setting is off; src/runner/core-schedule.ts queues them.
   {
     name: "item",

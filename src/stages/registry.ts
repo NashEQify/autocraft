@@ -107,8 +107,8 @@ export const STAGES: StageDef[] = [
   {
     id: "core", title: "Item work", order: 6, runStage: 6, docSection: "Item work", mode: "steps",
     description: "Carries every item a maintainer started or approved, and every item the automatic merge rule takes, through to merge: one state per item, tasks (review, fix, CI fix, conflict, update, implement, free-form requests) in a workspace session on the item's own branch, one gate for every push, and the merge queue. It stops only for a hard blocker, with one question to the repo's maintainers.",
-    steps: [{ name: "item", maxMin: 10 }, { name: "task", maxMin: 60 }, { name: "effects", maxMin: 15 }, { name: "sweep", maxMin: 15 }, { name: "estimates", maxMin: 15 }, { name: "read", maxMin: 10 }, { name: "workspace-try", maxMin: 160 }],
-    lanes: [],
+    steps: [{ name: "item", maxMin: 10 }, { name: "task", maxMin: 60 }, { name: "effects", maxMin: 15 }, { name: "sweep", maxMin: 15 }, { name: "estimates", maxMin: 15 }, { name: "read", maxMin: 10 }, { name: "workspace-try", maxMin: 160 }, { name: "groom", maxMin: 30 }],
+    lanes: [{ name: "groom", steps: ["groom"], order: 7 }],
     models: [
       { model: "opus", use: "Reviews, fixes and implements in the item's workspace session", remark: "Every claim of a review needs path:line" },
       { model: "sonnet", use: "Fixes, CI fixes and conflict merges in the item's workspace session" },
@@ -116,10 +116,11 @@ export const STAGES: StageDef[] = [
       { model: "opus", use: "Proves a review takeover's changes point by point before the review is dismissed", remark: "Every point needs path:line, checked at the head" },
       { model: "haiku", use: "Reads a free-form answer or command where Jev is unsure" },
       { model: "jev", use: "Reads free-form answers and commands first" },
+      { model: "sonnet", use: "Checks whether the work an issue AutoCraft filed asks for landed on the default branch", remark: "Every place of its evidence needs path:line, checked at the default branch head" },
     ],
     promptIds: [
       "item.session", "task.review.full", "task.review.delta", "task.review.final", "task.review.post-merge", "task.review.issue", "task.investigate",
-      "task.fix", "task.ci-fix", "task.conflict", "task.implement", "task.do", "interactive.ask", "task.push-check", "takeover.classify", "takeover.proof",
+      "task.fix", "task.ci-fix", "task.conflict", "task.implement", "task.do", "interactive.ask", "task.push-check", "takeover.classify", "takeover.proof", "groom.confirm",
     ],
     promptStage: "Item work",
     writes: [
@@ -128,6 +129,7 @@ export const STAGES: StageDef[] = [
       { what: "Merge, directly when its CI is fresh or in a batch", approval: "merge" },
       { what: "Approval of held workflow runs, and reruns of failed CI jobs", approval: "ci" },
       { what: "Review comment, follow-up issue, question to the author or the maintainers", approval: "comment" },
+      { what: "Close of an issue AutoCraft filed whose work landed on the default branch, with a comment; a comment on what is still missing", approval: "comment" },
     ],
     person: "Hard blockers only: scope, author work nobody approved, a step failing twice",
   },
