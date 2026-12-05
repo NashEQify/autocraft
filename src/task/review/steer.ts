@@ -7,8 +7,9 @@
 import type { Db } from "../../db/index.ts";
 import type { ItemKey } from "../../item/contract.ts";
 import type { ReviewSteer, Task } from "../contract.ts";
-import { loadSteerRecord, loadTask, saveSteerRecord } from "../../data/task/index.ts";
-import { loadSteers } from "../../data/runners/index.ts";
+import { loadSteerRecord, loadTask, saveSteerRecord, updateSteerRecord } from "../../data/task/index.ts";
+import { loadCalls, loadSteers } from "../../data/runners/index.ts";
+import { getWorkspace } from "../../build/workspaces.ts";
 import { readConfig, SETTINGS } from "../../data/control/index.ts";
 import { steerCall, type SteerResult } from "../../remote/steer.ts";
 import { liveWorkOf } from "../stop.ts";
@@ -25,6 +26,8 @@ export type SteerReviewDeps = {
   enabled(db: Db): Promise<boolean>;
   /** What the commits from `from` up to `to` changed in the PR's own diff (ownDelta). */
   delta(db: Db, task: Task, from: string, to: string): Promise<Delta | Unseparated>;
+  /** Whether the workspace is ready now: a parked one is not resumed for a steer (placeInputs would wait for it up to its ready limit). */
+  ready(db: Db, workspaceId: number): Promise<boolean>;
   /** Writes files into the review's workspace (placeInputs). */
   place(db: Db, ws: WorkspaceRef, task: Task, files: InputFile[]): Promise<void>;
   /** Queues a message for a running call (steerCall). */
@@ -36,6 +39,7 @@ export type SteerReviewDeps = {
 export const steerReviewDeps: SteerReviewDeps = {
   enabled: async (db) => (await readConfig(db, [SETTINGS.callSteering.name])).callSteering,
   delta: (db, task, from, to) => ownDelta(db, task, from, to),
+  ready: async (db, id) => (await getWorkspace(db, id))?.state === "ready",
   place: (db, ws, task, files) => placeInputs(db, ws, { task }, files),
   steer: (db, callId, text, by) => steerCall(db, callId, text, by),
   now: () => Date.now(),
@@ -76,8 +80,9 @@ export async function steerKeptReviews(db: Db, item: ItemKey, taskIds: readonly 
 /**
  * Steers the running review `taskId` to `to`. Its newest open run keeps the steer record. Commits that leave the PR's own diff as it
  * was (a merge of the base branch, a rebase) are covered with no message, as a delta review accepts them without a model call;
- * commits that cannot be told apart from the rest of the PR, or a run with no workspace yet, record nothing. Otherwise the delta is
- * placed in the workspace, the record is saved, and only then are the live calls listed and steered: a call queued after the
+ * commits that cannot be told apart from the rest of the PR, a run with no workspace yet, or a workspace that is not ready (the
+ * launcher parks it while the run waits on a queued call, which the steer could not reach, and the push's step must not wait for it
+ * to come back), record nothing. Otherwise the delta is placed in the workspace, the record is saved, and only then are the live calls listed and steered: a call queued after the
  * save carries the note in its prompt (steerTracker). A later push replaces the record. Returns the record, or null.
  */
 export async function steerReview(db: Db, taskId: number, to: string, deps: SteerReviewDeps = steerReviewDeps): Promise<ReviewSteer | null> {
@@ -101,6 +106,10 @@ export async function steerReview(db: Db, taskId: number, to: string, deps: Stee
     deps.log(`review task ${taskId} not steered to ${short(to)}: its run has no workspace yet`);
     return null;
   }
+  if (!(await deps.ready(db, Number(ws)))) {
+    deps.log(`review task ${taskId} not steered to ${short(to)}: its workspace is not ready (parked, or not running)`);
+    return null;
+  }
   await deps.place(db, { id: ws, repo: task.item.repo, head: from }, task, [{ path: NEW_COMMITS_PATH, text: d.delta }]);
   const record: ReviewSteer = { from, to, at: deps.now(), calls: [], missed: [] };
   if (!(await saveSteerRecord(db, run.id, record))) return null;
@@ -115,7 +124,9 @@ export async function steerReview(db: Db, taskId: number, to: string, deps: Stee
     }
   }
   record.done = true;
-  return (await saveSteerRecord(db, run.id, record)) ? record : null;
+  // The run's executor may have marked the record meanwhile (SteerTracker): only what the steer found is added to it.
+  const saved = await updateSteerRecord(db, run.id, (cur) => (cur.at === record.at && cur.to === record.to ? { ...cur, calls: record.calls, missed: record.missed, done: true } : null));
+  return saved ? record : null;
 }
 
 /**
@@ -127,21 +138,31 @@ export type SteerTracker = { wrap(turn: SessionDeps["turn"]): SessionDeps["turn"
 /**
  * The steering of one review run's executor. A turn asked while the run has a steer record (and its commits change the PR's own
  * diff) gets the record's note: a fresh call in its prompt, a follow-up only when the session it continues was neither steered nor
- * noted, and the prompt of a fresh call a follow-up falls back to always. When a turn returns, a call that took no note of the
- * record then in force and is not among its steered calls (it ran while the record was being written) marks that record as not
- * taken. An adopted call (queued before a restart) is informed only when the record steered it.
+ * noted; the prompt of a fresh call a follow-up falls back to always has it. When a turn returns, a call that took no note of the
+ * record then in force and is not among its steered calls (it ran while the record was being written) marks that record `untaken`;
+ * a turn whose calls all took the note marks it `informed`. The marks are kept in the record, so a run that parked or restarted
+ * in between still knows them. An adopted call (queued before a restart) is informed only when the record steered it. A record
+ * that cannot be read or marked counts as not covered: `steeredTo` then claims nothing.
  *
  * `steeredTo`: the record's new head when its writing ended (`done`) and the commits leave the own diff as it was, or else nothing was
- * missed, no call ran past it uninformed, every steered call's message was delivered, and at least one call took the new commits.
+ * missed, no call ran past it uninformed, every steered call's message was delivered to the lease that produced the call's reply
+ * (a call run again on a later lease did not read it), and at least one call took the new commits.
  */
 export function steerTracker(db: Db, task: Task, runId: number): SteerTracker {
+  // The record (its `at`) each call of this executor took the note of, for a follow-up that continues one of them.
   const informed = new Map<number, number>();
-  const untaken = new Set<number>();
+  let unsure = false;
   const active = async (): Promise<ReviewSteer | null> => {
-    const r = await loadSteerRecord(db, runId).catch(() => null);
+    const r = await loadSteerRecord(db, runId).catch(() => { unsure = true; return undefined; });
     return r && !r.unchanged ? r : null;
   };
   const steered = (r: ReviewSteer, id: number): boolean => r.calls.some((c) => c.id === id);
+  /** Marks the record `at` in the store; a record that is gone or was replaced needs none, any other failure is unsure. */
+  const mark = async (at: number, marks: Pick<ReviewSteer, "untaken" | "informed">): Promise<void> => {
+    let replaced = false;
+    const ok = await updateSteerRecord(db, runId, (cur) => { if (cur.at !== at) { replaced = true; return null; } return { ...cur, ...marks }; }).catch(() => false);
+    if (!ok && !replaced && marks.untaken) unsure = true;
+  };
   const wrap = (inner: SessionDeps["turn"]): SessionDeps["turn"] => async (o: TurnRequest) => {
     const r = await active();
     const ids: number[] = o.adopt !== undefined ? [Number(o.adopt)] : [];
@@ -154,15 +175,20 @@ export function steerTracker(db: Db, task: Task, runId: number): SteerTracker {
       const note = steerNote(r, task.scope);
       const from = o.resume === null ? null : Number(o.resume);
       const carried = from !== null && (steered(r, from) || informed.get(from) === r.at);
-      req = { ...req, ...(!carried && { prompt: `${o.prompt}\n\n${note}` }), ...(o.fresh !== undefined && { fresh: `${o.fresh}\n\n${note}` }) };
+      // A follow-up that falls back to a fresh call queues `fresh` (or else its own prompt): that call takes the note too.
+      const fresh = o.fresh !== undefined ? `${o.fresh}\n\n${note}` : carried ? `${o.prompt}\n\n${note}` : undefined;
+      req = { ...req, ...(!carried && { prompt: `${o.prompt}\n\n${note}` }), ...(fresh !== undefined && { fresh }) };
     }
     const reply = await inner(req);
     ids.push(Number(reply.callId));
     const now = await active();
+    let late = false;
     for (const id of new Set(ids)) {
       if (at !== null) informed.set(id, at);
-      if (now && at !== now.at && !steered(now, id)) untaken.add(now.at);
+      if (now && at !== now.at && !steered(now, id)) late = true;
     }
+    if (at !== null) await mark(at, { informed: true });
+    if (now && late) await mark(now.at, { untaken: true });
     return reply;
   };
   return {
@@ -171,12 +197,19 @@ export function steerTracker(db: Db, task: Task, runId: number): SteerTracker {
       const r = await loadSteerRecord(db, runId).catch(() => null);
       if (!r?.done) return null;
       if (r.unchanged) return r.to;
-      if (r.missed.length || untaken.has(r.at)) return null;
-      for (const c of r.calls) {
-        const m = (await loadSteers(db, c.id)).find((x) => x.seq === c.seq);
-        if (m?.state !== "delivered") return null;
+      if (unsure || r.missed.length || r.untaken) return null;
+      if (r.calls.length) {
+        const calls = await loadCalls(db, r.calls.map((c) => c.id));
+        const messages = new Map<number, Awaited<ReturnType<typeof loadSteers>>>();
+        for (const c of r.calls) {
+          if (!messages.has(c.id)) messages.set(c.id, await loadSteers(db, c.id));
+          const m = messages.get(c.id)!.find((x) => x.seq === c.seq);
+          // A call whose lease ended and was run again on another lease started from its original bundle: its message went to the first.
+          const leasedAt = calls.get(c.id)?.leasedAt ?? null;
+          if (m?.state !== "delivered" || leasedAt === null || leasedAt > m.createdAt) return null;
+        }
       }
-      return r.calls.length || [...informed.values()].includes(r.at) ? r.to : null;
+      return r.calls.length || r.informed || [...informed.values()].includes(r.at) ? r.to : null;
     },
   };
 }

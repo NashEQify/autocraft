@@ -11,6 +11,7 @@ import { addLogin } from "../src/access.ts";
 import { writeSetting } from "../src/data/control/index.ts";
 import { createToken } from "../src/dash/mcp/tokens.ts";
 import { insertRun, insertTask, loadSteerRecord, loadTask, moveTask, noteRun } from "../src/data/task/index.ts";
+import { unlease } from "../src/data/runners/calls-unlease.ts";
 import { claimCall, enqueueCall, leaseHeartbeat, parseClaim, submitCall, type Caller } from "../src/remote/calls.ts";
 import { PROTOCOL_VERSION, STEER_TEXT_MAX, type TaskBundle } from "../src/remote/protocol.ts";
 import { steerState } from "../src/remote/steer.ts";
@@ -154,6 +155,7 @@ test("with no live call, the review covers the new head only through a call that
   await tracker.wrap(inner(prompts, "900003"))(turnOf(idle.task, idle.run));
   assert.ok(prompts[0]!.includes(NEW_COMMITS_PATH));
   assert.equal(await tracker.steeredTo(), B, "the integrator queued after the steer read them");
+  assert.equal(await steerTracker(db, idle.task, idle.run.id).steeredTo(), B, "the executor of a run that parked and resumed knows it");
 
   const racing = await review({ calls: false, scope: "delta" });
   const raced = steerTracker(db, racing.task, racing.run.id);
@@ -162,7 +164,72 @@ test("with no live call, the review covers the new head only through a call that
   await raced.wrap(inner(seen, "900004", async () => { await steerReview(db, racing.task.id, B, deps().d); }))(turnOf(racing.task, racing.run));
   assert.equal(seen[0], "Review the pull request.");
   assert.equal(await raced.steeredTo(), null, "a call that ran past the steer uninformed");
+  assert.equal(await steerTracker(db, racing.task, racing.run.id).steeredTo(), null, "the executor of a run that parked and resumed knows it too");
   const note = await raced.wrap(inner(seen, "900005"))(turnOf(racing.task, racing.run));
   assert.ok(note && /verdict on whether the commits are accepted/.test(seen[1]!), "a delta review's note says its verdict covers them");
   assert.equal(await raced.steeredTo(), null, "a later informed call does not undo the miss");
+});
+
+test("a call run again on a later lease did not read the message its first lease took", async () => {
+  const r = await review({ calls: false });
+  const call = await leased({ ws: r.ws });
+  await db.run(db.k.updateTable("task_runs").set({ call_id: String(call.id) }).where("id", "=", r.run.id));
+  await steerReview(db, r.task.id, B, deps().d);
+  await leaseHeartbeat(db, call.secret, { phase: "running", steerAck: 1 });
+  const hash = (await db.get(db.k.selectFrom("remote_calls").select("lease_secret_hash").where("id", "=", call.id)))!.lease_secret_hash!;
+  assert.equal(await steerTracker(db, r.task, r.run.id).steeredTo(), B, "delivered on the lease that ran it");
+  // The lease ends and the call goes back to the queue: the next lease starts from the original bundle, with no note.
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.ok(await unlease(db, { id: call.id, runId: null, hash }, "the runner gave it back", Date.now()));
+  const body = { requestId: `review-steer-again-${call.id}`, protocol: PROTOCOL_VERSION, helperVersion: "1.16.0", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" }, steer: true };
+  const again = (await claimCall(db, caller, parseClaim(body), async () => true)).lease;
+  assert.ok(again && again.id === call.id, "the same call is leased again");
+  await end(again.secret);
+  assert.equal(await steerTracker(db, r.task, r.run.id).steeredTo(), null, "the reply came from a lease that was never told");
+});
+
+test("a follow-up that falls back to a fresh call, and a failed read of the record, do not count as covered", async () => {
+  const r = await review();
+  await steerReview(db, r.task.id, B, deps().d);
+  for (const c of r.calls) await leaseHeartbeat(db, c.secret, { phase: "running", steerAck: 1 });
+  const tracker = steerTracker(db, r.task, r.run.id);
+  // A follow-up of a steered session carries no note in its prompt, but the fresh call it may fall back to does.
+  const asked: TurnRequest[] = [];
+  const seen = async (o: TurnRequest): Promise<TurnReply> => { asked.push(o); await o.queued?.("900010"); return { callId: "900010", report: null, cost: 0 }; };
+  await tracker.wrap(seen)(turnOf(r.task, r.run, String(r.calls[1]!.id)));
+  assert.equal(asked[0]!.prompt, "Review the pull request.");
+  assert.ok(asked[0]!.fresh?.startsWith("Review the pull request.") && asked[0]!.fresh.includes(NEW_COMMITS_PATH), "the fallback call is told");
+  assert.equal(await tracker.steeredTo(), B);
+
+  // A record that cannot be read when a turn ends is not covered, though a read at the run's end works.
+  let broken = false;
+  const flaky = new Proxy(db, {
+    get: (t, k) => {
+      if (k === "get" && broken) return async () => { throw new Error("read failed"); };
+      const v: unknown = Reflect.get(t, k);
+      return typeof v === "function" ? v.bind(t) : v;
+    },
+  });
+  const unread = steerTracker(flaky, r.task, r.run.id);
+  await unread.wrap(async (o) => { await o.queued?.("900011"); broken = true; return { callId: "900011", report: null, cost: 0 }; })(turnOf(r.task, r.run));
+  broken = false;
+  assert.equal(await unread.steeredTo(), null);
+  for (const c of r.calls) await end(c.secret);
+});
+
+test("a call that has ended is not listed, and a parked workspace is not steered", async () => {
+  const done = await review({ calls: false });
+  const call = await leased({ ws: done.ws });
+  await db.run(db.k.updateTable("task_runs").set({ call_id: String(call.id) }).where("id", "=", done.run.id));
+  await end(call.secret);
+  const { liveWorkOf } = await import("../src/task/stop.ts");
+  assert.deepEqual((await liveWorkOf(db, done.task)).callIds, [], "the run's last call has finished");
+
+  const parked = await review();
+  await db.run(db.k.updateTable("workspaces").set({ state: "parked" }).where("id", "=", parked.ws));
+  const { d, placed } = deps();
+  assert.equal(await steerReview(db, parked.task.id, B, d), null);
+  assert.deepEqual(placed, [], "nothing is placed in a parked workspace");
+  assert.equal(await loadSteerRecord(db, parked.run.id), null);
+  for (const c of parked.calls) { assert.deepEqual(await steerState(db, c.id), []); await end(c.secret); }
 });

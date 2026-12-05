@@ -758,9 +758,11 @@ export type PassRecord = { plan: unknown; calls: Record<string, { call: string; 
  * How a review run kept through someone else's push was steered to the new head (task_runs.steer_record, src/task/review/steer.ts):
  * the reviewed head `from`, the new head `to`, when (`at`, epoch ms), each live call that took the message with its seq, and the
  * live calls that could not take it (`missed`). `done`: every live call was tried. `unchanged`: the new commits leave the pull
- * request's own diff as it was, so the review covers `to` with no message.
+ * request's own diff as it was, so the review covers `to` with no message. The run's executor marks what its own calls did (the
+ * record is the one place that survives a park or restart): `informed`, a call took the record's note in its prompt; `untaken`, a
+ * call ran past the record with no note and was not steered.
  */
-export type ReviewSteer = { from: string; to: string; at: number; calls: { id: number; seq: number }[]; missed: number[]; done?: true; unchanged?: true };
+export type ReviewSteer = { from: string; to: string; at: number; calls: { id: number; seq: number }[]; missed: number[]; done?: true; unchanged?: true; untaken?: true; informed?: true };
 
 /** The report a session returns (design 3.1). */
 /** A car triage session's verdict (TaskResult.carTriage). */

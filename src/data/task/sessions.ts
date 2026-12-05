@@ -139,6 +139,27 @@ export async function saveSteerRecord(db: Db, runId: number, record: ReviewSteer
   return !!r;
 }
 
+/**
+ * Changes a live run's steer record in place: `change` gets the stored record and returns the new one, or null to leave it. The
+ * write is a compare-and-set on the text read, so two writers (the steer, and the review's executor marking what its calls took)
+ * never overwrite each other; it reads again when another writer got in first. False when nothing was written: no record, the run
+ * has ended, `change` declined, or it kept losing the race.
+ */
+export async function updateSteerRecord(db: Db, runId: number, change: (r: ReviewSteer) => ReviewSteer | null): Promise<boolean> {
+  const q = queryDb(db);
+  for (let i = 0; i < 5; i++) {
+    const row = await q.get(q.k.selectFrom("main.task_runs").select(["steer_record", "ended_at"]).where("id", "=", runId));
+    const cur = row && row.ended_at === null ? parse<ReviewSteer>(row.steer_record) : null;
+    if (!row || !cur) return false;
+    const next = change(cur);
+    if (next === null) return false;
+    const r = await retryRows(db, () => atomically(db, 1, async () => await q.get(q.k.updateTable("main.task_runs").set({ steer_record: JSON.stringify(next) })
+      .where("id", "=", runId).where("ended_at", "is", null).where("steer_record", "=", row.steer_record).returning("id"))));
+    if (r) return true;
+  }
+  return false;
+}
+
 /** The turns of a task's runs cut by a renewal of their Task Runner's harness login (task_runs.login_cuts). 1 statement. */
 export async function loginCutsOf(db: Db, taskId: number): Promise<number> {
   const q = queryDb(db);

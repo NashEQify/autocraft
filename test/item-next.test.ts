@@ -1104,7 +1104,7 @@ describe("next() on a pull request", () => {
     assert.equal(applyIntent(r, { item: r.item, at: NOW, kind: "head-moved", head: c, own: false, pusher: "lee" }, { facts: at(r, a, onB.live, []), kept: new Set() }).steer, undefined, "a rewrite steers nothing");
 
     const none = { pushing: null, readOnly: [] };
-    const result = { summary: "One finding", recommendation: { text: "Merge it", commands: [] }, steeredTo: b };
+    const result = { summary: "Nothing to fix", recommendation: { text: "Merge it", commands: [] }, steeredTo: b };
     const ended = applyIntent(r, { item: r.item, at: NOW, kind: "run-ended", taskId: running.id, runId: 1 }, { facts: onB, task: running, end: { end: "outcome", outcome: "replied", result } });
     assert.equal(ended.row.acceptedHead, b, "the commits it read are accepted");
     const reviewed = { ...running, state: "done" as const, outcome: "replied" as const, result, endedAt: NOW };
@@ -1113,6 +1113,14 @@ describe("next() on a pull request", () => {
     assert.deepEqual(reviewFacts(ended.row, b, [reviewed], []).fullHeads, [b], "a full review read the new head");
     const later = decide(at(ended.row, c, none, [reviewed]));
     assert.ok(later.type === "start-task" && later.task.scope === "delta" && later.task.trigger.from === b, "a push after it gets a delta from the steered head");
+
+    // A steered full review that flags something, or ends with a question, has no accept verdict on the new commits: the accepted head stays.
+    const flagged = { summary: "One finding", findings: [{ title: "A bug", detail: "It breaks", blocking: true }], steeredTo: b };
+    const flaggedEnd = applyIntent(r, { item: r.item, at: NOW, kind: "run-ended", taskId: running.id, runId: 1 }, { facts: onB, task: running, end: { end: "outcome", outcome: "replied", result: flagged } });
+    assert.equal(flaggedEnd.row.acceptedHead, a, "a finding leaves the accepted head");
+    const asked = { summary: "Unclear", question: { kind: "decision" as const, text: "Is this wanted?", recommendation: [], options: [] }, steeredTo: b };
+    const askedEnd = applyIntent(r, { item: r.item, at: NOW, kind: "run-ended", taskId: running.id, runId: 1 }, { facts: onB, task: running, end: { end: "outcome", outcome: "needs-decision", result: asked } });
+    assert.equal(askedEnd.row.acceptedHead, a, "a question leaves the accepted head");
 
     // A review that started at a head nobody accepted leaves the accepted head: the delta from it still runs.
     const elsewhere = applyIntent(row({ ...r, acceptedHead: "a999999" }), { item: r.item, at: NOW, kind: "run-ended", taskId: running.id, runId: 1 }, { facts: onB, task: running, end: { end: "outcome", outcome: "replied", result } });

@@ -341,11 +341,12 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
           it.line = `${event.pusher ?? "Someone"} pushed ${short(event.head)}, under our push ${short(from)}: the branch went back${again.length ? `; part${again.length > 1 ? "s" : ""} ${again.join(", ")} planned again` : ""}`;
         }
         if (goesOn.length) {
-          // Its live calls are steered to the new commits after the commit; a delta review follows only when one could not take them.
+          // Its live calls are sent the new commits after the commit when steering can reach them (steerKeptReviews); otherwise, or
+          // when the review ends with a finding or a question, the delta review of the commits follows it.
           it.steer = { taskIds: goesOn.map((t) => t.id), head: event.head };
           const which = goesOn.map((t) => `review task ${t.id} goes on at ${short(t.headAtStart)}`).join(", ");
           const many = goesOn.length > 1;
-          const after = `${which}, steered to the new commits; they are reviewed after ${many ? "them" : "it"} if ${many ? "they" : "it"} cannot take them`;
+          const after = `${which}; its calls are sent the new commits where they can take them, and the commits are reviewed after ${many ? "them" : "it"} where ${many ? "they" : "it"} cannot`;
           // The branch going back sets a line of its own: the review's goes after it.
           it.line = it.line === null ? `${event.pusher ?? "Someone"} pushed ${short(event.head)}; ${after}` : `${it.line}; ${after}`;
         }
@@ -778,7 +779,6 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
       // A full review's recommended fixes are planned before the question; the answer's commands (drop, close, hold) still win.
       addFindings(row, task, result, result.recommendation);
       reviewEnds(row, task, result, true);
-      steeredOn(row, task, result);
       const q = result.question;
       const text = q?.text ?? result.summary;
       // A review takeover that read the reviews as an objection to the scope or design asks until they no longer hold the PR.
@@ -798,10 +798,13 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
 /**
  * A review of a pull request other than a delta review, kept through someone else's push and steered to its newer head
  * (TaskResult.steeredTo), that started at the accepted head: it read the commits up to that head, so they are accepted as a delta
- * review's acceptance would, and no delta review of them follows (check 8). A review that started elsewhere leaves the accepted head.
+ * review's acceptance would, and no delta review of them follows (check 8). A full review has no accept/reject verdict, so only one
+ * that ended with no finding and no question moves the accepted head; one that flags something leaves it, and the delta review of
+ * the commits (and its verdict) follows. A review that started elsewhere leaves the accepted head too.
  */
 function steeredOn(row: ItemRow, task: Task, result: TaskResult): void {
   if (!result.steeredTo || row.kind !== "pr" || task.kind !== "review" || task.scope === "delta" || task.scope === "post-merge") return;
+  if (result.question || result.findings?.length) return;
   if (task.headAtStart !== null && task.headAtStart === row.acceptedHead) row.acceptedHead = result.steeredTo;
 }
 

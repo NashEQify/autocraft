@@ -9,7 +9,7 @@ import type { Db } from "../db/index.ts";
 import type { ItemKey } from "../item/contract.ts";
 import type { ItemSession, Task, TaskRun } from "./contract.ts";
 import { endSessionRow, liveTasks, loadTask, runsOf, sessionsOf } from "../data/task/index.ts";
-import { withdrawWorkCalls } from "../data/runners/index.ts";
+import { loadCalls, withdrawWorkCalls } from "../data/runners/index.ts";
 import { cancelTasks, liveBoundCalls, loadOpenTasks, loadWorkspaces } from "../data/build/index.ts";
 import { endWorkspace } from "../build/workspaces.ts";
 import { LICENCES_STEP, LINT_STEP } from "./build-check.ts";
@@ -49,14 +49,17 @@ async function endSessionWork(db: Db, s: ItemSession, at: string, reason: string
 }
 
 /**
- * What a task holds outside its row: its open runs, its live session, the workspaces they work in, and the model calls of its open
- * runs and those bound to the workspaces (the session's call and its read-only siblings).
+ * What a task holds outside its row: its open runs, its live session, the workspaces they work in, and the live model calls (queued
+ * or leased) of its open runs and those bound to the workspaces (the session's call and its read-only siblings). A run's last call
+ * that has ended, as it has between the turns of a multi-turn run, is not listed.
  */
 export async function liveWorkOf(db: Db, task: Task): Promise<{ runs: TaskRun[]; sessions: ItemSession[]; workspaceIds: number[]; callIds: number[] }> {
   const sessions = task.sessionId === null ? [] : (await sessionsOf(db, task.item)).filter((s) => s.id === task.sessionId && s.state === "live");
   const runs = (await runsOf(db, task.id)).filter((r) => r.endedAt === null);
   const workspaceIds = [...runs.flatMap((r) => (r.workspaceId === null ? [] : [Number(r.workspaceId)])), ...sessions.flatMap((s) => (s.workspaceId === null ? [] : [Number(s.workspaceId)]))];
-  const callIds = [...new Set([...await boundCalls(db, workspaceIds), ...runs.flatMap((r) => (r.callId === null ? [] : [Number(r.callId)]))])];
+  const runCalls = [...new Set(runs.flatMap((r) => (r.callId === null ? [] : [Number(r.callId)])))];
+  const open = [...(await loadCalls(db, runCalls)).values()].filter((c) => c.state === "queued" || c.state === "leased").map((c) => c.id);
+  const callIds = [...new Set([...await boundCalls(db, workspaceIds), ...open])];
   return { runs, sessions, workspaceIds, callIds };
 }
 
