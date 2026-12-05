@@ -4,13 +4,20 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { connectDb } from "./helpers/raw-db.ts";
+import { pgSuite } from "./pg-suite.ts";
 
-test("a test's database survives a moment in which its event loop is empty", async () => {
+test("a test's database survives a moment in which its event loop is empty", { skip: pgSuite ? false : "Postgres only: databases are dropped by test/pg-suite.ts, SQLite has nothing to drop" }, async () => {
+  let emptied = false;
+  process.once("beforeExit", () => {
+    emptied = true;
+  });
   const db = await connectDb(":memory:");
   try {
     await db.script("CREATE TABLE idle_probe (v TEXT NOT NULL); INSERT INTO idle_probe (v) VALUES ('kept');");
     // Nothing holds the loop open while this waits: the timer is unref'd and the other promise has no handle.
     await Promise.race([new Promise<void>((r) => setTimeout(r, 0).unref()), new Promise<never>(() => {})]);
+    // Without this the race never emptied the loop, and the test would pass without testing anything.
+    assert.ok(emptied, "'beforeExit' did not fire during the race: something held the event loop open");
     // A ref'd wait, long enough for a drop started in that moment to finish, so a regression fails every time.
     await sleep(1000);
     assert.deepEqual(await db.prepare("SELECT v FROM idle_probe").all(), [{ v: "kept" }]);
