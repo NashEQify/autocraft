@@ -11,6 +11,7 @@ import * as taskData from "../data/task/index.ts";
 import { mergeCallLive } from "../merge/adapter.ts";
 import { recheckItem, reduceItem, stateOf } from "./reduce.ts";
 import { liftPostMergeTrips } from "./merge-breaker.ts";
+import { currentScope, JobEndedError } from "../runner/job-scope.ts";
 
 export const SWEEP_EVERY_MS = 10 * 60_000;
 /**
@@ -19,7 +20,8 @@ export const SWEEP_EVERY_MS = 10 * 60_000;
  */
 export const STRANDED_GRACE_MS = 30 * 60_000;
 
-export type Violation = { item: ItemKey; invariant: "I1" | "I2" | "I3" | "I4" | "I5" | "I8" | "I10"; detail: string };
+/** `reduce`: the item's reducer step threw; the sweep went on with the other items. */
+export type Violation = { item: ItemKey; invariant: "I1" | "I2" | "I3" | "I4" | "I5" | "I8" | "I10" | "reduce"; detail: string };
 export type SweepReport = { checked: number; corrected: { item: ItemKey; waitKind: WaitKind | null }[]; violations: Violation[] };
 /** How far a sweep's re-runs got: the last item re-run (in repo, number order) and the report until then. */
 export type SweepCursor = { after: ItemKey; checked: number; corrected: SweepReport["corrected"] };
@@ -83,11 +85,23 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
 
   // Rows in any state whose end or reopening on GitHub never reached the core (a lost event, a write that sent none): the
   // event the mirror shows, applied first so the re-runs below see the result.
+  // One item's step that throws is reported and skipped: it must not stop the sweep for every other item. A stopped job's
+  // sweep stops (its cursor resumes it).
+  const failed = (item: ItemKey, what: string, e: unknown): void => {
+    if (e instanceof JobEndedError || currentScope()?.ended) throw e;
+    const why = e instanceof Error ? e.message : String(e);
+    console.error(`sweep: ${what} of ${itemId(item)} failed: ${why}`);
+    report.violations.push({ item, invariant: "reduce", detail: `${what} failed: ${why}` });
+  };
   for (const r of await d.rowsOffMirror(db)) {
     const event: ItemEvent = r.github === "OPEN" ? { item: r.item, at: now, key: `reopened:${r.updatedAt ?? now}`, kind: "reopened" }
       : r.github === "MERGED" ? { item: r.item, at: now, kind: "merged", by: r.mergedBy, sha: null } : { item: r.item, at: now, kind: "closed", by: null };
-    const done = await d.reduceItem(db, event);
-    if (done.after !== r.state) report.corrected.push({ item: r.item, waitKind: null });
+    try {
+      const done = await d.reduceItem(db, event);
+      if (done.after !== r.state) report.corrected.push({ item: r.item, waitKind: null });
+    } catch (e) {
+      failed(r.item, `the ${event.kind} event the mirror shows`, e);
+    }
   }
 
   // Tasks running with no open run, whose end the reducer never applied: no executor will end them, and their items stay working
@@ -106,14 +120,18 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
   let unsaved = 0;
   for await (const page of pages(db, d, SWEPT_STATES, o.from?.after)) {
     for (const item of page) {
-      const before = await d.loadItemRow(db, item);
-      if (before) {
-        const r = await d.recheckItem(db, item, now);
-        report.checked++;
-        const wait = stateOf(r.next, before).wait;
-        if (r.after !== before.state || (before.state === "waiting" && (wait?.kind !== before.wait?.kind || wait?.ref !== before.wait?.ref))) {
-          report.corrected.push({ item, waitKind: before.wait?.kind ?? null });
+      try {
+        const before = await d.loadItemRow(db, item);
+        if (before) {
+          report.checked++;
+          const r = await d.recheckItem(db, item, now);
+          const wait = stateOf(r.next, before).wait;
+          if (r.after !== before.state || (before.state === "waiting" && (wait?.kind !== before.wait?.kind || wait?.ref !== before.wait?.ref))) {
+            report.corrected.push({ item, waitKind: before.wait?.kind ?? null });
+          }
         }
+      } catch (e) {
+        failed(item, "the re-run", e);
       }
       if (o.save && ++unsaved >= CURSOR_EVERY) {
         unsaved = 0;

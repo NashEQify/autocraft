@@ -149,7 +149,7 @@ export async function pollMainCi(db: Db, client: Querier, only?: string, log: (l
     log(`main-ci: core event: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
   }
   // A new head, or a new toolchain image of the warm producer, queues the repo's warm build.
-  const warm = await warmPass(db);
+  const warm = await warmPass(db, { log });
   log(`main-ci: ${heads} heads of ${repos.length} repos${warm ? `; ${warm} warm build${warm === 1 ? "" : "s"} queued` : ""}`);
   return { repos: repos.length, heads };
 }

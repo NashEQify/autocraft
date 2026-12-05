@@ -16,7 +16,7 @@ import { warmKeyOf } from "../src/build/tasks.ts";
 import { WARM_COPY_CONTAINER } from "../src/build/warm-mount.ts";
 import { recordWarmBytes } from "../src/build/warm-queue.ts";
 import { WarmStatus } from "../src/build/warm-status.ts";
-import { WARM_NODE_TRIES, WARM_PLACE_MS, workspacePass, WorkspaceState } from "../src/build/workspace-launch.ts";
+import { WARM_FULL_MARK_MS, WARM_NODE_TRIES, WARM_PLACE_MS, workspacePass, WorkspaceState } from "../src/build/workspace-launch.ts";
 import { LAYOUT_CI, WARM_CHANGED_FILES, warmOf, workspaceEnvHash } from "../src/build/workspace-layout.ts";
 import { WS_POD_PATH } from "../src/build/workspace.ts";
 import { createWorkspace, endWorkspace, getWorkspace } from "../src/build/workspaces.ts";
@@ -313,4 +313,19 @@ test("when no other warm node's version fits the target, a full warm node leads 
   assert.equal(warmOf(w)!.use!.cargoOnly, true);
   assert.equal(w.warm_commit, null, "the target is cold");
   assert.match(warmOf(w)!.why!, /node-c had no room.*Cargo\.lock/);
+});
+
+test("a warm node that had no room is passed over while another warm node is free, until its mark expires", async () => {
+  warmNodes = ["node-x", "node-y"];
+  listNodes = async () => warmNodes.map((n) => knode(n));
+  const a = await startOn("nodes");
+  const full = (await warmNodeOf(a))!;
+  const other = (await noRoom(a))!;
+  assert.notEqual(other, full);
+  const b = await startOn("nodes");
+  assert.equal(await warmNodeOf(b), other, "the node with fewer workspaces had no room");
+  clock += WARM_FULL_MARK_MS + 1000;
+  const c = await startOn("nodes");
+  assert.equal(await warmNodeOf(c), full, "the expired mark leaves the fewest-workspaces order");
+  for (const id of [a, b, c]) await endWorkspace(db, id, clock);
 });

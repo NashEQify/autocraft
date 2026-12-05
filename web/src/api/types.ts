@@ -1082,7 +1082,7 @@ export type KubeSettings = {
   capacity: "cluster" | "fixed";
   /** CPU and memory per node that capacity leaves free for others. */
   nodeReserveCpu: string; nodeReserveMemory: string;
-  /** The priority class of every build pod; null: the cluster's default. */
+  /** An operator's priority class for every build pod; null: each pod's own class (src/build/pods.ts buildPriorityClass). */
   priorityClassName: string | null;
   /** Size and storage class of the task's volume. */
   storage: string; storageClass: string;
@@ -1090,6 +1090,10 @@ export type KubeSettings = {
   deadlineSec: number;
   /** Longest one step may run, below its own limit. */
   maxStepSec: number;
+  /** The wall time a test step's CPU request is sized for, from its measured CPU-seconds (src/build/pods.ts testStepCpu); never enforced. */
+  testTargetSec: number;
+  /** The most cores a test step requests (at least cpuRequest still applies). */
+  testCpuMax: number;
   runtimeClassName: string | null;
   arch: "x86_64" | "aarch64";
   /** Workspace pods: how many run at once in the environment, and each one's resources and volume size. */
@@ -1128,10 +1132,12 @@ export type TaskStep = {
   artifacts?: string[];                 // globs under /out to return
   bare?: boolean;                       // run without the /target and /cache mounts
   postgres?: boolean;                   // a Postgres server runs beside the step at localhost (DATABASE_URL, PG*); build pods only
+  cpuFromRequest?: boolean;             // a test runner that sets its concurrency from the CPU request (Node test scripts): sized from its CPU-seconds (src/build/pods.ts stepCpuOf)
 };
 export type TaskState = "queued" | "claimed" | "running" | "done" | "failed" | "cancelled" | "lost";
 /** `cpuMs`: the CPU time the step used (build pods only), which over `durationMs` gives its average cores. */
-export type TaskResult = { step: string; exitCode: number | null; durationMs: number; timedOut: boolean; peakMemBytes?: number; cpuMs?: number; oomKilled?: boolean };
+/** `jobs`: the cargo job count a build pod's step ran with when AutoCraft set it from the step's CPU request. */
+export type TaskResult = { step: string; exitCode: number | null; durationMs: number; timedOut: boolean; peakMemBytes?: number; cpuMs?: number; jobs?: number; oomKilled?: boolean };
 export type TaskArtifact = { name: string; bytes: number; contentType: string };
 export type BuildTask = {
   id: number; jobId: number | null; step: string;   // pipeline step that created it

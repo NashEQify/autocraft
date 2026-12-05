@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
 import { join } from "node:path";
-import { after, describe, test } from "node:test";
+import { after, describe, mock, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -47,7 +47,9 @@ after(async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-async function until(cond: () => Promise<boolean>, ms = 60_000): Promise<void> {
+// Ceilings, not timings: job processes start slowly on a busy CI node.
+const WAIT_MS = 120_000;
+async function until(cond: () => Promise<boolean>, ms = 180_000): Promise<void> {
   const end = Date.now() + ms;
   while (!await cond()) {
     if (Date.now() > end) throw new Error("timed out");
@@ -118,7 +120,7 @@ describe("runner", () => {
     const job = await enqueue(db, "test-remote", {}, "boss");
     const callOf = async () => await db.all(db.k.selectFrom("remote_calls").select(["id", "state", "run_id"]).where("job_id", "=", job.id));
     let lease = null;
-    for (let i = 0; i < 400 && !lease; i++) {
+    for (let i = 0, end = Date.now() + WAIT_MS; Date.now() < end && !lease; i++) {
       await first.tick();
       if ((await callOf()).length) lease = (await claimCall(db, bob, { requestId: `resume-${i}`, protocol: PROTOCOL_VERSION, helperVersion: "1.2.0", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" } }, async () => true)).lease;
       if (!lease) await new Promise((r) => setTimeout(r, 50));
@@ -134,7 +136,7 @@ describe("runner", () => {
     const second = new Runner(opts);
     try {
       await second.recover();
-      for (let i = 0; i < 400 && !["done", "failed"].includes(await state(job.id)); i++) {
+      for (let i = 0, end = Date.now() + WAIT_MS; Date.now() < end && !["done", "failed"].includes(await state(job.id)); i++) {
         await second.tick();
         await new Promise((r) => setTimeout(r, 50));
       }
@@ -187,11 +189,17 @@ describe("runner", () => {
     const at = new Date().toISOString();
     const id = Number((await db.get(db.k.insertInto("jobs").values({ step: "test-echo", params: "{}", requested_by: "boss", requested_at: at, state: "running", started_at: at, held_by: "other-pod:1", held_until: new Date(Date.now() + 60_000).toISOString(), hold_epoch: 1 }).returning("id")))!.id);
     await db.run(db.k.insertInto("work_leases").values({ key: `held:${id}`, job_id: id, step: "test-echo", taken_at: at }));
-    await new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 2000, log: () => {} }).recover();
-    assert.equal((await getJob(db, id)).state, "running", "a live holder keeps its job");
-    assert.equal((await db.all(db.k.selectFrom("work_leases").select("key").where("job_id", "=", id))).length, 1, "and its work leases");
     const free = { skip: () => false, stop: () => {}, log: () => {} };
-    assert.deepEqual(await reclaimExpired(db, free), [], "a lease that has not run out is not taken back");
+    // This process's clock runs 5 minutes fast; leases are judged on the database's clock, so the lease is still live.
+    mock.timers.enable({ apis: ["Date"], now: Date.now() + 300_000 });
+    try {
+      await new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 2000, log: () => {} }).recover();
+      assert.equal((await getJob(db, id)).state, "running", "a live holder keeps its job");
+      assert.equal((await db.all(db.k.selectFrom("work_leases").select("key").where("job_id", "=", id))).length, 1, "and its work leases");
+      assert.deepEqual(await reclaimExpired(db, free), [], "a lease that has not run out is not taken back");
+    } finally {
+      mock.timers.reset();
+    }
     // The holder is gone and renews nothing: its lease runs out.
     await db.run(db.k.updateTable("jobs").set({ held_until: new Date(Date.now() - 1000).toISOString() }).where("id", "=", id));
     assert.deepEqual(await reclaimExpired(db, free), [id]);
@@ -230,7 +238,7 @@ describe("runner", () => {
     const stopper = new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 5000, log: () => {} });
     const job = await enqueue(db, "test-writes", { n: 5 }, "boss");
     const states = async () => (await db.all(db.k.selectFrom("audit").select("details").orderBy(rowid("audit")))).map((r) => JSON.parse(r.details || "{}") as { jobId?: number; state?: string }).filter((d) => d.jobId === job.id).map((d) => d.state!);
-    for (let i = 0; i < 400 && !(await states()).includes("started"); i++) {
+    for (let i = 0, end = Date.now() + WAIT_MS; Date.now() < end && !(await states()).includes("started"); i++) {
       await stopper.tick();
       await new Promise((r) => setTimeout(r, 20));
     }
@@ -248,7 +256,7 @@ describe("runner", () => {
     const stopper = new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 5000, log: () => {} });
     const job = await enqueue(db, "test-notes", {}, "boss");
     const noted = async () => { try { return readFileSync(join(dir, "logs", `job-${job.id}.log`), "utf8").includes("handled before the stop"); } catch { return false; } };
-    for (let i = 0; i < 1000 && !await noted(); i++) {
+    for (let i = 0, end = Date.now() + WAIT_MS; Date.now() < end && !await noted(); i++) {
       await stopper.tick();
       await new Promise((r) => setTimeout(r, 20));
     }
@@ -265,7 +273,7 @@ describe("runner", () => {
     const r = new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 2000, log: (l) => lines.push(l), detect: async () => ({ proposals: [], logs: [] }) });
     const job = await enqueue(db, "test-sleep", { ms: 600_000 }, "boss");
     const tickUntil = async (cond: () => Promise<boolean>) => {
-      for (let i = 0; i < 600 && !await cond(); i++) {
+      for (let i = 0, end = Date.now() + WAIT_MS; Date.now() < end && !await cond(); i++) {
         await r.tick();
         await new Promise((ok) => setTimeout(ok, 30));
       }

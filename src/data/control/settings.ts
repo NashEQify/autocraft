@@ -120,6 +120,18 @@ export const SETTINGS = {
    * "off" runs them in the workspace pod, raised in place to the build size (src/build/workspace-cpu.ts). Read at each command.
    */
   workspaceBuildPods: reg("workspace_build_pods", "bool", true, { live: true, owner: "build", shown: false }, (r) => r !== "off"),
+  /**
+   * Whether a build pod that cannot start on its workspace's node (Unschedulable for a minute, or the node cordoned or not ready)
+   * runs a command that only reads the tree on another node, from a snapshot of the working tree over that node's warm cache
+   * (src/build/workspace-move.ts). "off" keeps every such command waiting for the workspace's node. Read at each look.
+   */
+  workspaceBuildElsewhere: reg("workspace_build_elsewhere", "bool", true, { live: true, owner: "build", shown: false }, (r) => r !== "off"),
+  /**
+   * How long, in minutes, the head of the build queue (the first queued task that does not fit) waits before the pod launcher holds
+   * room for it: until then smaller tasks behind it take any room that is free; after it, only those that fit beside the held room.
+   * 0 holds the room at once. Read at every launcher pass.
+   */
+  buildHeadReserveMinutes: reg("build_head_reserve_minutes", "int", 15, { live: true, owner: "build", shown: false }, (r) => intIn(r, 0, 24 * 60, 15)),
   /** With workspace_wait_park: how long the workspace has been idle and its wait has lasted before it parks, in seconds. */
   workspaceWaitParkGraceSec: reg("workspace_wait_park_grace_sec", "int", 60, { live: true, owner: "build", shown: false }, (r) => intIn(r, 0, 3600, 60)),
   /**
@@ -127,6 +139,16 @@ export const SETTINGS = {
    * also when the wait is known to be long (a gate build task still queued).
    */
   workspaceWaitParkWhen: reg<"pool" | "pool-or-long">("workspace_wait_park_when", "text", "pool-or-long", { live: true, owner: "build", shown: false }, (r) => (r === "pool" ? "pool" : "pool-or-long")),
+  /**
+   * The scheduler's aging time τ in minutes (src/sched/score.ts): a task's score grows by its weight's worth every τ it waits, so a
+   * weight-2 task passes a fresh weight-10 one after 4 τ. Read at every scheduler pass and routing pass.
+   */
+  schedTauMinutes: reg("sched_tau_minutes", "int", 60, { live: true, owner: "core", shown: false }, (r) => intIn(r, 1, 24 * 60, 60)),
+  /**
+   * On (the default): the scheduler puts people's work (asked for, started or approved by a person) before automatic work in each
+   * band, as the claim classes did before the score; "off" lets weight and waiting time order them together. Read with τ.
+   */
+  schedStrictPeopleFirst: reg("sched_strict_people_first", "bool", true, { live: true, owner: "core", shown: false }, (r) => r !== "off"),
   /** The `now` of the core's last time-due re-check (src/runner/core-steps.ts itemStep): the next one re-checks the waits due after it. */
   coreDueAt: reg<string | null>("core_due_at", "text", null, { live: true, owner: "core", shown: false }, (r) => r ?? null),
   /** AutoCraft's own faults in item core tasks (src/runner/core-health.ts). */
@@ -216,11 +238,11 @@ export const REPO_SETTINGS = {
   /** Whether AutoCraft posts its "AutoCraft merge" check run on the repo's PRs (src/merge/check.ts): "on" is on. */
   mergeCheck: reg("merge_check", "bool", false, { owner: "merge", scope: "repo" }, (r) => r === "on"),
   /**
-   * Days after which AutoCraft takes over a writer's standing changes-requested review on a PR in the workflow: it makes the
+   * Hours after which AutoCraft takes over a writer's standing changes-requested review on a PR in the workflow: it makes the
    * requested changes, proves them and dismisses the review (src/task/takeover.ts). Counted from the latest of the review and the
    * author's last activity; 0 turns the takeover off.
    */
-  reviewTakeoverDays: reg("review_takeover_days", "int", 3, { owner: "merge", scope: "repo" }, (r) => intIn(r, 0, 90, 3)),
+  reviewTakeoverHours: reg("review_takeover_hours", "int", 24, { owner: "merge", scope: "repo" }, (r) => intIn(r, 0, 2160, 24)),
   testRepo: reg("test_repo", "bool", false, { owner: "control", scope: "repo" }, (r) => r !== undefined),
   buildFeature: reg("build_feature", "bool", false, { owner: "build", scope: "repo", shown: false }, (r) => r === "on"),
   /** The toolchain image the repo's builds and workspaces use, overriding the one detected at the default branch (src/build/toolchain-choice.ts). */
@@ -279,7 +301,7 @@ function repoConfig(get: Get, repo: string): RepoConfig {
     get mergeBeta() { return at(REPO_SETTINGS.mergeBeta) as number; },
     get mergeDryRun() { return at(REPO_SETTINGS.mergeDryRun) as boolean; },
     get mergeCheck() { return at(REPO_SETTINGS.mergeCheck) as boolean; },
-    get reviewTakeoverDays() { return at(REPO_SETTINGS.reviewTakeoverDays) as number; },
+    get reviewTakeoverHours() { return at(REPO_SETTINGS.reviewTakeoverHours) as number; },
     get testRepo() { return at(REPO_SETTINGS.testRepo) as boolean; },
     get toolchain() { return at(REPO_SETTINGS.toolchain) as string | null; },
     get ci() { return at(REPO_SETTINGS.ci) as "autocraft" | null; },

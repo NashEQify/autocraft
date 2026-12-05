@@ -133,7 +133,11 @@ export async function followUpEffects(db: Db, item: ItemKey, at: string): Promis
   const tasks = await tasksOf(db, item);
   for (const t of tasks) {
     if (t.state !== "done") continue;
-    (t.result?.followUps ?? []).forEach((f, i) => add(`followup:${itemId(item)}:task:${t.id}:${i}`, f.title, f.body, null, null));
+    // A stored result may hold follow-ups no reader checked (an older kind's raw report): only titled ones are filed.
+    (t.result?.followUps ?? []).forEach((f: unknown, i) => {
+      const x = f as Partial<FollowUp> | null;
+      if (typeof x?.title === "string") add(`followup:${itemId(item)}:task:${t.id}:${i}`, x.title, typeof x.body === "string" ? x.body : "", null, null);
+    });
   }
   // The files the newest review before the merge did not read, which a person's approval merged as they were.
   const review = tasks.filter((t) => t.kind === "review" && t.state === "done" && t.outcome !== "failed" && t.scope !== "post-merge" && t.scope !== "issue" && t.scope !== "investigate").sort((a, b) => b.id - a.id)[0];

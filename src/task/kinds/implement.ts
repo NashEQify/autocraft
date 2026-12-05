@@ -21,7 +21,7 @@ import { Client, ONE_QUERY, writeItemNode, type Querier } from "../../mirror.ts"
 import { ownerOf, slugOf } from "../../owners.ts";
 import { reduceItem, type ReduceDeps } from "../../item/reduce.ts";
 import { turnText, upstreamRepinLines } from "./prompt-text.ts";
-import { unreadQuestionEnd } from "./report.ts";
+import { followUpsOf, unreadQuestionEnd } from "./report.ts";
 import { INVESTIGATION_TITLE, planContext } from "./plan.ts";
 import { lease } from "../gate.ts";
 
@@ -63,7 +63,8 @@ const optionCommands = (label: string): Command[] => [{ word: "implement", thenM
 
 /** The run's end from an implement session's report. The PR it opened reaches the result from the gate's push (`openedPr`). */
 export function implementEnd(_task: Task, report: SessionReport): RunEnd {
-  const base: TaskResult = { summary: report.summary, ...(report.followUps?.length ? { followUps: report.followUps } : {}) };
+  const followUps = followUpsOf(report);
+  const base: TaskResult = { summary: report.summary, ...(followUps && { followUps }) };
   const q: unknown = report.question;
   if (report.outcome === "needs-decision" || (report.outcome === "replied" && q)) {
     // A question given as plain text, or with no options, is answered in words (owner, 11-24).

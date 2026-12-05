@@ -3,11 +3,14 @@
 import type { WorkspaceRow } from "../data/build/types.ts";
 
 /**
- * The order a pass starts `requested` workspaces in, over its live rows (by id: the oldest request first). With workspace_wait_park
- * (`bound` given: the state of each row's bound call), a workspace whose call a Task Runner already leased starts first: its session
- * waits for it. Stable. Pure; the wait line places a requested workspace by it.
+ * The order a pass starts `requested` workspaces in, over its live rows: item sessions' workspaces (`session`) before any other, so
+ * a claimed run's own comes to the slot its claim counted as free (src/build/slot-promises.ts), then by id (the oldest request
+ * first). With workspace_wait_park (`bound` given: the state of each row's bound call), within each of the two groups a workspace
+ * whose call a Task Runner already leased starts first: its session waits for it. Stable. Pure; the wait line places a requested
+ * workspace by it.
  */
-export function launchOrder<W extends Pick<WorkspaceRow, "id">>(rows: readonly W[], bound: ((w: W) => "queued" | "leased" | null) | null): W[] {
+export function launchOrder<W extends Pick<WorkspaceRow, "id">>(rows: readonly W[], bound: ((w: W) => "queued" | "leased" | null) | null, session: (w: W) => boolean): W[] {
   const byId = [...rows].sort((a, b) => a.id - b.id);
-  return bound ? byId.sort((a, b) => Number(bound(b) === "leased") - Number(bound(a) === "leased")) : byId;
+  const leasedFirst = bound ? byId.sort((a, b) => Number(bound(b) === "leased") - Number(bound(a) === "leased")) : byId;
+  return leasedFirst.sort((a, b) => Number(session(b)) - Number(session(a)));
 }

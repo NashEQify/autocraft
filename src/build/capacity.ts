@@ -6,7 +6,7 @@
  */
 import type { KContainerSpec, KNode, KPod, KResourceQuota } from "./kube-api.ts";
 import { APP_LABEL, quantity } from "./pods.ts";
-import { BUILD_LABEL } from "./workspace-pods.ts";
+import { BUILD_LABEL, FETCH_LABEL, WORKSPACE_APP } from "./workspace-pods.ts";
 
 /**
  * CPU in millicores, memory in bytes: requests. The optional fields are what quotas may also count: limits of CPU and
@@ -26,8 +26,12 @@ export type CapPod = {
   ours: boolean;
   /** PodScheduled=False with reason Unschedulable. */
   unschedulable: boolean;
-  /** A workspace's build pod (src/build/workspace-build.ts): it waits for room on its workspace's node only, which builds cannot give it. */
-  sessionBuild?: boolean;
+  /**
+   * A workspace pod or one its session started (build, moved build or fetch pod; src/build/workspace-pods.ts). Builds never yield
+   * to one: its class already puts it ahead of build pods in the scheduler's queue and never preempts, and one pinned to its
+   * volume's node cannot get room from builds pausing everywhere.
+   */
+  workspace?: boolean;
 };
 
 export type CapacitySettings = {
@@ -35,7 +39,7 @@ export type CapacitySettings = {
   archLabel: string;
   /** Held back on every node for the node's own services. */
   nodeReserve: Res;
-  /** Priority of build pods; a Pending Unschedulable pod above it makes us yield. */
+  /** Priority of the lowest build class; a Pending Unschedulable pod above it (not a workspace's) makes us yield. */
   buildPriority: number;
 };
 
@@ -56,6 +60,12 @@ export type Capacity = {
   release(request: Res, node: string | null): void;
   /** How many more pods of this size fit, node by node and within quota. */
   countFit(request: Res): number;
+  /**
+   * Holds room for a request that does not fit now (the head of the build queue): deducts it from the node closest to fitting
+   * it (a worker before a control-plane node) and from the quota; both may go below none, so later calls fit only beside it,
+   * also after a release. Returns that node, or null with none.
+   */
+  hold(request: Res): string | null;
 };
 
 const cpuOf = (q: string | undefined): number => (q === undefined ? 0 : Math.round(quantity(q) * 1000) || 0);
@@ -99,7 +109,7 @@ export function toCapPod(p: KPod): CapPod {
     name: p.metadata.name, node: p.spec?.nodeName || null, phase: p.status?.phase ?? "Unknown", priority: p.spec?.priority ?? 0,
     request: podRequest(p.spec), ours: p.metadata.labels?.["app.kubernetes.io/name"] === APP_LABEL["app.kubernetes.io/name"],
     unschedulable: sched?.status === "False" && sched.reason === "Unschedulable",
-    sessionBuild: p.metadata.labels?.[BUILD_LABEL] !== undefined,
+    workspace: p.metadata.labels?.["app.kubernetes.io/name"] === WORKSPACE_APP || p.metadata.labels?.[BUILD_LABEL] !== undefined || p.metadata.labels?.[FETCH_LABEL] !== undefined,
   };
 }
 
@@ -162,7 +172,7 @@ export function computeCapacity(input: CapacityInput): Capacity {
   for (const p of input.pods) {
     if (p.phase === "Succeeded" || p.phase === "Failed") continue;
     if (!p.ours && p.node) add(p.node, p.request);
-    if (!p.ours && !p.sessionBuild && p.phase === "Pending" && p.unschedulable && p.priority > settings.buildPriority) yielding = true;
+    if (!p.ours && !p.workspace && p.phase === "Pending" && p.unschedulable && p.priority > settings.buildPriority) yielding = true;
   }
   for (const [node, r] of input.reservations) add(node, r);
 
@@ -181,17 +191,22 @@ export function computeCapacity(input: CapacityInput): Capacity {
     .sort((a, b) => b.free.cpu - a.free.cpu || b.free.mem - a.free.mem || a.name.localeCompare(b.name));
   const quota = input.quota ? { ...input.quota } : null;
 
+  // Control-plane nodes (etcd) come after every worker, whatever their room or warmth.
+  const cp = (n: NodeFree) => (n.labels["node-role.kubernetes.io/control-plane"] !== undefined ? 1 : 0);
+  // Most free room first, so the order is re-derived after each take.
+  const ordered = () => [...nodes].sort((a, b) => cp(a) - cp(b) || b.free.cpu - a.free.cpu || b.free.mem - a.free.mem || a.name.localeCompare(b.name));
   const pick = (r: Res, prefer: readonly string[]): NodeFree | null => {
     if (quota && !fits(quota, r)) return null;
-    // Control-plane nodes (etcd) come after every worker, whatever their room or warmth.
-    const cp = (n: NodeFree) => (n.labels["node-role.kubernetes.io/control-plane"] !== undefined ? 1 : 0);
     for (const name of prefer) {
       const n = nodes.find((x) => x.name === name);
       if (n && !cp(n) && fits(n.free, r)) return n;
     }
-    // Most free room first, so the order is re-derived after each take.
-    const ordered = [...nodes].sort((a, b) => cp(a) - cp(b) || b.free.cpu - a.free.cpu || b.free.mem - a.free.mem || a.name.localeCompare(b.name));
-    return ordered.find((n) => fits(n.free, r)) ?? null;
+    return ordered().find((n) => fits(n.free, r)) ?? null;
+  };
+  /** How much of `r` the node's free room covers: the smaller share of CPU and memory (1 or more: it fits). */
+  const share = (n: NodeFree, r: Res): number => Math.min(r.cpu > 0 ? n.free.cpu / r.cpu : Infinity, r.mem > 0 ? n.free.mem / r.mem : Infinity);
+  const takeQuota = (r: Res, sign: 1 | -1) => {
+    if (quota) for (const [k] of QUOTA_KEYS) if (quota[k] !== undefined) quota[k] = quota[k]! - sign * (r[k] ?? 0);
   };
   return {
     nodes, quota, yield: yielding,
@@ -200,20 +215,29 @@ export function computeCapacity(input: CapacityInput): Capacity {
       const n = pick(r, prefer);
       if (!n) return null;
       n.free.cpu -= r.cpu; n.free.mem -= r.mem;
-      if (quota) for (const [k] of QUOTA_KEYS) if (quota[k] !== undefined) quota[k] = quota[k]! - (r[k] ?? 0);
+      takeQuota(r, 1);
       return n.name;
     },
     release(r, node) {
       const n = nodes.find((x) => x.name === node);
       if (n) { n.free.cpu += r.cpu; n.free.mem += r.mem; }
-      if (quota) for (const [k] of QUOTA_KEYS) if (quota[k] !== undefined) quota[k] = quota[k]! + (r[k] ?? 0);
+      takeQuota(r, -1);
+    },
+    hold(r) {
+      // The first of the closest, in the order a pod is placed in; a worker before any control-plane node.
+      let best: NodeFree | null = null;
+      for (const n of ordered()) if (!best || (cp(n) === cp(best) && share(n, r) > share(best, r))) best = n;
+      if (best) { best.free.cpu -= r.cpu; best.free.mem -= r.mem; }
+      takeQuota(r, 1);
+      return best?.name ?? null;
     },
     countFit(r) {
       if (r.cpu <= 0 && r.mem <= 0) return 0;
       let n = 0;
-      for (const node of nodes) n += Math.min(r.cpu > 0 ? Math.floor(node.free.cpu / r.cpu) : Infinity, r.mem > 0 ? Math.floor(node.free.mem / r.mem) : Infinity);
+      // Held room can leave a node or the quota below none: that counts as no pods, never fewer.
+      for (const node of nodes) n += Math.max(0, Math.min(r.cpu > 0 ? Math.floor(node.free.cpu / r.cpu) : Infinity, r.mem > 0 ? Math.floor(node.free.mem / r.mem) : Infinity));
       if (quota) for (const [k] of QUOTA_KEYS) if (quota[k] !== undefined && (r[k] ?? 0) > 0) n = Math.min(n, Math.floor(quota[k]! / r[k]!));
-      return n;
+      return Math.max(0, n);
     },
   };
 }

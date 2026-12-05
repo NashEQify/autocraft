@@ -2,6 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { computeCapacity, feedbackCapacity, podRequest, quotaRoom, toCapNode, toCapPod, type CapNode, type CapPod, type CapacitySettings, type Res } from "../src/build/capacity.ts";
 import type { KPod } from "../src/build/kube-api.ts";
+import { BUILD_CLASS_FLOOR } from "../src/build/pods.ts";
+import { FETCH_LABEL, WORKSPACE_APP } from "../src/build/workspace-pods.ts";
 
 const GI = 1024 ** 3;
 const settings: CapacitySettings = { archLabel: "amd64", nodeReserve: { cpu: 0, mem: 0 }, buildPriority: -200 };
@@ -42,6 +44,18 @@ test("yield on a pending unschedulable pod above build priority, not below", () 
   assert.equal(cap({ pods: [pod("p", null, 8, 8, { phase: "Pending", priority: 1000 })] }).yield, false);
   const kpod: KPod = { metadata: { name: "p" }, spec: { priority: 1000 }, status: { phase: "Pending", conditions: [{ type: "PodScheduled", status: "False", reason: "Unschedulable" }] } };
   assert.equal(cap({ pods: [toCapPod(kpod)] }).yield, true);
+});
+
+test("a workspace's pods never make builds yield; another tenant's pod above the build classes does", () => {
+  const floor = { ...settings, buildPriority: BUILD_CLASS_FLOOR };
+  const pending = (labels: Record<string, string>, priority: number): CapPod => toCapPod({
+    metadata: { name: "p", labels }, spec: { priority },
+    status: { phase: "Pending", conditions: [{ type: "PodScheduled", status: "False", reason: "Unschedulable" }] },
+  });
+  const workspace = pending({ "app.kubernetes.io/name": WORKSPACE_APP }, 5000);
+  const fetch = pending({ "app.kubernetes.io/name": WORKSPACE_APP, [FETCH_LABEL]: "1" }, 4500);
+  assert.equal(cap({ settings: floor, pods: [workspace, fetch] }).yield, false);
+  assert.equal(cap({ settings: floor, pods: [workspace, fetch, pending({ app: "other" }, 3000)] }).yield, true);
 });
 
 test("quota room caps fit and count", () => {

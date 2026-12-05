@@ -93,7 +93,12 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
   // Rows this run has had: one it tried and left pending, or gave back, waits for the next run.
   const had = new Set<number>();
   while (!over()) {
-    const due = (await dueEffects(db, clock(), o?.limit ?? 50)).filter((r) => !had.has(r.id));
+    // A row this run had waits for the next run, and so do its item's newer rows: they must not go out before it.
+    const waiting = new Set<string>();
+    const due = (await dueEffects(db, clock(), o?.limit ?? 50)).filter((r) => {
+      if (had.has(r.id)) waiting.add(itemId(r.effect.item));
+      return !waiting.has(itemId(r.effect.item));
+    });
     if (!due.length) break;
     const batch = outboxBatch(due);
     const items = new Map<string, EffectRow[]>();

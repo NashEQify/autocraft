@@ -12,7 +12,7 @@ import type { KindContext, KindModule, RunEnd, SessionInput, SessionReport, Task
 import { loadTask, tasksOf } from "../../data/task/index.ts";
 import { currentPlan, planLines, planOf, planRevisions, type PlanRevision } from "../plan.ts";
 import { turnText } from "./prompt-text.ts";
-import { unreadQuestionEnd } from "./report.ts";
+import { followUpsOf, unreadQuestionEnd } from "./report.ts";
 import { investigationLines, latestInvestigation } from "../investigate.ts";
 
 const section = (title: string, lines: string[]): string => (lines.length ? `${title}\n${lines.join("\n")}\n\n` : "");
@@ -73,7 +73,8 @@ function nothingToImplement(task: Task, summary: string): NonNullable<TaskResult
 export function planEnd(task: Task, report: SessionReport): RunEnd {
   const raw = report as SessionReport & { plan?: unknown };
   const summary = typeof report.summary === "string" ? report.summary.trim().slice(0, 2000) : "";
-  const base: TaskResult = { summary, ...(report.followUps?.length ? { followUps: report.followUps } : {}) };
+  const followUps = followUpsOf(report);
+  const base: TaskResult = { summary, ...(followUps && { followUps }) };
   const q: unknown = report.question;
   if (report.outcome === "needs-decision") {
     const o = q && typeof q === "object" ? q as { text?: unknown; options?: unknown } : null;
