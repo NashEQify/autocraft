@@ -203,6 +203,8 @@ test("a PR that fails in every car costs the clean PRs at most one rebuild, then
         for (let i = 0; i < 5; i++) prs.push(await x.github.openPr({ repo: REPO, author: "contributor" }));
         // The first PR fails merged with the default branch, so in every car, until its CI fix; its own head still passes alone.
         sim(x).github.failsWithMain(prs[0]!, [{ id: "test app::with_main", check: SIM_CHECK }]);
+        // The car's triage runs on its last PR and finds no cause there: the culprit read decides, as for a car with no triage.
+        for (const k of prs.slice(1)) sim(x).runners.script(k, "ci-fix", Array.from({ length: 6 }, () => ({ outcome: "nothing-to-do" as const, summary: "Nothing to change in this PR.", notThePrs: true })));
         await sim(x).github.mainMoves(REPO);
       } },
       { atMs: MIN, act: async (x) => { for (const k of prs) await x.github.comment(k, "mira", `${SIM_MENTION} merge`); } },

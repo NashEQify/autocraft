@@ -294,7 +294,21 @@ export type CarCiState = "none" | "approval" | "pending" | "failed" | "green";
  * `unreported`: required checks that never reported on the tip once everything else ended: a setup problem of the repo's checks, not
  * of a PR, so a car that did not fail waits and is never ejected or split for it.
  */
-export type CarCiReading = { state: CarCiState; runs: CarRun[]; first: FirstFailure | null; at: string; ended: boolean; unreported?: string[] };
+/**
+ * In a repo whose CI AutoCraft runs, its AutoCraft CI run at a car's tip while the run's final check is not on GitHub: `running`
+ * since it started (or restarted), or `ended` at `since` with its end not written yet. A failed check of it on GitHub may be the one
+ * this run replaces.
+ */
+export type OwnCi = { state: "running"; since: string } | { state: "ended"; since: string; passed: boolean };
+
+export type CarCiReading = { state: CarCiState; runs: CarRun[]; first: FirstFailure | null; at: string; ended: boolean; unreported?: string[]; ownCi?: OwnCi };
+
+/**
+ * How a rerun of a car's failed jobs went: `started` (a rerun runs, or may: the car waits for it), `again` (nothing started and the
+ * refusal may clear: the next pass asks again, within RERUN_REFUSED_MAX_MS of the car's first failure), `used` (no rerun can start:
+ * nothing can be rerun, the refusal is final, or it went on past that bound; the car is handled as one whose rerun was used).
+ */
+export type RerunStart = "started" | "again" | "used";
 
 /** The tip-green check on an exact commit (a car's tip, or a lone PR's head before a car of one). */
 export type TipGreen = { green: true } | { green: false; why: string; pending: boolean };
@@ -307,8 +321,8 @@ export interface CarCi {
   read(car: Car): Promise<CarCiReading>;
   /** The failing tests and locations of the car's tip (stored in pr_head_failures); `unread` while a log is not read yet. */
   failing(car: Car): Promise<FailingTest[] | "unread">;
-  /** Reruns the failed jobs of the runs; whether GitHub took it. */
-  rerunFailed(car: Car, runIds: readonly number[]): Promise<boolean>;
+  /** Reruns the failed jobs of the runs, and in a repo whose CI AutoCraft runs, its failed AutoCraft CI run at the tip. */
+  rerunFailed(car: Car, runIds: readonly number[]): Promise<RerunStart>;
   /** Cancels the car's runs still going; whether they are cancelled (or none was going), false when no cancel could be asked of GitHub. */
   cancel(car: Car): Promise<boolean>;
   /** Closes the car's integration PR with a "Closing:" comment naming `reason`, and cancels its runs. */

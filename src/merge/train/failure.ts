@@ -33,7 +33,8 @@ import { CAR_FIX_WAIT_MIN_MS, RED_HOLD_MIN_MS } from "../../stages/registry.ts";
 import { loadCars, loadEjections, loadPrHeadFailures, loadTrain, openBurst, recordEjections, settleEjections, updateCars, type CarUpdate } from "../../data/merge/index.ts";
 import { ACTIVE_BATCH, type RebuildReason } from "../../data/merge/types.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
-import type { FailingTest } from "../../item/contract.ts";
+import { ciReportBoundMs, type FailingTest } from "../../item/contract.ts";
+import { END_WRITE_SPAN_MS } from "../../autoci/index.ts";
 import { checkFamily, mainFailingKnown } from "../../mainci/no-new.ts";
 import type { CarTriage, Task } from "../../task/contract.ts";
 import { optionalChecks } from "../../optional-checks.ts";
@@ -42,7 +43,7 @@ import { flakeConfig, knownFlakesIn, learnFlakes, passedSince } from "../flakes.
 import { queueAuthors } from "./authors.ts";
 import { buildCar, fixesOf, REPIN_BELOW } from "./build.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
-import { CAR_FIX_NOTE, failingOf as storedFailing, PAUSED_NOTE, UNREPORTED_NOTE } from "./ci.ts";
+import { CAR_FIX_NOTE, failingOf as storedFailing, PAUSED_NOTE, RERUN_REFUSED_MAX_MS, UNREPORTED_NOTE } from "./ci.ts";
 import { MAX_SUSPECTS } from "../batch-blame.ts";
 import { culpritAsk, culpritsOf, modelCulpritCalls, traceCulprits, type CulpritCalls } from "./culprit.ts";
 import { rebuildFrom, stackOf, type RebuildOptions } from "./outside.ts";
@@ -100,13 +101,27 @@ export const OUTSIDE_NOTE = "its new failures point outside the car";
 const rerunIds = (reading: CarCiReading): number[] => reading.runs.filter((r) => r.conclusion !== "success").map((r) => r.runId);
 
 /**
+ * Whether AutoCraft's own CI run at the tip may still replace its failed check there. Each state has its bound, so a run that gets
+ * no build (no room in the build queue, a repo whose task cannot be made) or an end GitHub keeps refusing never holds the car for
+ * good; past it, the rerun counts as used. A passed end waits out the end's whole write series: the car must not be decided on
+ * the failed check it replaces.
+ */
+function ownCiPending(reading: CarCiReading, ciMs: number): boolean {
+  const own = reading.ownCi;
+  if (!own) return false;
+  const bound = own.state === "running" ? RERUN_REFUSED_MAX_MS + ciReportBoundMs(ciMs) : own.passed ? RERUN_REFUSED_MAX_MS + END_WRITE_SPAN_MS : RERUN_REFUSED_MAX_MS;
+  return Date.parse(reading.at) - Date.parse(own.since) < bound;
+}
+
+/**
  * What to do with red car `car`. Pure. `params.runs` is the number of parts a split may use (the runs free for it). A failure seen
  * before the last rerun was asked for is that rerun's, so the car waits for it.
  */
 export function decideFailure(car: Car, reading: CarCiReading, facts: FailureFacts, params: Params): FailureVerdict {
-  // A failure older than the rerun is the rerun's to replace while a run still goes, or GitHub has not started it yet. Once every run
-  // ended past that grace with the old failure, the rerun never ran, and the car is handled without it.
-  const rerunPending = reading.runs.some((r) => r.conclusion === null) || Date.parse(reading.at) - Date.parse(car.ciRerunAt ?? reading.at) < RERUN_START_GRACE_MS;
+  // A failure older than the rerun is the rerun's to replace while a run (or AutoCraft's own CI) still goes, or GitHub has not started
+  // it yet. Once every run ended past that grace with the old failure, the rerun never ran, and the car is handled without it.
+  const rerunPending = reading.runs.some((r) => r.conclusion === null) || ownCiPending(reading, params.ciMs)
+    || Date.parse(reading.at) - Date.parse(car.ciRerunAt ?? reading.at) < RERUN_START_GRACE_MS;
   if (car.ciRerunAt && (!reading.first || reading.first.at <= car.ciRerunAt) && rerunPending) return { kind: "wait", why: "rerun-running" };
   if (facts.failing === "unread") return { kind: "wait", why: facts.belowRunning ? "below-running" : "log-unread" };
   // Nothing new against the baseline: the car's run counts by the red-main rule, which landing reads.
@@ -124,7 +139,11 @@ export function decideFailure(car: Car, reading: CarCiReading, facts: FailureFac
   if (car.members.length === 1) {
     if (car.ciReruns === 0) return { kind: "rerun", why: "single", runIds: rerunIds(reading), ...back };
     const m = car.members[0]!;
-    return { kind: "eject", culprits: [{ number: m.number, head: m.head, car: car.id, source: "split", reason: "it failed alone in a car of its own, also after a rerun of the failed jobs" }] };
+    // No rerun stamp with the rerun used: none could start (applyVerdict).
+    const why = car.ciRerunAt === null ? "and its failed check could not be rerun"
+      : reading.ownCi && (!reading.first || reading.first.at <= car.ciRerunAt) ? `and the rerun of its ${reading.ownCi.state === "running" ? "check did not end" : "check's end was not written"} in time`
+        : "also after a rerun of the failed jobs";
+    return { kind: "eject", culprits: [{ number: m.number, head: m.head, car: car.id, source: "split", reason: `it failed alone in a car of its own, ${why}` }] };
   }
   if (facts.belowRunning) return { kind: "wait", why: "below-running" };
   return { kind: "split", parts: splitParts(car.members, Math.max(2, params.runs)), ...back };
@@ -621,9 +640,21 @@ export async function applyVerdict(ctx: PassCtx, train: Train, car: Car, reading
         : `its CI failed (${why}); its runs still going could not be cancelled, and its failed jobs are rerun once they ended on their own`);
       return train;
     }
-    if (!await ctx.ci.rerunFailed(car, verdict.runIds)) {
-      await note(`its CI failed (${why}); the rerun of its failed jobs was refused and is asked again`);
+    const started = await ctx.ci.rerunFailed(car, verdict.runIds);
+    if (started === "again") {
+      const until = new Date(Date.parse(car.firstFailedAt ?? at) + RERUN_REFUSED_MAX_MS).toISOString().slice(11, 16);
+      await note(`its CI failed (${why}); the rerun of its failed jobs was refused and is asked again until ${until} UTC, then counts as used`);
       return train;
+    }
+    if (started === "used") {
+      // No rerun can start: the car is decided again as one whose rerun was used (a car of one ejects its PR), in this same pass.
+      const used: Car = { ...car, ciReruns: car.ciReruns + 1, ciRerunAt: null, summary: `its CI failed (${why}); its failed jobs could not be rerun, so its rerun counts as used` };
+      await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { ciReruns: used.ciReruns, ciRerunAt: null, firstFailedAt: car.firstFailedAt, failedJob: car.failedJob, summary: used.summary }, onlyIf: ACTIVE_BATCH }]);
+      ctx.log(`  ${car.branch}: ${used.summary}`);
+      const next = await loadTrain(ctx.db, ctx.repo);
+      // The PRs that were wrong were sent back above; the decision again must not send them back twice.
+      const rest = { ...facts, wrong: [] };
+      return applyVerdict(ctx, next, used, reading, rest, await verdictOf(ctx, next, used, reading, rest, idx), o);
     }
     await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { ciReruns: car.ciReruns + 1, ciRerunAt: at, firstFailedAt: null, failedJob: null, summary: `its CI failed (${why}); its failed jobs are rerun once` }, onlyIf: ACTIVE_BATCH }]);
     ctx.log(`  ${car.branch}: ${why}; reran its failed jobs once`);

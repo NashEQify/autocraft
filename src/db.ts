@@ -693,6 +693,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["remote_calls", "steer", "INTEGER NOT NULL DEFAULT 0"],
   // Why a merge train car of one rides alone (src/merge/train/risk.ts aloneText): its PR was flagged risky when it was packed; null: not so.
   ["merge_batches", "alone", "TEXT"],
+  // The workspace pool size the launcher last derived from cluster capacity (src/build/workspace-launch.ts); NULL: workspaceSlots.
+  ["build_envs", "reported_workspace_slots", "INTEGER"],
 ];
 
 const STATE_INDEXES = [
