@@ -46,6 +46,28 @@ export async function loadStage<D, R>(db: Db, runId: number, stage: string): Pro
   }
 }
 
+/**
+ * The stages of run `runId` whose names start with `prefix`, as the journal has them, oldest first; rows older than
+ * OLDEST_READ_VERSION are left out, as in loadStage, which throws NewerStateError for a newer one. 1 statement.
+ */
+export async function loadStagesOf<D, R>(db: Db, runId: number, prefix: string): Promise<StageRow<D, R>[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.task_run_stages").select(["stage", "data", "result", "started_at", "ended_at", "version"]).where("run_id", "=", runId)
+    .where("stage", "like", `${prefix}%`).orderBy("started_at"));
+  const out: StageRow<D, R>[] = [];
+  for (const r of rows) {
+    const version = Number(r.version);
+    if (version > SAVED_STATE_VERSION) throw new NewerStateError(version, `journal stage ${r.stage} of task run ${runId}`);
+    if (version < OLDEST_READ_VERSION) continue;
+    try {
+      out.push({ stage: r.stage, data: JSON.parse(r.data) as D, result: r.result === null ? null : JSON.parse(r.result) as R, startedAt: r.started_at, endedAt: r.ended_at, version });
+    } catch {
+      // A row that does not parse names no stage the caller can use.
+    }
+  }
+  return out;
+}
+
 /** Records `data` as what `stage` of run `runId` begins with, for a stage still open. 1 statement. */
 export async function restartStage(db: Db, runId: number, stage: string, data: unknown): Promise<void> {
   const q = queryDb(db);
