@@ -339,7 +339,10 @@ export function nextPr(f: PrFacts): Next {
   const unclean = uncleanAtDefault(f);
   if ((f.merge.mergeable === "conflicting" || unclean) && !resolved) {
     if (ownSide) return ownSideConflict(f, null);
-    if ((f.tries.update?.work ?? 0) > 0 || unclean) return start(f, "conflict", null, {}, "The default branch does not merge cleanly");
+    // When GitHub calls the PR conflicting, any unclean update starts the fix, whatever default head it fetched (the poll may not
+    // have read it yet); the base check applies only when GitHub does not say conflicting.
+    const uncleanUpdate = f.merge.mergeable === "conflicting" ? !!f.tries.update?.unclean : unclean;
+    if ((f.tries.update?.work ?? 0) > 0 || uncleanUpdate) return start(f, "conflict", null, {}, "The default branch does not merge cleanly");
     return start(f, "update", null, {}, "The branch conflicts with the default branch");
   }
   const ci = f.ci;
