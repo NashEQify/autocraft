@@ -57,7 +57,8 @@ export function commandsText(commands: Command[]): string {
 /**
  * A state sentence, its headline and its public form. `line` names the state, its details and what ends it; `head` is its first
  * clause without the details (the runner, counts in parentheses, what ends the wait). `pub` is what public surfaces (Discord, the
- * GitHub status comment and merge check) show: no login, Task Runner, slot, quota, login-refresh, offline, pod, volume, workspace
+ * GitHub status comment and merge check) show: no internal login (a Task Runner owner's or a sign-in wait's; a wait on the author or a reviewer names that public
+ * GitHub login on purpose), Task Runner, slot, quota, login-refresh, offline, pod, volume, workspace
  * environment or infrastructure detail, and nothing that changes at every check that settles. `head` and `pub` have no closing
  * punctuation: headline() and publicLine() add it.
  */
@@ -114,7 +115,8 @@ export const publicLine = (s: Said): string => sentence(s.pub);
 /**
  * What a task is doing, as a phrase; `runner` is the login whose Task Runner has it. `held`: why the task's call waits for a Task
  * Runner to take it (view.ts heldCallOf), which the phrase says instead of naming the runner as running it. Publicly a held call
- * reads only as waiting to start and a running task as what it does, without the runner or why the call waits.
+ * and a task no Task Runner has claimed read only as waiting to start, and a running task as what it does, without the runner or
+ * why the call waits.
  */
 function taskPhrase(task: Task, runner: string | null, held: string | null): Said {
   if (held && task.kind !== "update") return { line: t("{why}; ends when a Task Runner takes the {task} task's call.", { why: held, task: task.kind }), head: plain(held), pub: t("Waiting to start") };
@@ -139,7 +141,7 @@ function taskPhrase(task: Task, runner: string | null, held: string | null): Sai
     }
   })();
   const who = task.kind === "update" ? t("run by AutoCraft") : runner ? t("on {login}'s Task Runner", { login: runner }) : t("waiting for a Task Runner to claim it");
-  return { line: t("{what} ({who}); ends when the run finishes.", { what, who }), head: what, pub: what };
+  return { line: t("{what} ({who}); ends when the run finishes.", { what, who }), head: what, pub: task.kind !== "update" && !runner ? t("Waiting to start") : what };
 }
 
 /** The state sentence of an item, its headline and its public form. */

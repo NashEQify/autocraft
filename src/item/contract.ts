@@ -1395,12 +1395,14 @@ export type View = {
   line: string;
   /**
    * The state sentence's first clause as a sentence, without the runner, counts in parentheses or what ends the wait (line.ts Said).
-   * Private surfaces only: public ones show `public`.
+   * No surface reads it now: public ones show `public`, private ones `line`.
    */
   headline: string;
   /**
-   * The state as public surfaces (Discord, the GitHub status comment and merge check) show it, as a sentence: no login, Task
-   * Runner, slot, quota, login-refresh, offline, pod, volume, workspace environment or infrastructure detail (line.ts Said `pub`).
+   * The state as public surfaces (Discord, the GitHub status comment and merge check) show it, as a sentence: no internal login (a
+   * Task Runner owner's or a sign-in wait's), Task Runner, slot, quota, login-refresh, offline, pod, volume, workspace environment
+   * or infrastructure detail (line.ts Said `pub`). A wait on the item's author or a reviewer names that public GitHub login on
+   * purpose.
    */
   public: string;
   /** The wait is past its bound (WAIT_TABLE). */

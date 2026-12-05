@@ -44,7 +44,9 @@ export function shownOf(result: RequestResult): Shown {
   const items: Shown["items"] = [];
   const lines: string[] = [];
   for (const r of result.items) {
-    const text = r.ok && r.view.public && !r.line.includes(r.view.public) ? `${r.line}\n${r.view.public}` : r.line;
+    // A question's line stays whole: the public form cuts it at its first clause.
+    const shown = r.ok ? (r.view.question ? r.view.line : r.view.public) : "";
+    const text = shown && !r.line.includes(shown) ? `${r.line}\n${shown}` : r.line;
     lines.push(many ? t("{ref}: {line}", { ref: refOf(r.item), line: text }) : text);
     items.push({ ...r.item, line: text, outcome: r.ok ? "run" : "no" });
   }
