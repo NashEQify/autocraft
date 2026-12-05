@@ -61,7 +61,19 @@ export type Waiting = {
    * live review read lets a reviewer's own later instruction overrule their changes-requested review. Absent: none.
    */
   instructed?: Instructions;
+  /**
+   * Why the PR is risky (src/merge/train/risk.ts): it rides in a car of its own on top of the train (order.ts), so a failure of it
+   * holds back no other PR. Absent or empty: not risky. A red-main PR gets none: it rides alone at the bottom anyway.
+   */
+  alone?: AloneWhy[];
 };
+
+/**
+ * One reason a queued PR is risky. `failed-in-car`: its head failed in a car, and no green car run of a new head cleared it since;
+ * `ci-red`: its own CI is red at the head; `ci-stale`: the default branch changed files it touches after its CI's base; `fork`: a fork
+ * branch AutoCraft cannot update; `review`: the newest code review at the head left changed files unread, or the newest stored review at the head has doubts it did not settle. `text`: one public-safe line.
+ */
+export type AloneWhy = { kind: "failed-in-car" | "ci-red" | "ci-stale" | "fork" | "review"; text: string };
 
 // ---- cars -----------------------------------------------------------------------
 
@@ -127,8 +139,15 @@ export type Car = {
   fixTask: number | null;
   /** The car CI fixes (car_fixes ids) it was built with, merged with their PRs' merges (build.ts). */
   carFixes: number[];
+  /**
+   * The PRs of red car `parentId` moved to the top of the train while its failure is diagnosed (failure.ts moveRed): it carries that
+   * car's triage, culprit call, reruns and first failed job. A moved car is never moved again.
+   */
+  moved: boolean;
   /** One public-safe line: why it waits, ended or failed. */
   summary: string | null;
+  /** Why it rides alone: its only member was risky when it was packed (risk.ts aloneText); null: not so. */
+  alone: string | null;
   createdAt: string;
   updatedAt: string;
 };
@@ -162,6 +181,17 @@ export type NewCar = {
   carFixes?: number[];
   buildState?: Car["buildState"];
   summary?: string | null;
+  /** Car.alone. */
+  alone?: string | null;
+  /** Car.moved, with the diagnosis it carries over from the red car it moved. */
+  moved?: boolean;
+  fixAt?: string | null;
+  fixTask?: number | null;
+  culpritCall?: number | null;
+  ciReruns?: number;
+  ciRerunAt?: string | null;
+  firstFailedAt?: string | null;
+  failedJob?: string | null;
 };
 
 // ---- parameters and metrics -----------------------------------------------------

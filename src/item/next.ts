@@ -334,9 +334,15 @@ export function nextPr(f: PrFacts): Next {
   const resolved = resolutionHolds(f);
   const onto = f.merge.refused?.conflict;
   if (onto && !resolved) return ownSideConflict(f, onto.main);
-  if (f.merge.mergeable === "conflicting" && !resolved) {
+  // An update that found the default branch not merging cleanly (Tries.unclean) counts as a conflict: GitHub's mergeability lags
+  // behind the default branch, or is unknown.
+  const unclean = uncleanAtDefault(f);
+  if ((f.merge.mergeable === "conflicting" || unclean) && !resolved) {
     if (ownSide) return ownSideConflict(f, null);
-    if ((f.tries.update?.work ?? 0) > 0) return start(f, "conflict", null, {}, "The default branch does not merge cleanly");
+    // When GitHub calls the PR conflicting, any unclean update starts the fix, whatever default head it fetched (the poll may not
+    // have read it yet); the base check applies only when GitHub does not say conflicting.
+    const uncleanUpdate = f.merge.mergeable === "conflicting" ? !!f.tries.update?.unclean : unclean;
+    if ((f.tries.update?.work ?? 0) > 0 || uncleanUpdate) return start(f, "conflict", null, {}, "The default branch does not merge cleanly");
     return start(f, "update", null, {}, "The branch conflicts with the default branch");
   }
   const ci = f.ci;
@@ -557,7 +563,7 @@ function notOursAsk(f: PrFacts): Ask | null {
     text: `The CI fix found ${ends.length} times that ${what} at ${head} are not the PR's to fix. ${holds}, and the failed jobs ran again and failed. Try the CI fix again, or answer with instructions?`,
     recommendation: [],
     options: [{ label: "Try again", commands: [] }, { label: "Hold", commands: [{ word: "hold" }] }],
-    cause: { kind: "failed-twice", head: f.github.head, task: "ci-fix", taskId: last.taskId, ...(f.ci.failingChecks.length ? { trigger: f.ci.failingChecks.join(", ") } : {}) },
+    cause: { kind: "failed-twice", head: f.github.head, task: "ci-fix", taskId: last.taskId, ...(f.ci.failingChecks.length ? { trigger: [...f.ci.failingChecks].sort().join(", ") } : {}) },
   };
 }
 
@@ -815,6 +821,18 @@ export function mergeHold(facts: PrFacts): Wait {
 
 // ---- question causes (6.2) -----------------------------------------------------------------------------------------------
 
+/**
+ * Whether an infra-repeats question ends without an answer: new code was released after it was asked, or the layer the task
+ * failed on flipped back to a passing check after it. The task then gets one more try, and the same end asks again (the
+ * same-error streak carries on, Tries.sameInfra). A check that merely passes again does not count: checks pass every few minutes
+ * while anything waits on the layer, which would re-run the task as often. Layers without a check never recover this way.
+ */
+function infraRepeatsCleared(c: Extract<Cause, { kind: "cannot" }>, askedAt: string, f: Facts): boolean {
+  if (f.released !== undefined && f.released > askedAt) return true;
+  const check = c.layer ? f.layerChecks?.[c.layer] : undefined;
+  return check?.healthy === true && check.since !== undefined && check.since > askedAt;
+}
+
 /** Whether an open question's cause still holds at these facts (check 3); a question whose cause is gone is withdrawn. */
 export function causeHolds(question: Question, facts: Facts): boolean {
   if (question.state !== "open") return false;
@@ -869,7 +887,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
       return workTries(key ? f.tries[key] : undefined) >= WORK_TRIES_MAX && triggerHolds(f, c.task);
     }
     case "cannot":
-      if (f.kind === "issue") return c.rule === "protected-file" || (c.rule === "package-sources" && f.github.defaultHead === c.head);
+      if (f.kind === "issue") return c.rule === "protected-file" || (c.rule === "package-sources" && f.github.defaultHead === c.head)
+        || (c.rule === "infra-repeats" && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt) && !infraRepeatsCleared(c, question.askedAt, f));
       switch (c.rule) {
         case "approver-access": return runsAs(f.row) !== null && !f.merge.approverCanWrite;
         case "base-not-default": return f.github.base !== f.github.defaultBranch;
@@ -892,6 +911,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "ci-silent": return f.github.head === c.head && f.ci.total === 0 && !f.ci.build && (f.ci.state === "pending" || f.ci.state === "unreported");
         // Until the head moves, or an answer reset the tries after it was asked (the read is tried again).
         case "diff-unread": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
+        // As diff-unread, and until new code or the layer's recovery gives the task one more try (infraRepeatsCleared).
+        case "infra-repeats": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt) && !infraRepeatsCleared(c, question.askedAt, f);
         // A rule no longer asked: every change is reviewed whatever its size, so the review runs again.
         case "too-large": return false;
       }
@@ -1105,12 +1126,21 @@ function neededByAsk(f: PrFacts, needed: readonly ItemKey[]): Ask {
   };
 }
 
+/**
+ * Tries.unclean while the default branch is still at the head the update could not merge (or the mirror has not read it): once it
+ * moved, GitHub's mergeability and the update rules decide again.
+ */
+function uncleanAtDefault(f: PrFacts): boolean {
+  const u = f.tries.update?.unclean;
+  return !!u && (f.github.defaultHead === null || f.github.defaultHead === u.base);
+}
+
 /** Whether what starts a task of this kind still holds: a failed-twice question is gone once it does not. */
 function triggerHolds(f: Facts, kind: TaskKind): boolean {
   if (f.kind === "issue") return kind === "implement" ? f.implementationPr === null : true;
   switch (kind) {
     case "ci-fix": return f.ci.state === "red" || f.merge.ejected !== null || !!f.merge.carFix;
-    case "conflict": return f.merge.mergeable === "conflicting" || !!f.merge.refused?.conflict;
+    case "conflict": return f.merge.mergeable === "conflicting" || !!f.merge.refused?.conflict || (f.kind === "pr" && uncleanAtDefault(f));
     case "update": return f.merge.mergeable === "conflicting";
     case "fix": return f.row.parts.some((p) => p.state === "planned");
     default: return true;
