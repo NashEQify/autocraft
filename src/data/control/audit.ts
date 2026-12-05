@@ -22,7 +22,7 @@ const BULK_SHARE = 0.5;
  * and CI run controls are neither held back nor counted.
  */
 export const CONTENT_ACTIONS: ReadonlySet<string> = new Set([
-  "act-comment", "fixup-comment", "fixissue-comment", "conflict-comment", "cifix-comment", "implement-comment", "eval-comment",
+  "act-comment", "fixup-comment", "fixissue-comment", "conflict-comment", "cifix-comment", "implement-comment", "eval-comment", "groom-comment",
   "pr-status-comment", "pr-status-ping", "fixissue-claim", "core-comment", "core-reply", "core-close-comment", "core-ask-author",
   "github-command-reply", "review-post",
   "core-followup", "eval-issue", "postmerge-file", "act-open-issue", "premerge-followup", "discord-issue-open", "discord-issue-bot",

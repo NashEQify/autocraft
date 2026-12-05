@@ -336,9 +336,9 @@ export class UnsettledError extends Error {}
 const onceKey = (...parts: unknown[]): string => createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 32);
 
 /** What tells two comments with the same text apart: what they answer (a decision, card, comment, command, action, call or repin), or the commit they are about: the `head` an ask is made at, the commit a push note reports (`to`). */
-const answered = (d: Details): unknown[] => ["decision", "card", "comment", "command", "action", "call", "repin", "head", "to"].map((k) => d[k] ?? null);
-/** Whether the details name by id what the comment answers: a comment with the same text and id is then the same one. */
-const answersOne = (d: Details): boolean => ["decision", "card", "comment", "action", "call", "repin"].some((k) => d[k] !== undefined && d[k] !== null);
+const answered = (d: Details): unknown[] => [...["decision", "card", "comment", "command", "action", "call", "repin", "head", "to"].map((k) => d[k] ?? null), ...(d.groom === undefined ? [] : [d.groom])];
+/** Whether the details name by id what the comment answers: a comment with the same text and id is then the same one. `groom`: the references a grooming comment names (src/groom/act.ts). */
+const answersOne = (d: Details): boolean => ["decision", "card", "comment", "action", "call", "repin", "groom"].some((k) => d[k] !== undefined && d[k] !== null);
 
 const earlier = new WeakMap<Db, Map<string, Promise<Awaited<ReturnType<typeof loadMadeBefore>>>>>();
 /** A resumed job's rows from before its run started: they cannot change while it runs, so every write of the run shares one read. */
