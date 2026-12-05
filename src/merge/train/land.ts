@@ -170,7 +170,9 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
         ctx.log(`  ${topCar.branch}: not landed: ${why}`);
         // GitHub may have taken the success before the failure (its row not saved): it is put back in progress too.
         await reopen();
-        await updateCars(ctx.db, ctx.repo, [{ id: topCar.id, at, set: { summary: `not landed: ${why}`.slice(0, 400) }, onlyIf: ACTIVE_BATCH }]);
+        // A car of one ends as it does on any other way out of its landing; a car's summary only says why it waits.
+        if (plan.kind === "single") await updateCars(ctx.db, ctx.repo, [{ id: topCar.id, at, set: { state: "superseded", summary: `not landed: ${why}`.slice(0, 400), rebuildReason: "unlanded" }, onlyIf: ACTIVE_BATCH }]);
+        else await updateCars(ctx.db, ctx.repo, [{ id: topCar.id, at, set: { summary: `not landed: ${why}`.slice(0, 400) }, onlyIf: ACTIVE_BATCH }]);
         for (const m of members) await ctx.emit({ kind: "refused", item: { repo, number: m.number }, head: m.head, reason: why, canClear: !posted.denied, main: plan.expected, batch: topCar.id });
         return train;
       }

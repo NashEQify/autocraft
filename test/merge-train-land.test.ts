@@ -111,7 +111,7 @@ function fakeCi() {
     read: async () => { throw new Error("not read here"); },
     failing: async () => [],
     rerunFailed: async () => true,
-    cancel: async (car) => { calls.push({ op: "cancel", car: car.id }); },
+    cancel: async (car) => { calls.push({ op: "cancel", car: car.id }); return true; },
     close: async (car) => { calls.push({ op: "close", car: car.id }); },
     tipGreen: async () => ({ green: true }),
   };
@@ -202,6 +202,44 @@ test("with the merge check on, the landing posts success on the tip before the p
       assert.deepEqual(refused.map((e) => e.item.number).sort(), [1, 2]);
       assert.ok(refused.every((e) => e.canClear), "a GitHub error is tried again by the next pass, not asked of a person");
     }
+    await w.db.close();
+  }
+});
+
+test("with the merge check on, a car of one whose check cannot be posted, or whose push fails, ends and puts the check back in progress", async () => {
+  for (const mode of ["post-fails", "push-fails"] as const) {
+    const w = await world();
+    const m0 = await w.commit("base");
+    await w.pushMain(m0);
+    await saveMainMark(w.db, REPO, { sha: m0, by: "train", at: T0 });
+    const pr1 = await w.commit("pr 1", m0);
+    const waiting = await queue(w.db, [{ number: 1, head: pr1 }]);
+    await w.db.prepare("INSERT INTO settings (key, value) VALUES ('merge_check:app', 'on')").run();
+    // The default branch moved under the plan: the compare-and-swap push refuses.
+    if (mode === "push-fails") await w.pushMain(await w.commit("someone else's push", m0));
+    const posted: { status?: string; conclusion?: string }[] = [];
+    const exec: Exec = async (cmd, args, opts) => {
+      if (cmd === "gh" && args.some((a) => a.includes("/check-runs"))) {
+        const body = JSON.parse(opts?.input ?? "{}") as { status?: string; conclusion?: string };
+        posted.push({ status: body.status, conclusion: body.conclusion });
+        return mode === "post-fails" && body.conclusion === "success" ? { code: 1, stdout: "", stderr: "HTTP 502: Bad Gateway" } : { code: 0, stdout: JSON.stringify({ id: 70 + posted.length }), stderr: "" };
+      }
+      return w.exec(cmd, args, opts);
+    };
+    const { ci, calls } = fakeCi();
+    const events: MergeEvent[] = [];
+    const ctx = ctxOf(w, waiting, new Map([[1, pr1]]), ci, events);
+    const train = await loadTrain(w.db, REPO);
+    await land({ ...ctx, deps: { ...ctx.deps, exec, writer: { mint: async () => "installation-token" } } }, train, { kind: "single", item: { repo: REPO, number: 1 }, head: pr1, expected: m0 });
+    assert.notEqual(await w.remoteMain(), pr1, `${mode}: the PR's head did not land`);
+    assert.deepEqual(await merged(w.db), []);
+    assert.equal(posted[0]?.conclusion, "success", `${mode}: success is tried on the head first`);
+    assert.equal(posted.at(-1)?.status, "in_progress", `${mode}: the check ends in progress, not success`);
+    const row = await w.db.k.selectFrom("merge_batches").select(["state", "rebuild_reason"]).executeTakeFirstOrThrow();
+    assert.deepEqual(row, { state: "superseded", rebuild_reason: "unlanded" }, `${mode}: the car of one ends, so no ordinary car starts for the PR`);
+    assert.deepEqual((await loadTrain(w.db, REPO)).cars, []);
+    assert.ok(!calls.some((c) => c.op === "start"));
+    assert.deepEqual(events.filter((e) => e.kind === "refused").map((e) => e.item.number), [1]);
     await w.db.close();
   }
 });

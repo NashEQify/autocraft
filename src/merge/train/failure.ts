@@ -603,8 +603,10 @@ export async function applyVerdict(ctx: PassCtx, train: Train, car: Car, reading
     // GitHub reruns the failed jobs of a run only once it has ended: the runs still going are cancelled, and their jobs are rerun
     // by a later pass, once the cancel went through (GitHub refuses a rerun while a run is still being cancelled).
     if (reading.runs.some((r) => r.completedAt === null && !r.cancelled)) {
-      await ctx.ci.cancel(car);
-      await note(`its CI failed (${why}); its runs still going are cancelled, and its failed jobs are rerun once they ended`);
+      const cancelled = await ctx.ci.cancel(car);
+      await note(cancelled
+        ? `its CI failed (${why}); its runs still going are cancelled, and its failed jobs are rerun once they ended`
+        : `its CI failed (${why}); its runs still going could not be cancelled, and its failed jobs are rerun once they ended on their own`);
       return train;
     }
     if (!await ctx.ci.rerunFailed(car, verdict.runIds)) {
