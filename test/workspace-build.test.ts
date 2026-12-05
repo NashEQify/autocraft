@@ -49,21 +49,21 @@ const run = (argv: string[], stdin?: Buffer, at = root) => {
 type Spec = { metadata: { name: string; labels: Record<string, string> }; spec: any };
 
 /**
- * Reads shell call `id` with shell_status until it reads a final state or the tries run out, and keeps the output of every
- * read: a read may take part of the output while the command still runs, and the read that sees its end only the rest.
+ * Reads shell call `id` with shell_status until it reads a final state or an error, or the tries run out, and keeps the output
+ * of every read: a read may take part of the output while the command still runs, and the read that sees its end only the rest.
  * Returns the last read's status line and the output of all reads, joined.
  */
-async function untilExited(call: (tool: string, args: unknown) => Promise<{ text: string }>, id: number, { waitSec = 2, tries = 60 } = {}) {
+async function untilExited(call: (tool: string, args: unknown) => Promise<{ text: string; isError?: boolean }>, id: number, { waitSec = 2, tries = 60 } = {}) {
   let status = "";
   const output: string[] = [];
   for (let i = 0; i < tries; i++) {
-    const { text } = await call("shell_status", { id, wait_sec: waitSec });
+    const { text, isError } = await call("shell_status", { id, wait_sec: waitSec });
     const nl = text.indexOf("\n");
     status = nl < 0 ? text : text.slice(0, nl);
     const body = nl < 0 ? "" : text.slice(nl + 1);
     // Reads of the wait for a pod or a slot carry no output of the command.
     if (/^(running|exited|killed|timed out) /.test(status) && body !== "(no new output)") output.push(body);
-    if (/^(exited|killed|timed out|failed)/.test(status)) break;
+    if (isError || /^(exited|killed|timed out|failed)/.test(status)) break;
   }
   return { status, output: output.join("") };
 }
