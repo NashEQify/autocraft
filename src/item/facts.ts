@@ -41,6 +41,7 @@ import { repoHasNoCi, reposWithNoCi } from "../merge/no-ci.ts";
 import { mainMark } from "../merge/ci-state.ts";
 import { flakeConfig, knownFlakesIn, testsOf } from "../merge/flakes.ts";
 import { exec, fixupDir, Git } from "../github/git.ts";
+import { isAncestor } from "../deps/history.ts";
 import { SHARED_NAME } from "../sandbox/command.ts";
 import { readTested, type TestedRead } from "../task/kinds/ci-fix.ts";
 import { sensitiveReader, type SensitiveRead } from "../core/sensitive-read.ts";
@@ -84,6 +85,8 @@ export type FactsDeps = {
   readHead: HeadRead;
   /** Which default-branch commits the tree CI tested at a PR head holds (git and GitHub; `fromDefault`). */
   tested: TestedHolds;
+  /** Which of some commits a PR head holds (git; `reviewStartsUnder`). */
+  startsUnder: StartsUnder;
   /**
    * Readings of autorepin pins GitHub gave outside the reducer's transaction (`readPins`), by upstream id: why it still waits,
    * or null once it can run. An autorepin with none keeps the reading its wait holds.
@@ -109,7 +112,7 @@ let realSensitive: SensitiveRead | null = null;
 let realTested: TestedHolds | null = null;
 let installed: Partial<FactsDeps> = {};
 const realLayerHealthy = (layer: HealthLayer, db: Db): Promise<boolean> => layerHealthy(layer, db);
-const realDeps = (): FactsDeps => ({ layerHealthy: realLayerHealthy, ownDiffs: roundOwnDiffs, readHead, tested: (realTested ??= gitTested()), pins: new Map(), sensitive: (realSensitive ??= sensitiveReader()), knownBuild: readKnownBuild, reviewIds: readReviewIds, ...installed });
+const realDeps = (): FactsDeps => ({ layerHealthy: realLayerHealthy, ownDiffs: roundOwnDiffs, readHead, tested: (realTested ??= gitTested()), startsUnder: gitStartsUnder(), pins: new Map(), sensitive: (realSensitive ??= sensitiveReader()), knownBuild: readKnownBuild, reviewIds: readReviewIds, ...installed });
 
 /**
  * Replaces seams for every load in this process, also those the reducer makes for an emitted event (which passes no deps):
@@ -880,6 +883,41 @@ function gitTested(root = fixupDir(), tested: TestedRead = readTested): TestedHo
     } catch {
       return null;
     }
+  };
+}
+
+/**
+ * Which of `shas` PR head `head` holds (each is `head` or one of its ancestors). A commit that is not a full id, cannot be fetched
+ * or git cannot place is left out; so is every one when the head cannot be read.
+ */
+export type StartsUnder = (repo: string, number: number, head: string, shas: readonly string[]) => Promise<Set<string>>;
+
+/**
+ * The real `StartsUnder`: AutoCraft's clone of the repo under `root` (fetching a commit it lacks, then the PR's head ref, as
+ * `gitTested` does). `gitOf` gives the clone, so a test can pass one of its own.
+ */
+export function gitStartsUnder(root = fixupDir(), gitOf: (repo: string) => Git = (repo) => new Git(exec, root, repo)): StartsUnder {
+  return async (repo, number, head, shas) => {
+    const out = new Set<string>();
+    if (!SHARED_NAME.test(repo) || !SHA40.test(head)) return out;
+    const git = gitOf(repo), org = ownerOf(repo);
+    try {
+      if (!await git.fetchCommit(org, repo, head)) {
+        await git.fetchPr(org, repo, number).catch(() => null);
+        if (!await git.fetchCommit(org, repo, head)) return out;
+      }
+      for (const sha of new Set(shas)) {
+        if (!SHA40.test(sha)) continue;
+        try {
+          if (await git.fetchCommit(org, repo, sha) && await isAncestor(git, sha, head)) out.add(sha);
+        } catch {
+          // Not read: not an ancestor.
+        }
+      }
+    } catch {
+      // The head could not be read: none is an ancestor.
+    }
+    return out;
   };
 }
 
@@ -1685,6 +1723,24 @@ async function itemEdges(db: Db, row: ItemRow): Promise<OwnEdge[]> {
 export async function droppedPushes(db: Db, row: ItemRow, head: string): Promise<string[] | null> {
   if (row.acceptedHead === null || row.acceptedHead === head) return null;
   return pushesBetween(await itemEdges(db, row), head, row.acceptedHead);
+}
+
+/**
+ * For someone else's push to `head`: which start heads of the PR's running reviews (not post-merge) the new head holds, so those
+ * reviews go on and a delta review covers the commits after them (src/item/reduce.ts). Git and GitHub are read, so the reducer
+ * calls this before its transaction. A start the read cannot place, and every one when git fails, is left out: its review is
+ * cancelled as at a force-push.
+ */
+export async function reviewStartsUnder(db: Db, item: ItemKey, head: string): Promise<Set<string>> {
+  const none = new Set<string>();
+  if (db.inTransaction()) return none;
+  const [rows, live] = await db.together(() => Promise.all([loadItemRows(db, [item]), liveTasksMany(db, [item])]));
+  if (rows.get(keyOf(item))?.kind !== "pr") return none;
+  const starts = [...new Set((live.get(keyOf(item)) ?? []).flatMap((t) => (
+    t.state === "running" && !t.pushes && t.kind === "review" && t.scope !== "post-merge" && t.headAtStart !== null && t.headAtStart !== head ? [t.headAtStart] : []
+  )))];
+  if (!starts.length) return none;
+  return await realDeps().startsUnder(item.repo, item.number, head, starts).catch(() => new Set<string>());
 }
 
 /** The heads of our own pushes on the way from `base` up to `top` (`top` included, `base` not), or null when `top` is not reached from `base` by them alone. */

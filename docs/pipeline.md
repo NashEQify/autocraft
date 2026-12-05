@@ -195,7 +195,7 @@ Any maintainer with write access to the repo may answer. The question reaches th
 
 ### The merge approval
 
-An approval carries through every push AutoCraft makes (a fix, a CI fix, a conflict merge, a base update, a repin), and nobody is asked again. The merge is made as the approver. Commits someone else pushes get a delta review: a fix, a merge of main or a small adjustment is accepted and the item goes on; unrelated or malicious work is a question to the maintainer.
+An approval carries through every push AutoCraft makes (a fix, a CI fix, a conflict merge, a base update, a repin), and nobody is asked again. The merge is made as the approver. Commits someone else pushes get a delta review: a fix, a merge of main or a small adjustment is accepted and the item goes on; unrelated or malicious work is a question to the maintainer. A review that is running when someone pushes on top of its head finishes at that head, and a delta review of the newer commits follows it; a push that rewrites history cancels the review, which starts again at the new head.
 
 ## Item states
 
