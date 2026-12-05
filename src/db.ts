@@ -697,6 +697,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["merge_batches", "alone", "TEXT"],
   // The workspace pool size the launcher last derived from cluster capacity (src/build/workspace-launch.ts); NULL: workspaceSlots.
   ["build_envs", "reported_workspace_slots", "INTEGER"],
+  // The default-branch head an update run pinned, which later executions of the open run merge again while the branch holds it (src/task/kinds/update.ts).
+  ["task_runs", "merged_default", "TEXT"],
   // The saved-state version (src/runner/saved-state.ts) of the build that last parked the job or handed it over because its saved
   // state was newer than that build: a build older than it does not claim the job. NULL: written before versioning.
   ["jobs", "saved_version", "INTEGER"],

@@ -15,13 +15,13 @@ import type { Seed, WorkspaceDeps } from "../src/task/workspace.ts";
 import { resolvedRef, runConflict } from "../src/task/kinds/conflict.ts";
 import { runCiFix } from "../src/task/kinds/ci-fix.ts";
 import type { TreeReader } from "../src/task/protected.ts";
-import { reportEnd, runUpdate, updateKind, type MergeSide } from "../src/task/kinds/update.ts";
+import { defaultHeadOf, reportEnd, runUpdate, updateKind, type MergeSide, type MergeSource } from "../src/task/kinds/update.ts";
 import { TAKEOVER_BEHIND_COMMITS } from "../src/task/takeover-text.ts";
 import type { Facts, ItemKey } from "../src/item/contract.ts";
 import { recheckItem, reduceItem, type ReduceDeps } from "../src/item/reduce.ts";
 import { ownEdges, reviewFacts } from "../src/item/facts.ts";
 import { loadItemRow, openQuestion } from "../src/data/item/index.ts";
-import { endsWithoutProgress, insertRun, insertTask, loadRun, loadTask, moveTask, stopsOfRuns, tasksOf, triesAt } from "../src/data/task/index.ts";
+import { endsWithoutProgress, insertRun, insertTask, loadRun, loadTask, moveTask, pinMergedDefault, stopsOfRuns, tasksOf, triesAt } from "../src/data/task/index.ts";
 import { saveSettings } from "../src/data/control/settings.ts";
 import { failQueuedTasks } from "../src/data/build/index.ts";
 import { awaitBuildTask, gateTaskOnce, LINT_STEP } from "../src/task/build-check.ts";
@@ -48,7 +48,7 @@ async function repo(root: string) {
   const clean = await commit({ "a.txt": "one\ntwo\nthree\n", "b.txt": "y\n" }, [base]);
   const conflicting = await commit({ "a.txt": "uno\ntwo\nthree\n", "b.txt": "y\n" }, [base]);
   const side = (head: string): MergeSide => ({ git, head, defaultBranch: "main", defaultHead: main });
-  return { git, main, clean, conflicting, side };
+  return { git, base, main, clean, conflicting, side };
 }
 
 const task = (kind: Task["kind"], head: string): Task => ({
@@ -172,6 +172,60 @@ test("an update whose gate waits for a queued build task parks its job and does 
     assert.equal(ended?.end === "outcome" && ended.outcome, "pushed", "the woken job runs the run on to its push");
     assert.equal(pushed.length, 1, "the merge was pushed once");
     assert.equal((await db.all(db.k.selectFrom("build_tasks").select("id"))).length, 1, "the resumed run read the build task it waited for and queued none");
+  } finally {
+    await t.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an update run merges the default head of its first execution again when it runs again; a pinned head the branch no longer holds falls back to the tip", async () => {
+  const root = mkdtempSync(join(tmpdir(), "merge-kinds-"));
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    const r = await repo(root);
+    await putRepos(db, { name: "demo" });
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(r.clean);
+    await leased(db, "update", r.clean);
+    const open = await insertRun(db, { taskId: 1, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: run.claimedAt });
+    const checked: GateInput[] = [], pushed: GateInput[] = [];
+    const seams = gateSeams(checked, pushed, r.git);
+    const deps = { recordGate: async () => {}, identity: async () => who };
+    const pins: (string | undefined)[] = [];
+    let tip = r.main;
+    const source: MergeSource = async (_db, _task, pin) => { pins.push(pin); return { ...r.side(r.clean), defaultHead: pin ?? tip }; };
+    await saveSettings(db, [{ key: "core_v2", value: "1" }], "test");
+    const kinds = (g: GateDeps) => ({ update: { ...updateKind, run: (d: Db, tk: Task, rn: TaskRun) => runUpdate(d, tk, rn, { ...deps, source, gate: g }) } });
+    const openRun = async () => (await loadRun(db, open.id))!;
+
+    // The first execution parks at the gate (its build task still runs): the run stays open with the head it merged recorded.
+    const parkedAt = new ParkedError({ on: ["build:1"], until: Date.now() + 60_000 });
+    await assert.rejects(taskStep(db, new Date().toISOString(), { kinds: kinds({ ...seams, lint: async () => { throw parkedAt; } }) }, { taskId: 1, job: { id: 1, resumes: 0 } }), (e) => e === parkedAt);
+    assert.equal(pins[0], undefined, "the first execution has no pinned head");
+    assert.equal((await openRun()).endedAt, null, "a parked update run is not ended");
+    assert.equal((await openRun()).mergedDefault, r.main, "the first execution records the head it merged");
+
+    // The default branch moves on; the job, woken, goes on with the open run and merges the head it merged before.
+    const tree = await r.git.withFiles(EMPTY_TREE, [{ path: "a.txt", mode: "100644", content: "ONE\ntwo\nthree\n" }, { path: "b.txt", mode: "100644", content: "x\n" }, { path: "c.txt", mode: "100644", content: "new\n" }], join(root, "index-moved"));
+    tip = await r.git.commitMerge(tree, [r.main], "moved\n", who);
+    await taskStep(db, new Date().toISOString(), { kinds: kinds(seams) }, { taskId: 1, job: { id: 1, resumes: 1 } });
+    assert.equal(pins[1], r.main, "a later execution of the open run gets the recorded head");
+    const end = (await openRun()).end;
+    assert.equal(end?.end === "outcome" && end.outcome, "pushed", "a woken job runs the open update run again instead of losing it");
+    const sha = end?.end === "outcome" && end.outcome === "pushed" ? end.pushedHead! : "";
+    assert.deepEqual((await r.git.must(["rev-list", "--parents", "-n1", sha])).trim().split(" ").slice(1), [r.clean, r.main], "the merge is of the recorded head, not the moved tip");
+
+    // A recorded head the branch no longer holds (a force-push took it off) gives way to the tip; a failed fetch of the branch is no such sign.
+    const moved = await r.git.commitMerge(tree, [r.base], "rewritten\n", who);
+    const branch = (at: string) => ({ fetchBase: async () => at, git: (args: string[]) => r.git.git(args) });
+    assert.equal(await defaultHeadOf(branch(tip), "storytold", "demo", "main", r.main), r.main, "a pin the branch holds is kept");
+    assert.equal(await defaultHeadOf(branch(moved), "storytold", "demo", "main", r.main), moved, "a pin the branch no longer holds gives way to the tip");
+    assert.equal(await defaultHeadOf(branch(tip), "storytold", "demo", "main"), tip, "with no pin the tip is merged");
+    await assert.rejects(defaultHeadOf({ ...branch(tip), fetchBase: async () => { throw new Error("network down"); } }, "storytold", "demo", "main", r.main), /network down/);
+    const again = await insertRun(db, { taskId: 1, try: 2, runner: null, callId: null, workspaceId: null, claimedAt: run.claimedAt });
+    await pinMergedDefault(db, again.id, r.main);
+    await runUpdate(db, task("update", r.clean), (await loadRun(db, again.id))!, { ...deps, source: async (_d, _t, pin) => ({ ...r.side(r.clean), defaultHead: await defaultHeadOf(branch(moved), "storytold", "demo", "main", pin) }), gate: seams });
+    assert.equal((await loadRun(db, again.id))?.mergedDefault, moved, "after a fallback the run records the tip");
   } finally {
     await t.close();
     rmSync(root, { recursive: true, force: true });

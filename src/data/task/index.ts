@@ -2,6 +2,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { triesKey, type By, type ItemKey, type RouteRow, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
 import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type RunEnd, type SessionLimit, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
@@ -377,6 +378,7 @@ type RunDbRow = {
   id: number | string; task_id: number | string; try: number | string; runner_login: string | null; runner_helper: string | null; call_id: string | null;
   workspace_id: string | null; requested_workspace_id: string | null; claimed_at: string; ended_at: string | null; end_kind: string | null; outcome: string | null; layer: string | null;
   fault: string | null; error: string | null; end_data: string | null; gate: string | null; turns: number | string; cost: number | string; cost_unreported: number | string; transcript: string | null;
+  merged_default: string | null;
 };
 /** Every column but pass_record, which only a resumed try reads (loadPassRecord). */
 const RUN_COLS = kx.cols("task_runs").filter((c) => c !== "pass_record");
@@ -421,6 +423,7 @@ const runOf = (r: RunDbRow): TaskRun => ({
   ...(r.requested_workspace_id !== null && { requestedWorkspaceId: r.requested_workspace_id }),
   claimedAt: r.claimed_at, endedAt: r.ended_at, end: endOf(r), gate: parse<GateRecord[]>(r.gate, []), turns: Number(r.turns), cost: Number(r.cost),
   ...(Number(r.cost_unreported) > 0 && { costUnreported: Number(r.cost_unreported) }), transcript: r.transcript,
+  ...(r.merged_default !== null && { mergedDefault: r.merged_default }),
 });
 
 export async function insertRun(db: Db, run: Omit<TaskRun, "id" | "endedAt" | "end" | "gate" | "turns" | "cost" | "transcript">): Promise<TaskRun> {
@@ -515,6 +518,12 @@ export async function loadRun(db: Db, id: number): Promise<TaskRun | null> {
   const q = queryDb(db);
   const r = await q.get(q.k.selectFrom("task_runs").select(RUN_COLS).where("id", "=", id));
   return r ? runOf(r as RunDbRow) : null;
+}
+
+/** Records the default-branch head an open update run merged (TaskRun.mergedDefault). 1 statement. */
+export async function pinMergedDefault(db: Db, runId: number, sha: string): Promise<void> {
+  const q = queryDb(db);
+  await retryRows(db, () => atomically(db, 1, async () => await q.run(q.k.updateTable("main.task_runs").set({ merged_default: sha }).where("id", "=", runId).where("ended_at", "is", null))));
 }
 
 /** The runs of each task, oldest first; one statement. */
