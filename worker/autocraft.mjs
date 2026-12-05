@@ -254,8 +254,10 @@ const HEARTBEAT_MS = scaled(HEARTBEAT_S * 1000), PREPARE_MAX_MS = scaled(PREPARE
  * @property {SteerInput} [steer]  the harness takes further user messages while it runs (TaskBundle.steer); without it the runner's claims never steer
  */
 /**
- * How a harness takes input while it runs: the stdin line of a user message, and whether an output line ends the run (stdin closes there).
- * @typedef {{ message: (text: string) => string, ends: (line: string) => boolean }} SteerInput
+ * How a harness takes input while it runs: the stdin line of a user message, whether an output line ends the run (stdin closes there),
+ * and whether an output line is the one that shows the harness started (a start that fails its MCP servers is killed after it, so steer
+ * messages wait for it).
+ * @typedef {{ message: (text: string) => string, ends: (line: string) => boolean, started: (line: string) => boolean }} SteerInput
  */
 
 /** @typedef {{ opened: { id: string, limitMs: number }[], closed: string[], text: string | null }} Activity  `limitMs`: the tool call's own limit (toolLimitMs) */
@@ -923,6 +925,10 @@ export function withStreamInput(args) {
 export const claudeSteer = {
   message: (text) => `${JSON.stringify({ type: "user", message: { role: "user", content: text }, parent_tool_use_id: null })}\n`,
   ends: (line) => /^\{\s*"type"\s*:\s*"result"/.test(line),
+  started: (line) => {
+    if (!line.startsWith("{")) return false;
+    try { const e = JSON.parse(line); return e?.type === "system" && e.subtype === "init"; } catch { return false; }
+  },
 };
 
 /** @type {Adapter} */
@@ -2380,35 +2386,47 @@ export function newSteers(reply, seen) {
 /**
  * The heartbeats of one lease, from the claim until `stop`: phase `preparing`, then `running` from `running()` on (sent at
  * once; the server's time limit starts with it). Each beat is retried until the next is due; a 410 aborts `gone`.
- * A steerable lease's replies carry steer messages: each new one goes to the listener `onSteer` set (held until one is set), and
- * `ack(seq)` sends the next beat at once with `steerAck`, so the server stops sending it.
+ * A steerable lease's replies carry steer messages: each new one goes to the listener `onSteer` set (held until one is set, and
+ * when the listener does not take it), and `ack(seq)` sends the next beat at once with `steerAck`, so the server stops sending it.
+ * `drain()` waits until every acknowledgement asked for has been sent, so a submit never goes before it.
  * @param {LeaseRecord} lease
  */
 function heartbeats(lease) {
   const goneAc = new AbortController(), stopAc = new AbortController();
   /** @type {Heartbeat["phase"]} */
   let phase = "preparing";
-  let progress = "", sent = "", wake = () => {}, steerAck = 0, seen = 0, again = false;
+  let progress = "", sent = "", wake = () => {}, steerAck = 0, acked = 0, ackSent = 0, seen = 0, again = false;
+  /** @type {Set<() => void>} the `drain` calls waiting */
+  const drainers = new Set();
+  const over = () => stopAc.signal.aborted || goneAc.signal.aborted;
+  const settle = () => { if (acked >= steerAck || over()) { for (const r of drainers) r(); drainers.clear(); } };
   /** @type {number | null} */
   let runStart = null;
   /** @type {SteerMessage[]} */
   let held = [];
-  /** @type {((m: SteerMessage) => void) | null} */
+  /** @type {((m: SteerMessage) => boolean) | null} */
   let listener = null;
-  const send = () => withRetry(() => api(lease.server, ROUTES.heartbeat, lease.secret, /** @type {Heartbeat} */ ({ phase, ...(progress && { progress }), ...(steerAck > 0 && { steerAck }) }), { signal: stopAc.signal, timeoutMs: 20_000 }), { deadline: Date.now() + HEARTBEAT_S * 1000 - 2000, signal: stopAc.signal });
+  const send = () => withRetry(() => { ackSent = steerAck; return api(lease.server, ROUTES.heartbeat, lease.secret, /** @type {Heartbeat} */ ({ phase, ...(progress && { progress }), ...(steerAck > 0 && { steerAck }) }), { signal: stopAc.signal, timeoutMs: 20_000 }); }, { deadline: Date.now() + HEARTBEAT_S * 1000 - 2000, signal: stopAc.signal });
   /** @param {unknown} reply */
   const take = (reply) => {
     for (const m of newSteers(reply, seen)) {
       seen = m.seq;
-      if (listener) listener(m); else held.push(m);
+      // Order is kept: once one message is held, the later ones wait behind it.
+      if (!(listener && held.length === 0 && listener(m))) held.push(m);
     }
   };
   void (async () => {
     while (!stopAc.signal.aborted) {
       sent = phase; again = false;
-      try { take(await send()); clearError("server"); } catch (e) { if (e instanceof Gone) { goneAc.abort(); return; } if (!stopAc.signal.aborted) noteError(msg(e), "server"); }
-      try { await keepStatusFresh(); } catch { /* next beat */ }
-      if (sent === phase && !again && !stopAc.signal.aborted) await new Promise((r) => { const t = setTimeout(r, HEARTBEAT_MS); wake = () => { clearTimeout(t); r(undefined); }; });
+      let ok = false;
+      try { take(await send()); acked = Math.max(acked, ackSent); ok = true; clearError("server"); settle(); } catch (e) { if (e instanceof Gone) { goneAc.abort(); settle(); return; } if (!stopAc.signal.aborted) noteError(msg(e), "server"); }
+      // An acknowledgement waiting goes out before anything else; one that failed to send is tried again soon.
+      const unacked = acked < steerAck;
+      if (!unacked) try { await keepStatusFresh(); } catch { /* next beat */ }
+      if (sent === phase && !again && !(ok && unacked) && !stopAc.signal.aborted) {
+        const ms = unacked ? Math.min(HEARTBEAT_MS, 5000) : HEARTBEAT_MS;
+        await new Promise((r) => { const t = setTimeout(r, ms); wake = () => { clearTimeout(t); r(undefined); }; });
+      }
     }
   })();
   return {
@@ -2419,19 +2437,29 @@ function heartbeats(lease) {
     /** @param {string} p the harness's last progress line */
     progress(p) { progress = p; },
     /**
-     * Hands each steer message to `fn`, those that came before first; returns the call that detaches it.
-     * @param {(m: SteerMessage) => void} fn
+     * Hands each steer message to `fn`, those that came before first; returns the call that detaches it. `fn` answers whether it took
+     * the message: one it did not take (and those after it) stays held for the next listener, such as a second start of the harness.
+     * @param {(m: SteerMessage) => boolean} fn
      */
     onSteer(fn) {
       listener = fn;
       const before = held;
       held = [];
-      for (const m of before) fn(m);
+      for (const [i, m] of before.entries()) if (!fn(m)) { held = before.slice(i); break; }
       return () => { if (listener === fn) listener = null; };
     },
     /** Steer message `seq` (and those before it) went to the harness: the next beat, sent now, acknowledges it. @param {number} seq */
     ack(seq) { if (seq <= steerAck) return; steerAck = seq; again = true; wake(); },
-    stop() { stopAc.abort(); wake(); },
+    /** Resolves once the beat acknowledging the last `ack` went through, or the lease ended; at most one beat's time. @returns {Promise<void>} */
+    drain() {
+      if (acked >= steerAck || over()) return Promise.resolve();
+      return new Promise((resolve) => {
+        const done = () => { clearTimeout(t); drainers.delete(done); resolve(); };
+        const t = setTimeout(done, HEARTBEAT_MS);
+        drainers.add(done);
+      });
+    },
+    stop() { stopAc.abort(); wake(); settle(); },
   };
 }
 
@@ -3420,7 +3448,11 @@ async function runLease(cfg, id, opt = {}) {
   // The server's deadline: the preparation cap, then the call's time limit from the first `running` heartbeat.
   const deadline = () => (beat.runStart === null ? prepareEnd : beat.runStart + timeoutSeconds * 1000 + LEASE_GRACE_MS) - RETRY_MARGIN_MS;
   /** @param {string} route @param {unknown} [body] @param {AbortSignal} [signal] */
-  const call = (route, body, signal) => withRetry(() => api(lease.server, route, lease.secret, body, signal && { signal }), { deadline: deadline(), ...(signal && { signal }) });
+  const call = async (route, body, signal) => {
+    // A finished call's last steer acknowledgement goes first: once the submit or release lands, the lease is gone and the beat gets 410.
+    if (route === ROUTES.submit || route === ROUTES.release) await beat.drain();
+    return await withRetry(() => api(lease.server, route, lease.secret, body, signal && { signal }), { deadline: deadline(), ...(signal && { signal }) });
+  };
   const lost = () => end("lost", `lost: ${lease.title}: the lease was withdrawn`);
   /** @param {string} what @param {unknown} e */
   const undelivered = (what, e) => (e instanceof Gone ? lost() : end("lost", `lost: ${lease.title}: ${what} did not reach the server: ${msg(e)}`));
@@ -3540,6 +3572,7 @@ async function runLease(cfg, id, opt = {}) {
       if (e instanceof ProxyBlocked && !blockedSaid) { blockedSaid = true; console.log(`${lease.title}: ${msg(e)}; retrying the reply`); }
       throw e;
     });
+    await beat.drain();
     try { s = await withRetry(submit, { deadline: deadline() + SUBMIT_OUTAGE_MS }); } catch (e) { return undelivered("the reply", e); }
     if (transcript) sendTranscript(lease, transcript);
     if (!s.accepted) return end("failed", `rejected: ${lease.title}: ${s.reason ?? "no reason given"}`);
@@ -3847,7 +3880,7 @@ function liveSender(lease) {
  * `mcpDown`) sets `unexpected` and stops the run.
  * A steerable bundle (`steer`, with an adapter that takes input while it runs) gets its prompt as the first user message and keeps
  * stdin open: each steer message of the heartbeats is written as a further user message, recorded in the transcript as a user line
- * with its sender, and acknowledged; stdin closes at the first result line, and messages after it are never acknowledged.
+ * with its sender, and acknowledged; stdin closes at the first result line, and messages after it are never acknowledged. With MCP servers the messages wait for the init line, so a start killed for a missing server takes none with it; a message the harness's stdin did not take is neither recorded nor acknowledged.
  * @param {{ cmd: string, args: string[], env: Record<string, string>, cwd?: string }} c @param {TaskBundle} b @param {Pick<ReturnType<typeof heartbeats>, "gone" | "running" | "progress" | "onSteer" | "ack"> | null} beat @param {AbortSignal | undefined} signal @param {Adapter} adapter @param {string} root @param {ReturnType<typeof liveSender> | null} [live] @param {number} [capMs]
  */
 export function harness(c, b, beat, signal, adapter, root, live = null, capMs = capOf(b) * 1000) {
@@ -3893,6 +3926,9 @@ export function harness(c, b, beat, signal, adapter, root, live = null, capMs = 
     let inputOpen = true;
     /** @type {() => void} */
     let detach = () => {};
+    // A steer message is written once the harness started (its init line), when a start that fails its MCP servers is killed and
+    // run again: a message written to that start would be acknowledged and then lost.
+    let attach = () => {};
     const closeInput = () => {
       detach();
       if (!inputOpen) return;
@@ -3932,6 +3968,7 @@ export function harness(c, b, beat, signal, adapter, root, live = null, capMs = 
         if (bad) { unexpected = bad; kill(); continue; }
         const down = adapter.mcpStart?.(l, b.mcpServers);
         if (down) { unexpected = down.problem; mcpDown = down.servers; kill(); }
+        else if (steering && adapter.steer?.started(l)) attach();
       }
     });
     p.stderr.on("data", (d) => { if (stderr.length < 16_000) stderr += d; });
@@ -3939,16 +3976,24 @@ export function harness(c, b, beat, signal, adapter, root, live = null, capMs = 
     if (steering && adapter.steer) {
       const input = adapter.steer;
       p.stdin.write(input.message(b.stdin));
-      if (beat) {
-        detach = beat.onSteer((m) => {
-          if (!inputOpen || settled) return;
-          p.stdin.write(input.message(m.text));
+      // One failed write means the pipe is dead: nothing after it is written or acknowledged (an acknowledgement covers the messages before it).
+      let broken = false;
+      /** @param {SteerMessage} m */
+      const give = (m) => {
+        if (broken || !inputOpen || settled || p.pid === undefined || p.exitCode !== null || p.stdin.destroyed || !p.stdin.writable) return false;
+        // Recorded and acknowledged only once the write went through, so the sender is never told of a message the agent did not get.
+        p.stdin.write(input.message(m.text), (err) => {
+          if (err) { broken = true; return; }
+          if (broken) return;
           const line = `{"at":"${new Date().toISOString()}","event":${JSON.stringify({ type: "user", message: { role: "user", content: m.text }, steer: { seq: m.seq, by: m.by } })}}`;
           if (b.transcriptAfter) record(line);
           live?.add(line);
-          beat.ack(m.seq);
+          beat?.ack(m.seq);
         });
-      }
+        return true;
+      };
+      const start = () => { if (beat && inputOpen) { attach = () => {}; detach = beat.onSteer(give); } };
+      if (b.mcpServers.length && adapter.mcpStart) attach = start; else start();
     } else {
       inputOpen = false;
       p.stdin.end(b.stdin);
@@ -5711,6 +5756,7 @@ const pickWhy = (has) => (has.has("list_model_calls") ? "only maintainers and op
 const N_COMMAND = "a maintainer or operator, with a credential that has Agent access and may send commands (`autocraft login <url> --answer`)";
 const N_WORKSPACE = "an operator, or a maintainer with write access to the repo, with the workspaces permission and a credential that has Agent access and may send commands; the server needs a kubernetes environment";
 const N_REPO = "an operator, or a maintainer with write access to the repo, with a credential that has Agent access and may send commands";
+const N_STEER = "an operator, or a maintainer with write access to every repo the call names (a call that names no repo: operators only), with a credential that has Agent access and may send commands";
 const N_MAINT = "a maintainer or operator, with a credential that has Agent access";
 const N_LOCAL = "a server in the user-local inference mode";
 /**
@@ -5728,7 +5774,7 @@ export const CLI_COMMANDS = [
   { path: ["calls"], tool: "list_model_calls", usage: "", summary: "model calls waiting for a Task Runner, and why each waits", why: () => LOCAL_WHY, needs: N_LOCAL },
   { path: ["calls", "pick"], tool: "pick_model_call", args: ["id"], usage: "<id>", summary: "reserve a call for your own Task Runners", why: pickWhy, needs: N_MAINT, example: `autocraft calls pick 123` },
   { path: ["calls", "unpick"], tool: "unpick_model_call", args: ["id"], usage: "<id>", summary: "end a pick", why: pickWhy, needs: N_MAINT },
-  { path: ["steer"], tool: "steer_model_call", args: ["id", "text"], usage: "<call> \"<text>\"", summary: "send a message to a model call while a Task Runner runs it: the runner writes it to the agent as a further user message; a call that is not running, or runs on a runner that cannot steer, reports it not delivered", why: repoWhy, needs: N_REPO, example: `autocraft steer 4711 "the PR has a new head; review that one"` },
+  { path: ["steer"], tool: "steer_model_call", args: ["id", "text"], usage: "<call> \"<text>\"", summary: "send a message to a model call while a Task Runner runs it: the runner writes it to the agent as a further user message; a call that is not running, or runs on a runner that cannot steer, reports it not delivered", why: repoWhy, needs: N_STEER, example: `autocraft steer 4711 "the PR has a new head; review that one"` },
   { path: ["calls", "mine"], tool: "my_work", usage: "", summary: "today's calls on your machine, and your Task Runners", why: () => "needs one of your Task Runners reporting in, while the server is in the user-local inference mode", needs: N_LOCAL },
   { path: ["settings"], tool: "my_settings", usage: "", summary: "your reserve, repos, interactive slots, manual only and Fix red main", why: () => "only maintainers and operators have settings", needs: N_MAINT },
   { path: ["settings", "set"], tool: "set_my_settings", usage: "[--reserve <5h> <weekly>] [--repos <a,b>|all] [--interactive-slots N] [--manual-only on|off] [--fix-red-main on|off] [--fix-red-main-repos <a,b>|all]", summary: "change them, as the Connect page does", why: () => "only maintainers and operators have settings", needs: N_MAINT, example: `autocraft settings set --manual-only off` },

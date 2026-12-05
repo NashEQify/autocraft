@@ -340,6 +340,8 @@ export type SteerMessage = { seq: number; text: string; by: string };
 export type HeartbeatReply = { ok: true; steer?: SteerMessage[] };
 /** The longest steer message text, in characters. */
 export const STEER_TEXT_MAX = 6000;
+/** The most steer messages of one lease that wait for an acknowledgement: a heartbeat reply repeats them all until then, so the server queues no more. */
+export const STEER_PENDING_MAX = 10;
 export const HEARTBEAT_S = 30;
 export const PREPARE_MAX_S = 15 * 60;
 

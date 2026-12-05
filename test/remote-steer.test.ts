@@ -9,7 +9,7 @@ import { addLogin } from "../src/access.ts";
 import { createToken } from "../src/dash/mcp/tokens.ts";
 import { HttpError } from "../src/dash/server/util.ts";
 import { bundleOf, claimCall, enqueueCall, expireLeases, leaseHeartbeat, parseClaim, steerable, submitCall, withdrawCall, type Caller } from "../src/remote/calls.ts";
-import { PROTOCOL_VERSION, type Claim, type TaskBundle } from "../src/remote/protocol.ts";
+import { PROTOCOL_VERSION, STEER_PENDING_MAX, type Claim, type TaskBundle } from "../src/remote/protocol.ts";
 import { steerByUser, steerCall, steerState } from "../src/remote/steer.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -92,6 +92,20 @@ test("a call that is not running, or whose lease cannot be steered, reports the 
   assert.equal(steerable({ steer: true, harness: "codex" }, bundleWith(STREAMED)), false, "Codex cannot steer");
   assert.equal(steerable({ harness: "claude" }, bundleWith(STREAMED)), false, "a claim that did not say it steers");
   assert.equal(steerable({ steer: true, harness: "claude" }, bundleWith(STREAMED)), true);
+});
+
+test("a lease the server already counts as lost takes no message, and a lease holds only a few unacknowledged ones", async () => {
+  const id = await queue();
+  const l = await lease();
+  await leaseHeartbeat(db, l.secret, { phase: "running" });
+  const silent = await steerCall(db, id, "anyone there?", "bob", Date.now() + 3 * 3600_000);
+  assert.ok("reason" in silent && /lease is lost/.test(silent.reason), "no heartbeat for the whole idle window: the next heartbeat gets 410, so the message is refused at once");
+  const results = [];
+  for (let i = 0; i < STEER_PENDING_MAX + 2; i++) results.push(await steerCall(db, id, `message ${i}`, "bob"));
+  assert.equal(results.filter((r) => "queued" in r).length, STEER_PENDING_MAX);
+  assert.ok(results.slice(STEER_PENDING_MAX).every((r) => "reason" in r && /already wait/.test(r.reason)));
+  assert.equal((await leaseHeartbeat(db, l.secret, { phase: "running" }))?.steer?.length, STEER_PENDING_MAX, "a reply repeats no more than the cap");
+  await end(l.secret);
 });
 
 test("a message pending when its lease ends is not delivered, and the call's next lease does not get it", async () => {

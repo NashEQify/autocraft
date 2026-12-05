@@ -9,7 +9,7 @@ import type { Db } from "../db/index.ts";
 import { addAudit } from "../data/control/index.ts";
 import { insertSteer, loadSteers, loadSteerTarget, type SteerRecord } from "../data/runners/index.ts";
 import { scrub } from "../runner/scrub.ts";
-import { STEER_TEXT_MAX } from "./protocol.ts";
+import { STEER_PENDING_MAX, STEER_TEXT_MAX } from "./protocol.ts";
 
 /** The longest sender name kept with a message. */
 export const STEER_BY_MAX = 100;
@@ -22,7 +22,7 @@ const plain = (s: string): string => s.replace(/[\u0000-\u0008\u000b\u000c\u000e
 /**
  * Queues `text` for the running call `callId`, sent by `by` (a login, or the part of AutoCraft that sends it). The text is scrubbed
  * of credentials and must hold 1 to STEER_TEXT_MAX characters (HttpError 400 otherwise). Not delivered: no such call, a call that is
- * not running on a Task Runner now (queued, or ended), or a lease that cannot be steered.
+ * not running on a Task Runner now (queued, or ended), a lease that is already lost, or a lease that cannot be steered.
  */
 export async function steerCall(db: Db, callId: number, text: string, by: string, nowMs: number = Date.now()): Promise<SteerResult> {
   const body = scrub(plain(text)).trim();
@@ -30,6 +30,8 @@ export async function steerCall(db: Db, callId: number, text: string, by: string
   if (body.length > STEER_TEXT_MAX) throw new HttpError(400, `the message is ${body.length} characters, over the ${STEER_TEXT_MAX} a steer message takes`);
   const sender = plain(by).replace(/\s+/g, " ").trim().slice(0, STEER_BY_MAX) || "autocraft";
   const r = await insertSteer(db, { callId, text: body, by: sender, now: nowMs });
+  if (r === "full") return { delivered: false, reason: `${STEER_PENDING_MAX} messages already wait for the Task Runner to take them; send this one after it has` };
+  if (r === "lost") return { delivered: false, reason: "the Task Runner running the call stopped answering: its lease is lost" };
   if (r === "unsteerable") return { delivered: false, reason: "the Task Runner running the call cannot steer it (a runner before protocol 6, a Codex harness, or a call without stream-json output)" };
   if ("state" in r) return { delivered: false, reason: r.state === null ? "no such model call" : r.state === "queued" ? "the call is not running: it waits for a Task Runner" : `the call is not running: it is ${r.state}` };
   return { queued: true, seq: r.seq };

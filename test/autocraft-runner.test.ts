@@ -611,6 +611,23 @@ test("a steerable run takes the prompt as its first user message and a steer mes
   assert.ok(steered >= 0 && steered < result, "the transcript shows the steer message, with its sender, before the result");
 });
 
+test("a steer message the harness's stdin did not take is neither acknowledged nor recorded, and stays with the heartbeats", async () => {
+  const b: H.TaskBundle = { callId: 1, promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 60, maxTurns: 10, stdin: "review the PR", system: null, mounts: [], mcpServers: [], keepSession: false, transcriptAfter: true, steer: true,
+    hints: { claude: { args: ["-p", "--model", "opus", "--output-format", "stream-json", "--verbose"] } } };
+  const acks: number[] = [], taken: boolean[] = [];
+  // The harness does not start: the message handed over right after the spawn finds no process to write to.
+  const beat = {
+    gone: new AbortController().signal, running() {}, progress() {},
+    onSteer(fn: (m: H.SteerMessage) => boolean) { taken.push(fn({ seq: 1, text: "too late", by: "bob" })); return () => {}; },
+    ack(seq: number) { acks.push(seq); },
+  };
+  const r = await helper.harness({ cmd: "/nonexistent/claude-for-steer-test", args: [], env: {} }, b, beat, undefined, helper.claudeAdapter, "", null, 30_000);
+  assert.notEqual(r.code, 0);
+  assert.deepEqual(taken, [false], "the listener did not take it, so the heartbeats keep it for the next start");
+  assert.deepEqual(acks, []);
+  assert.ok(![...r.events.head, ...r.events.tail].some((l) => l.includes("too late")), "the transcript does not show a message the agent never got");
+});
+
 test("a run that cannot be steered gets its prompt as plain stdin, and only a Claude claim says it steers", async () => {
   const b: H.TaskBundle = { callId: 1, promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 60, maxTurns: 10, stdin: "review the PR", system: null, mounts: [], mcpServers: [], keepSession: false, hints: {} };
   const r = await helper.harness({ cmd: process.execPath, args: [FAKE_CLAUDE, "-p"], env: { ...process.env } as Record<string, string> }, b, null, undefined, helper.claudeAdapter, "", null, 30_000);

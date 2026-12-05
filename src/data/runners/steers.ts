@@ -4,7 +4,8 @@ import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { ref } from "../../db/kx.ts";
 import type { ItemRef } from "../../../web/src/api/types.ts";
-import { callDomain, callRepos, callsWrite } from "./calls-shared.ts";
+import { STEER_PENDING_MAX } from "../../remote/protocol.ts";
+import { callDomain, callRepos, callsWrite, lostLeaseExpr } from "./calls-shared.ts";
 
 /** One steer message as a lease reads it. */
 export type SteerRow = { seq: number; text: string; by: string };
@@ -14,15 +15,19 @@ export type SteerRecord = SteerRow & { state: SteerState; createdAt: number; del
 
 /**
  * Queues a message for the call's live lease, with the next seq of the call, in one transaction under the call's domain. Not
- * queued: `{ state }` when the call is not leased (its state, or null for no such call), `unsteerable` when its lease cannot be steered.
+ * queued: `{ state }` when the call is not leased (its state, or null for no such call), `full` when STEER_PENDING_MAX messages of the lease wait for an acknowledgement, `lost` when its lease is already lost (the
+ * runner went silent, and the next heartbeat gets 410; the expiry has not run yet), `unsteerable` when its lease cannot be steered.
  */
-export async function insertSteer(db: Db, s: { callId: number; text: string; by: string; now: number }): Promise<{ seq: number } | { state: string | null } | "unsteerable"> {
+export async function insertSteer(db: Db, s: { callId: number; text: string; by: string; now: number }): Promise<{ seq: number } | { state: string | null } | "lost" | "full" | "unsteerable"> {
   const q = queryDb(db);
   return await callsWrite(db, [callDomain(s.callId)], async () => {
-    const c = await q.get(q.k.selectFrom("main.remote_calls").select(["state", "steer", "lease_secret_hash"]).where("id", "=", s.callId));
+    const c = await q.get(q.k.selectFrom("main.remote_calls").select(["state", "steer", "lease_secret_hash", (eb) => eb.case().when(lostLeaseExpr(db, eb, s.now)).then(1).else(0).end().as("lost")]).where("id", "=", s.callId));
     if (!c) return { state: null };
     if (c.state !== "leased" || c.lease_secret_hash === null) return { state: c.state };
+    if (Number(c.lost) === 1) return "lost";
     if (Number(c.steer) !== 1) return "unsteerable";
+    const waiting = await q.get(q.k.selectFrom("main.remote_steers").select((eb) => eb.fn.countAll<number>().as("n")).where("call_id", "=", s.callId).where("lease_secret_hash", "=", c.lease_secret_hash).where("delivered_at", "is", null));
+    if (Number(waiting?.n ?? 0) >= STEER_PENDING_MAX) return "full";
     const last = await q.get(q.k.selectFrom("main.remote_steers").select((eb) => eb.fn.max<number | null>("seq").as("seq")).where("call_id", "=", s.callId));
     const seq = Number(last?.seq ?? 0) + 1;
     await q.run(q.k.insertInto("main.remote_steers").values({ call_id: s.callId, seq, lease_secret_hash: c.lease_secret_hash, text: s.text, sent_by: s.by, created_at: s.now, delivered_at: null }));
@@ -39,10 +44,10 @@ export async function loadSteerTarget(db: Db, callId: number): Promise<{ state: 
   return { state: r.state, promptId: r.prompt_id, items, repos: callRepos({ repos: r.repos, refs: items, repo: r.repo }) };
 }
 
-/** The messages of the lease `hash` not yet acknowledged, oldest first. */
+/** The messages of the lease `hash` not yet acknowledged, oldest first, at most STEER_PENDING_MAX (insertSteer queues no more than that). */
 export async function loadPendingSteers(db: Db, callId: number, hash: string): Promise<SteerRow[]> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.remote_steers").select(["seq", "text", "sent_by"]).where("call_id", "=", callId).where("lease_secret_hash", "=", hash).where("delivered_at", "is", null).orderBy("seq"));
+  const rows = await q.all(q.k.selectFrom("main.remote_steers").select(["seq", "text", "sent_by"]).where("call_id", "=", callId).where("lease_secret_hash", "=", hash).where("delivered_at", "is", null).orderBy("seq").limit(STEER_PENDING_MAX));
   return rows.map((r) => ({ seq: Number(r.seq), text: r.text, by: r.sent_by }));
 }
 

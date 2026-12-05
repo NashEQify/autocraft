@@ -144,7 +144,7 @@ const MODEL_PICK_INSTRUCTIONS = ` pick_model_call reserves a call for your user'
 // ---- arguments ------------------------------------------------------------
 
 class BadArgs extends Error {}
-type Kind = "reserve" | "count" | "number" | "repos" | "repo" | "id" | "text" | "steer" | "body" | "rev" | "limit" | "cursor" | "item" | "items" | "flag" | "parts";
+type Kind = "reserve" | "count" | "call" | "number" | "repos" | "repo" | "id" | "text" | "steer" | "body" | "rev" | "limit" | "cursor" | "item" | "items" | "flag" | "parts";
 const REPO = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 
 function args(raw: unknown, spec: Record<string, Kind>, required: string[] = []): Record<string, string | number | boolean> {
@@ -160,6 +160,12 @@ function args(raw: unknown, spec: Record<string, Kind>, required: string[] = [])
     if (t === "repos") {
       if (!Array.isArray(v) || v.length > 500 || !v.every((x) => typeof x === "string" && x.length <= 200)) throw new BadArgs(`"${k}" must be a list of repo names`);
       out[k] = v as unknown as string;
+      continue;
+    }
+    // A call id only grows (AUTOINCREMENT), so it has no cap of its own below the largest safe integer.
+    if (t === "call") {
+      if (!Number.isSafeInteger(v) || (v as number) < 1) throw new BadArgs(`"${k}" must be a whole number from 1`);
+      out[k] = v as number;
       continue;
     }
     if (t === "limit" || t === "reserve" || t === "count") {
@@ -467,7 +473,7 @@ export const REPO_CONTROL_TOOLS = [
   },
   {
     name: "steer_model_call",
-    description: `Sends a message to a model call while a Task Runner runs it: the runner writes it to the agent as a further user message, which the agent takes in at its next step, and the call's transcript shows it with your user as the sender. The runner picks it up with its next heartbeat (within ${HEARTBEAT_S} seconds). Only a call running on a Task Runner that can steer (Claude Code, a runner of protocol 6 or later) takes one; for any other, and for a call that is not running, the reply says it was not delivered and why. Operators, and maintainers with write access to every repository of the call.`,
+    description: `Sends a message to a model call while a Task Runner runs it: the runner writes it to the agent as a further user message, which the agent takes in at its next step, and the call's transcript shows it with your user as the sender. The runner picks it up with its next heartbeat (within ${HEARTBEAT_S} seconds) and writes it only while the agent still takes input; the reply says it was queued, not that the agent took it, and a message that arrives after the agent gave its answer is never written. Only a call running on a Task Runner that can steer (Claude Code, a runner of protocol 6 or later) takes one; for any other, and for a call that is not running, the reply says it was not delivered and why. Operators, and maintainers with write access to every repository of the call.`,
     inputSchema: {
       type: "object", additionalProperties: false, required: ["id", "text"],
       properties: { id: { type: "integer", minimum: 1, description: "The model call id, as list_model_calls showed it while the call waited." }, text: { type: "string", description: `The message, at most ${STEER_TEXT_MAX} characters.` } },
@@ -1786,9 +1792,9 @@ async function cancelJob(env: McpEnv, raw: unknown): Promise<ToolResult> {
 /** steer_model_call: a message for a running call (src/remote/steer.ts), with cancel_job's permission and an audit row. */
 async function steerModelCall(env: McpEnv, raw: unknown): Promise<ToolResult> {
   requireCommands(env);
-  const a = args(raw, { id: "count", text: "steer" }, ["id", "text"]);
+  const a = args(raw, { id: "call", text: "steer" }, ["id", "text"]);
   const r = await steerByUser(env.db, await env.user(true), a.id as number, a.text as string, "mcp");
-  return { text: "seq" in r ? `Queued as message ${r.seq} for model call ${a.id as number}: its Task Runner takes it with its next heartbeat and writes it to the agent.` : `Not delivered to model call ${a.id as number}: ${r.reason}.` };
+  return { text: "seq" in r ? `Queued as message ${r.seq} for model call ${a.id as number}. Its Task Runner takes it with its next heartbeat (within ${HEARTBEAT_S} seconds) and writes it to the agent only while the agent still takes input: a message that arrives after the agent gave its answer is never written, and reads not delivered once the call ends.` : `Not delivered to model call ${a.id as number}: ${r.reason}.` };
 }
 
 /** list_tasks: GET /api/tasks. */
