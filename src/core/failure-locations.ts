@@ -1,6 +1,8 @@
 // The places a CI failure log names: compiler errors (`error...` followed by `--> file:line`) and Rust panics
-// (`panicked at file:line`). Read by the batch trace, the CI fix and Fix red main. The log is untrusted: only paths that
-// look like plain repo paths are kept, and a test name only when it is a Rust path.
+// (`panicked at file:line`), and the failing tests of test summaries (cargo, nextest, node:test). Read by the batch trace, the CI
+// fix, Fix red main and No new failures. The log is untrusted: only paths that look like plain repo paths are kept, a test name
+// only when it is a Rust path, and a node:test one (`<file>: <name>`) only when it is short and free of control characters; a
+// file only scripts/test.ts's `failures by file` list names (killed at its timeout) is keyed by its path.
 
 export type Location = { file: string; line: number; what: "error" | "panic" };
 /** A location with the test whose thread panicked there (`thread '<test>' panicked at`), when the log names one. */
@@ -102,14 +104,62 @@ export function failedTargets(text: string): string[] {
 /** Whether a log reports a test binary that did not exit normally. */
 export const crashed = (text: string): boolean => text.replace(ANSI, "").split(/\r?\n/).some((l) => CRASH.test(l));
 
+/** Whether a failing test's name is a Rust path (`a::tests::b`), as cargo, nextest and panics name tests. */
+export const isRustTest = (name: string): boolean => TEST_NAME.test(name);
+
+// node:test's closing section (`✖ failing tests:`): each failure as `test at <file>:<line>:<col>`, then `✖ <name> (<n>ms)` within two
+// lines. Its stack lines (`at TestContext.<anonymous> (file:///…:73:10)`) move between runs and are never read.
+const NODE_FAILING = /^\s*✖ failing tests:\s*$/;
+const NODE_AT = /^\s*test at (\S+?):\d+:\d+\s*$/;
+const NODE_NAME = /^\s*✖ (.+?)(?: \([\d.]+m?s\))?\s*$/;
+// scripts/test.ts's `failures by file (N files):` list: `<count>  <file>[  -- <first error or why it was killed>]` per file.
+const FILE_FAILURES = /^\s*failures by file \(\d+ files?\):\s*$/;
+const FILE_LINE = /^\s*\d+\s+(\S+?)(?:\s+--\s.*)?\s*$/;
+/** The longest node:test name kept: keys are shown in item text. */
+const NODE_NAME_MAX = 200;
+// Control characters (C0, DEL and C1): a name with one is dropped.
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+
 /**
- * The failing test names of a log's test summaries: cargo's `failures:` list right before `test result: FAILED`, and nextest's failed-test
- * lines. Null when the log has neither. The log is untrusted: only names that are Rust paths are kept.
+ * node:test's failing tests in the section after the last `✖ failing tests:` line, as `<file>: <name>` (the line and column left out,
+ * since they move with edits), and each file the `failures by file` list names that has no test there (a file killed at its timeout)
+ * as its bare path. Null when the log has neither section.
+ */
+function nodeTests(lines: readonly string[]): string[] | null {
+  const lastIndex = (re: RegExp): number => lines.findLastIndex((l) => re.test(l));
+  const out = new Set<string>();
+  const files = new Set<string>();
+  const section = lastIndex(NODE_FAILING);
+  for (let i = section + 1; section >= 0 && i < lines.length; i++) {
+    const at = NODE_AT.exec(lines[i]!);
+    if (!at) continue;
+    const j = [i + 1, i + 2].find((k) => /^\s*✖ /.test(lines[k] ?? ""));
+    const name = j === undefined ? undefined : NODE_NAME.exec(lines[j]!)?.[1]?.trim();
+    const file = repoPath(at[1]!);
+    if (!file || !name || name.length > NODE_NAME_MAX || CONTROL.test(name)) continue;
+    files.add(file);
+    out.add(`${file}: ${name}`);
+  }
+  const list = lastIndex(FILE_FAILURES);
+  for (let i = list + 1; list >= 0 && i < lines.length && lines[i]!.trim(); i++) {
+    const m = FILE_LINE.exec(lines[i]!);
+    const file = m ? repoPath(m[1]!) : null;
+    if (file && !files.has(file)) out.add(file);
+  }
+  return section >= 0 || list >= 0 ? [...out] : null;
+}
+
+/**
+ * The failing tests of a log's test summaries: cargo's `failures:` list right before `test result: FAILED` and nextest's failed-test
+ * lines (Rust paths), and node:test's failing-tests section (`<file>: <name>`) with the files only scripts/test.ts's `failures by file`
+ * list names (by path). Null when the log has none of them. The log is untrusted: cargo and nextest names are kept only when they are
+ * Rust paths, node:test names only when short and free of control characters, and files only when they are plain repo paths.
  */
 export function summaryTests(text: string): string[] | null {
   const lines = text.replace(ANSI, "").split(/\r?\n/);
-  const out = new Set<string>();
-  let found = false;
+  const node = nodeTests(lines);
+  const out = new Set<string>(node ?? []);
+  let found = node !== null;
   for (let i = 0; i < lines.length; i++) {
     const n = NEXTEST.exec(lines[i]!);
     if (n) { found = true; if (TEST_NAME.test(n[1]!)) out.add(n[1]!); continue; }
