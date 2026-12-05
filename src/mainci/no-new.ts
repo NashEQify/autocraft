@@ -472,6 +472,12 @@ export async function mainFailingAt(db: Db, repo: string, sha: string, now: numb
   return [...set].map((id) => ({ id: bare(id) }));
 }
 
+/** Whether default-branch head `sha`'s failing set is read (mainFailingAt counts a set unread past its bound as empty). */
+export async function mainFailingKnown(db: Db, repo: string, sha: string, now: number = Date.now()): Promise<boolean> {
+  const set = await setAt(db, repo, sha, now);
+  return set !== "unknown" && set !== "late";
+}
+
 /** The failing tests and locations of a car tip (or PR head) as already read and stored, or `unread` when no read is stored. */
 export async function headFailingAt(db: Db, repo: string, sha: string): Promise<FailingTest[] | "unread"> {
   const keys = await knownHeadRead(db, repo, sha);

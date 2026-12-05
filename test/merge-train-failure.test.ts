@@ -264,7 +264,7 @@ test("a red car whose log names no PR goes to the triage at once and pauses the 
     assert.match((await loadCars(fixed.db, [fixed.above.id])).get(fixed.above.id)?.summary ?? "", new RegExp(PAUSED_NOTE));
     await fixed.end("pushed", { verdict: "fix", culprits: [], why: "the scorecard was stale", ran: "make docs: passed" });
     const after = await handleFailures(fixed.w.ctx, await loadTrain(fixed.db, REPO), new Map([[fixed.red.id, failed()], [fixed.above.id, failed()]]), fixed.o);
-    assert.ok(after.cars.some((c) => c.parentId === fixed.red.id) && after.cars.some((c) => c.parentId === fixed.above.id), "the car and the car above are rebuilt with the fix");
+    assert.ok(after.train.cars.some((c) => c.parentId === fixed.red.id) && after.train.cars.some((c) => c.parentId === fixed.above.id), "the car and the car above are rebuilt with the fix");
     assert.ok(!fixed.w.events.some((e) => e.kind === "ejected") && !fixed.w.started.length && !fixed.asked.length, "nobody is ejected, nothing split, no culprit call");
 
     const blamed = await triageWorld(dbs, "b");
@@ -339,5 +339,86 @@ test("a rerun of a car whose runs still go cancels them first and reruns only in
     assert.equal(w.reran.length, 1, "the next pass reruns them");
   } finally {
     await db.close();
+  }
+});
+
+/** A red car of one (#2) on a car of #1, under a car of #3; the car below has a reading, so the red car's failure is read. */
+async function aloneWorld(db: Db, failing: FailingTest[], log: string | null) {
+  const [below, red, above] = await openBurst(db, [
+    { repo: REPO, base: "main1", tip: "tipA", below: null, root: "main1", members: [member(1)], state: "open" },
+    { repo: REPO, base: "tipA", tip: "tipB", below: null, root: "main1", members: [member(2)], state: "open" },
+    { repo: REPO, base: "tipB", tip: "tipC", below: null, root: "main1", members: [member(3)], state: "open" },
+  ], AT, "test");
+  loadOwners(() => ({ rows: [{ name: REPO, owner: "acme" }], home: null }));
+  const w = worldOf(db, [waiting(1), waiting(2), waiting(3)]);
+  // The car above fails the same way, which is nothing new against the car below it.
+  w.failing.set("tipB", failing);
+  // #2 adds the test file the panic names; blame is not available, so the trace goes by the file only it changed.
+  w.ctx.git = { ...w.ctx.git, git: async (args: string[]) => (args[0] === "diff" && args.includes("--name-only") && args.some((a) => a.endsWith("head2"))
+    ? { code: 0, stdout: "crates/paint/src/dissolve_tests.rs\n", stderr: "" } : { code: 1, stdout: "", stderr: "" }) } as unknown as BatchGit;
+  const asked: number[] = [];
+  const culprit = { ask: async () => { asked.push(1); return 1; }, read: async () => ({ state: "waiting" as const }) };
+  const readLog = async (_c: PassCtx, c: Car) => (log === null ? null : { head: c.tip, checks: [{ name: "gate / test 4/4", conclusion: "failure", runId: 7, steps: [{ job: "test", step: "test", tail: log }] }] });
+  const green: CarCiReading = { state: "green", runs: [], first: null, at: LATER, ended: true };
+  const out = await handleFailures(w.ctx, await loadTrain(db, REPO), new Map([[below!.id, green], [red!.id, failed()], [above!.id, failed()]]),
+    { culprit, readLog, start: startInto(w), rebuild: REBUILD, newFailuresOf: async (_c, _t, c) => w.failing.get(c.tip) ?? [] });
+  return { below: below!, red: red!, w, asked, out };
+}
+
+test("a red car of one whose failure traces to its PR ejects it at once, with no triage, model read or rerun", async () => {
+  const db = await migrated();
+  try {
+    const failing = [{ id: "cmd::dissolve_tests::keeps_blending", check: "gate / test 4/4" }];
+    const t = await aloneWorld(db, failing, "thread 'cmd::dissolve_tests::keeps_blending' (5771) panicked at crates/paint/src/dissolve_tests.rs:112:5:\n");
+    const ejected = t.w.events.find((e) => e.kind === "ejected");
+    assert.ok(ejected && ejected.item.number === 2 && ejected.source === "trace", "the car's one PR is ejected by the trace");
+    assert.ok(!t.w.events.some((e) => e.kind === "needs-car-fix") && !t.asked.length && !t.w.reran.length, "no triage, model read or rerun holds the train");
+    assert.ok(t.out.train.cars.some((c) => c.id === t.below.id), "the car below runs on");
+    assert.ok(t.out.train.cars.some((c) => c.members.some((m) => m.number === 3) && c.parentId === t.red.id), "the car above is rebuilt without it at once");
+  } finally {
+    await db.close();
+  }
+});
+
+test("a red car of one whose failure names no place (a job that timed out) reruns its failed jobs before its PR is ejected", async () => {
+  const db = await migrated();
+  try {
+    const t = await aloneWorld(db, [{ id: "check:gate / test 4/4", check: "gate / test 4/4" }], null);
+    assert.equal(t.w.reran.length, 1, "the failed jobs are rerun once");
+    assert.ok(!t.w.events.some((e) => e.kind === "ejected" || e.kind === "needs-car-fix") && !t.asked.length, "nobody is ejected and no model is asked");
+  } finally {
+    await db.close();
+  }
+});
+
+test("after an ejection the cars above are packed with the waiting PRs as fresh PRs, not rebuilt one car for one", async () => {
+  const db = await migrated();
+  try {
+    const [red] = await openBurst(db, [
+      { repo: REPO, base: "main1", tip: "tipA", below: null, root: "main1", members: [member(1), member(2)], state: "open" },
+      { repo: REPO, base: "tipA", tip: "tipB", below: null, root: "main1", members: [member(3)], state: "open" },
+      { repo: REPO, base: "tipB", tip: "tipC", below: null, root: "main1", members: [member(4)], state: "open" },
+    ], AT, "test");
+    // #5 was approved while the cars ran and waits in no car.
+    const w = worldOf(db, [waiting(1), waiting(2), waiting(3), waiting(4), waiting(5)]);
+    const facts = noFacts({ culprits: [{ number: 2, head: "head2", car: red!.id, source: "trace", reason: "the panic at src/a.rs:3 is in its commit" }] });
+    const after = await applyVerdict(w.ctx, await loadTrain(db, REPO), red!, failed(), facts, decideFailure(red!, failed(), facts, PARAMS), { start: startInto(w), rebuild: REBUILD });
+    assert.equal(after.cars.length, 1, "three cars of few PRs become one car");
+    assert.deepEqual(after.cars[0]!.members.map((m) => m.number).sort(), [1, 3, 4, 5]);
+    const ejection = (await loadEjections(db, REPO))[0]!;
+    assert.equal(after.cars[0]!.parentId, ejection.car, "the packed car settles the ejection it came from");
+  } finally {
+    await db.close();
+  }
+});
+
+test("a red car waiting for its triage is known red, so nothing is stacked on it", async () => {
+  const dbs: Db[] = [];
+  try {
+    const t = await triageWorld(dbs, "r");
+    const out = await handleFailures(t.w.ctx, await loadTrain(t.db, REPO), new Map([[t.red.id, failed()], [t.above.id, failed()]]), t.o);
+    assert.equal(out.red?.id, t.red.id);
+  } finally {
+    for (const db of dbs) await db.close();
   }
 });
