@@ -19,11 +19,13 @@ export async function ask(db: Db, item: ItemKey, a: Ask, at: string): Promise<Qu
 }
 
 /**
- * Whether an ask is the open question over again: the same kind, words and cause (its head, task and trigger). Asking it would
- * withdraw the open question only to open its copy, so the reducer keeps the open one.
+ * Whether an ask is the open question over again: the same kind, words, cause (its head, task and trigger) and what each answer
+ * runs, compared as the questions table stores them. Asking it would withdraw the open question only to open its copy, so the
+ * reducer keeps the open one.
  */
 export function sameQuestion(q: Question, a: Ask): boolean {
-  return q.kind === a.kind && q.text === a.text && isDeepStrictEqual(q.cause, JSON.parse(JSON.stringify(a.cause)));
+  const stored = JSON.parse(JSON.stringify({ cause: a.cause, recommendation: a.recommendation, options: a.options ?? [] })) as Pick<Question, "cause" | "recommendation" | "options">;
+  return q.kind === a.kind && q.text === a.text && isDeepStrictEqual({ cause: q.cause, recommendation: q.recommendation, options: q.options }, stored);
 }
 
 /** Records an answer; a second answer to an answered question is refused (null). */
