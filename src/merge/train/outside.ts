@@ -11,6 +11,7 @@ import { queueAuthors } from "./authors.ts";
 import { buildCar, fixesOf, REPIN_BELOW } from "./build.ts";
 import { orderLayers } from "./order.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
+import { aloneOf } from "./risk.ts";
 import { carFixLookup, resolutionEvents, resolutionLookup } from "./resolve.ts";
 import type { Car, CarMember, MainMark, NewCar, PassCtx, Train } from "./types.ts";
 
@@ -185,10 +186,15 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     // waits in the queue for the next one.
     for (const x of built.later) await ctx.emit({ kind: "left-car", item: { repo, number: x.number }, car: l.parent.id, reason: x.why });
     if (!built.merged.length) continue;
+    // A risky PR packed alone names why; a one-for-one rebuild of a car of one keeps its parent's reason.
+    const same = !o.pack && built.merged.length === 1 && l.parent.members.length === 1 && l.parent.members[0]!.number === built.merged[0]!.number;
+    // (the parent's reason stands only when the PR is not in the queue to ask: one in the queue and no longer risky has none)
+    const inQueue = same && ctx.queue.some((x) => x.item.number === built.merged[0]!.number && x.head === built.merged[0]!.head);
+    const alone = aloneOf(ctx.queue, built.merged) ?? (same && !inQueue ? l.parent.alone : null);
     cars.push({
       repo, base: tip, tip: built.tip, below: below?.id ?? null, root, parentId: l.parent.id, state: "checking", ...(o.silent ? { silentRebuilt: true } : {}), ...l.carry,
       ...(built.held ? { summary: built.held } : {}),
-      members: built.merged.map((m) => ({ number: m.number, head: m.head, resolved: m.resolved })), carFixes: fixesOf(built.merged),
+      members: built.merged.map((m) => ({ number: m.number, head: m.head, resolved: m.resolved })), carFixes: fixesOf(built.merged), alone,
     });
     tip = built.tip;
     if (built.held) {
