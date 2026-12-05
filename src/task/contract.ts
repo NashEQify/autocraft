@@ -487,7 +487,7 @@ export type TaskRun = {
   /** Turns that reported no cost (a turn its helper stopped); absent when every turn reported one. */
   costUnreported?: number;
   transcript: string | null;
-  /** The default-branch head an update run merged on its first execution, which its later executions merge again; absent until then. */
+  /** The default-branch head an update run pinned for its executions, which they merge again: set before the merge, replaced by the branch's tip when the branch no longer holds it; absent until the run's first execution. */
   mergedDefault?: string;
 };
 

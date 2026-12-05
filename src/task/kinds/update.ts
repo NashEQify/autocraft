@@ -15,6 +15,7 @@ import { pipelineAccount } from "../../github/pipeline-account.ts";
 import { isFork } from "../../github/pushable.ts";
 import { FORK_WORKFLOWS_REASON } from "../../github/push-error.ts";
 import { ownerOf } from "../../owners.ts";
+import { ParkedError } from "../../runner/park.ts";
 import { deniedPush, type GateInput, type GateRecord, type KindModule, type RunEnd, type SessionReport, type Task, type TaskResult, type TaskRun } from "../contract.ts";
 import { gate, gateDeps, type GateDeps } from "../gate.ts";
 import { failedOf, followUpsOf, questionOf, unreadQuestionEnd } from "./report.ts";
@@ -25,7 +26,7 @@ import { TAKEOVER_BEHIND_COMMITS } from "../takeover-text.ts";
 export type MergeSide = { git: Git; head: string; defaultBranch: string; defaultHead: string };
 /**
  * Fetches the two sides of the merge for a task: the PR at the task's head and the default branch as GitHub has it now, or the
- * commit `pin` when given and it can still be fetched (`defaultHeadOf`).
+ * commit `pin` when given and the branch still holds it (`defaultHeadOf`).
  */
 export type MergeSource = (db: Db, task: Task, pin?: string) => Promise<MergeSide>;
 /** The harness merge of the default branch into the head: nothing to merge, a clean tree, or a tree with conflict markers. */
@@ -117,10 +118,16 @@ function forkRefusal(g: Parameters<typeof deniedPush>[0], b: BranchOf): { why: R
 
 const short = (sha: string): string => sha.slice(0, 8);
 
-/** The default-branch head to merge: the pinned commit while it can be fetched, else the branch's tip as GitHub has it now. */
-export async function defaultHeadOf(g: Pick<Git, "fetchCommit" | "fetchBase">, org: string, repo: string, branch: string, pin?: string): Promise<string> {
-  if (pin && await g.fetchCommit(org, repo, pin)) return pin;
-  return await g.fetchBase(org, repo, branch);
+/**
+ * The default-branch head to merge: the pinned commit while the branch's tip, as GitHub has it now, still holds it, else the tip.
+ * A pin a force-push took off the branch gives way to the tip, so a commit removed from the branch is never merged. The branch's
+ * fetch brings every commit the tip holds, so a pin it holds needs no fetch of its own; a failed fetch of the branch throws
+ * (it is no sign that the pin is gone).
+ */
+export async function defaultHeadOf(g: Pick<Git, "fetchBase" | "git">, org: string, repo: string, branch: string, pin?: string): Promise<string> {
+  const tip = await g.fetchBase(org, repo, branch);
+  if (pin && (await g.git(["merge-base", "--is-ancestor", pin, tip])).code === 0) return pin;
+  return tip;
 }
 
 export const mergeSource: MergeSource = async (db, task, pin) => {
@@ -238,7 +245,7 @@ async function behindBy(side: MergeSide): Promise<number> {
  *
  * An open run merges the same default-branch head on every execution: the first one records it on the run (TaskRun.mergedDefault)
  * and later ones fetch that commit again, so a run woken from a park makes the same merge and the gate finds the build task it
- * parked on. A recorded head that can no longer be fetched gives way to the branch's tip, which is recorded instead.
+ * parked on. A recorded head the branch no longer holds (a force-push took it off) gives way to the branch's tip, which is recorded instead.
  */
 export async function runUpdate(db: Db, task: Task, run: TaskRun, deps: MergeDeps = {}): Promise<RunEnd> {
   try {
@@ -256,6 +263,8 @@ export async function runUpdate(db: Db, task: Task, run: TaskRun, deps: MergeDep
     if (m.state === "conflict") return failed(`${side.defaultBranch} at ${short(side.defaultHead)} does not merge cleanly: conflicts in ${m.files.join(", ")}`);
     return await pushCleanMerge(db, task, run, side, m.tree, deps);
   } catch (e) {
+    // A park at the gate's build wait does not end the run: the job parks, and the run goes on from here when woken.
+    if (e instanceof ParkedError) throw e;
     return harnessError(e);
   }
 }

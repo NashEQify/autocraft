@@ -693,7 +693,7 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["remote_calls", "steer", "INTEGER NOT NULL DEFAULT 0"],
   // The workspace pool size the launcher last derived from cluster capacity (src/build/workspace-launch.ts); NULL: workspaceSlots.
   ["build_envs", "reported_workspace_slots", "INTEGER"],
-  // The default-branch head an update run merged on its first execution, which later executions of the open run merge again (src/task/kinds/update.ts).
+  // The default-branch head an update run pinned, which later executions of the open run merge again while the branch holds it (src/task/kinds/update.ts).
   ["task_runs", "merged_default", "TEXT"],
 ];
 
