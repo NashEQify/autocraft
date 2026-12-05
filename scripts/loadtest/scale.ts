@@ -426,17 +426,26 @@ async function main(): Promise<number> {
 
   // ---- the load: a review on every PR, asked by one maintainer at once ------------------------------------------------------
   const { request } = await import("../../src/commands/request.ts");
-  // Commands need the GitHub App identity (the act rule); the processes read and write through the fake gh only under the box
-  // identity, which needs no installation token. The identity is the app's while the reviews are asked, and the box's after.
-  await saveSettings(db, [{ key: "github_identity", value: "app" }], "loadtest");
+  const { canActMany, permKey, PERM_READ_TTL } = await import("../../src/data/access/index.ts");
+  // The instance stays on the box identity for the whole run: the processes read and write through the fake gh only under it,
+  // as it needs no installation token. Commands need the GitHub App identity (the act rule), so only the requests' act check
+  // counts the identity as the app's: login, role and cached write permission are checked as the request store does, and only
+  // the box-identity refusal is skipped.
+  const store = {
+    refusal: async (d: typeof db, login: string, repo: string, at: string) => {
+      const v = (await canActMany(d, [{ login, repo }], { identity: "app", mode: "cached", maxAgeMs: PERM_READ_TTL, now: Date.parse(at) })).get(permKey(login, repo));
+      if (v?.ok) return null;
+      const why = v ? v.why : "no-login";
+      return { code: why === "no-login" ? "not-signed-in" as const : "no-write-access" as const, line: `act rule refused ${login} on ${repo}: ${why}`, ...(why === "no-write" && { noWrite: true }) };
+    },
+  };
   const loadAt = Date.now();
   let refused = 0;
   await Promise.all(items.map(async (it, i) => {
     await sleep(i * 5);
-    const r = await request(db, { actor: { login: MAINT, githubId: 9_000_000 }, on: it, items: [], text: "review", via: "dashboard", at: now() } as never).catch((e: Error) => ({ kind: "refused", line: e.message }));
+    const r = await request(db, { actor: { login: MAINT, githubId: 9_000_000 }, on: it, items: [], text: "review", via: "dashboard", at: now() } as never, { store }).catch((e: Error) => ({ kind: "refused", line: e.message }));
     if ((r as { kind: string }).kind === "refused") { refused++; if (refused <= 3) note(`review on ${it.repo}#${it.number} refused: ${JSON.stringify(r).slice(0, 300)}`); }
   }));
-  await saveSettings(db, [{ key: "github_identity", value: "box" }], "loadtest");
   note(`asked ${items.length - refused} reviews (${refused} refused) in ${Math.round((Date.now() - loadAt) / 1000)} s`);
 
   // ---- faults ----------------------------------------------------------------------------------------------------------------
