@@ -139,9 +139,10 @@ function peopleLine(p: View["people"]): string | null {
  * the commands line goes out with the next edit.
  */
 export function statusText(v: View, o: { slug: string | null; base: string | null }): StatusText {
-  // The state as its headline (view.ts): without the runner, counts in parentheses or what ends the wait, which live on the item
-  // page, so the comment is not edited at every check that settles. A state whose headline is only its label prints the label once.
-  const out: string[] = [v.headline === `${v.label}.` ? `**${v.label}.**` : `**${v.label}.** ${v.headline}`];
+  // The state's public form (View.public): no runner, login, slot, quota or infrastructure detail, no counts and not what ends the
+  // wait, which live on the item page, so the comment is not edited at every check that settles. A state whose public form is
+  // only its label prints the label once.
+  const out: string[] = [v.public === `${v.label}.` ? `**${v.label}.**` : `**${v.label}.** ${v.public}`];
   const people = peopleLine(v.people);
   if (people) out.push(people);
   if (v.queue) out.push(queueLine(v.queue));
