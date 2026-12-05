@@ -1,5 +1,5 @@
 // The job host: runs claimed jobs and supervises them until they end. Each job runs in a worker process of its pool beside
-// other jobs (src/runner/pool.ts) or in a process of its own (`autocraft runner exec <id>`, its own process group), with
+// other jobs (src/runner/pool.ts) or in a process of its own (`autocraft-server runner exec <id>`, its own process group), with
 // output to a per-job log file. The host renews the jobs' leases, stops a job past its deadline, without progress or whose
 // cancel was requested, copies the jobs' logs and records each end (endJob). Claiming a job is the caller's (src/runner/runner.ts).
 import { copyLogs, type JobLogCopy } from "./job-log.ts";
@@ -210,15 +210,19 @@ export class JobHost {
     return this.pool?.reading();
   }
 
+  /** The deadline of a job of the step, in minutes: `items` its items, `limits` the settings it follows. Read before the job is claimed. */
+  deadline(stepName: string, items: number | undefined, limits: DeadlineLimits): number {
+    return this.maxMin(stepName, items, limits);
+  }
+
   /**
    * The process of a job this process claimed (claimJob, with `logPath` and the claim number `epoch`); null when the pool has no
-   * worker for it. `logCopy` copies its log from `logPath`; `limits`: the settings the job's deadlines follow, as the tick read
-   * them; `pooled`: it runs in the worker pool.
+   * worker for it. `logCopy` copies its log from `logPath`; `deadlineMin`: its deadline (see `deadline`); `limits`: the settings
+   * the job's deadlines follow, as the tick read them; `pooled`: it runs in the worker pool.
    */
-  async start(q: Pick<QueuedJob, "id" | "limit">, stepName: string, epoch: number, logPath: string, logCopy: JobLogCopy, limits: DeadlineLimits, pooled: boolean): Promise<{ pid: number | null } | null> {
+  async start(q: Pick<QueuedJob, "id">, stepName: string, epoch: number, logPath: string, logCopy: JobLogCopy, deadlineMin: number, limits: DeadlineLimits, pooled: boolean): Promise<{ pid: number | null } | null> {
     const id = q.id;
     const pool = pooled ? this.workerPool() : null;
-    const deadlineMin = this.maxMin(stepName, q.limit ?? undefined, limits);
     this.holdTimer ??= setInterval(() => void this.renewHolds(), JOB_HOLD_MS / 3).unref();
     let ended = (_e: PoolEnd): void => {};
     const exited = new Promise<void>((resolve) => {

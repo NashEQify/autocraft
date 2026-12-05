@@ -820,13 +820,14 @@ export class Runner {
     const id = q.id, stepName = step.name;
     const pool = pooled ? this.host.workerPool() : null;
     if (pool && pool.room() <= 0) return null;
+    const deadlineMin = this.host.deadline(stepName, q.limit ?? undefined, limits);
     const logPath = this.host.logPath(id);
     const logCopy = JobLogCopy.open(id, logPath, cursor);
     const mutexSteps = step.exclusive ? [...steps.values()].filter((x) => x.exclusive === step.exclusive).map((x) => x.name) : [];
     // One guarded statement: a command-line run cannot take the step in between.
     const epoch = await claimJob(this.db, { id, holder: this.holder, step: stepName, repo: q.repo, number: numberOfParams(q.params), task: taskOfParams(q.params), lane: laneOf(q.params), cap: cap === Infinity ? null : cap, mutexSteps, logPath });
     if (epoch === null) return null;
-    return await this.host.start(q, stepName, epoch, logPath, logCopy, limits, pooled);
+    return await this.host.start(q, stepName, epoch, logPath, logCopy, deadlineMin, limits, pooled);
   }
 
   /**

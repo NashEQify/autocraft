@@ -230,7 +230,7 @@ export class WorkerPool {
     }
   }
 
-  /** Fencing: kills every worker's process group at once, writing nothing (Runner.abandon). */
+  /** Fencing: kills every worker's process group at once, writing nothing (JobHost.abandon, src/runner/job-host.ts). */
   abandon(): void {
     this.#closing = true;
     for (const w of this.#workers.values()) killGroup(w.child.pid, "SIGKILL");
