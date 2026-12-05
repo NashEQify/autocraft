@@ -414,6 +414,23 @@ test("a car that waits for its model triage keeps the triaged PR the CI fix task
   await w.db.close();
 });
 
+test("a PR that left a car below a car waiting for its triage does not close the triage car", async () => {
+  const w = await world();
+  const { waiting, heads } = await twoCars(w);
+  const before = await loadTrain(w.db, REPO);
+  await updateCars(w.db, REPO, [{ id: before.cars[1]!.id, at: T0, set: { fixAt: T0, summary: `${CAR_FIX_NOTE}; it waits for its triage in task #9` } }]);
+  await hold(w.db, 1);
+  const { ci, calls } = fakeCi();
+  const events: MergeEvent[] = [];
+  const ctx = { ...ctxOf(w, waiting.filter((x) => x.item.number !== 1), heads, ci, events), params: { layer: 4, runs: 4 } as PassCtx["params"] };
+  const train = await loadTrain(w.db, REPO);
+  const after = await leftQueue(ctx, train, { build: buildOf(w) as never, who: { name: "t", email: "t@example.com" } });
+  assert.deepEqual(after, train, "no car is closed while the triage waits");
+  assert.deepEqual(calls, []);
+  assert.deepEqual(events, []);
+  await w.db.close();
+});
+
 test("a landing refuses a car with a held member, held after the pass read its queue", async () => {
   const w = await world();
   const { m0, cars, waiting, heads } = await twoCars(w);
