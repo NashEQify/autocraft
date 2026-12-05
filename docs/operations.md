@@ -634,7 +634,7 @@ It reads the same variables as the CLI (`AUTOCRAFT_DB` and the rest), plus:
 | `AUTOCRAFT_LISTEN_VIA` | On Postgres each job process listens through the runner: the runner's one listening connection (`autocraft-listen`) serves the `LISTEN`s of all its job processes over each child's IPC channel, so a job process holds its pool connection and no listening connection. After the runner's listening connection opens again, the job processes get the same resync as after their own reconnect; a job process whose runner is gone opens a listening connection of its own. `self` in the runner's environment gives every job process its own listening connection again. Command-line runs, dashboards and the periodic process always listen on their own connection. |
 | `AUTOCRAFT_RUNNER_POLL_MS` | Poll interval. Default 2000. |
 | `AUTOCRAFT_RUNNER_WORKERS` | Worker processes of the pool. Default one per CPU but one, from 2 to 8, counting the container's CPU limit (cgroup `cpu.max`) where it is lower than the host's CPUs; 2 on SQLite. On Postgres never more than `AUTOCRAFT_DB_CONNECTIONS_RUNNER` holds. |
-| `AUTOCRAFT_DB_CONNECTIONS_RUNNER` | Postgres connections the pool's workers may hold in all, 10 per worker (a pool of 8 and 2 lock connections). Default 56: what a server of 200 connections leaves beside six replicas of the other processes at about 24 each. Fewer workers start when it holds fewer than the CPU count gives, at least 1. |
+| `AUTOCRAFT_DB_CONNECTIONS_RUNNER` | Postgres connections the pool's workers may hold in all, 10 per worker (a pool of 8 and 2 lock connections). Default 56: what a server of 200 connections leaves beside six replicas of the other processes at about 24 each. Job worker replicas (see [Job worker](#job-worker)) hold 11 each and are not part of this budget: count them on top of it. Fewer workers start when it holds fewer than the CPU count gives, at least 1. |
 | `AUTOCRAFT_RUNNER_WORKER_JOBS` | Jobs one worker runs at once. Default 24. |
 | `AUTOCRAFT_RUNNER_WORKER_MB` | A worker whose resident memory is above this takes no new job. Default 3072. |
 | `AUTOCRAFT_LOCK_DIR` | Directory of the lock file, shared with `sync`. Default `~/.cache/autocraft-logs`. |
@@ -665,7 +665,7 @@ Jobs of the steps the setting `runner_pool_steps` names run side by side in a fe
 - A worker that sends no beat for 60 seconds, because a job blocks its event loop, is restarted the same way. A worker that reports an ended job's work still running after 30 seconds takes no new job and is replaced once its jobs have ended.
 - A worker logs each stall of its event loop over 1 second with the ids and steps of the jobs it runs, so a step that blocks the loop shows in `worker-<n>.log`; it does not stop anything.
 - A worker takes no new job while its memory is above `AUTOCRAFT_RUNNER_WORKER_MB` or its event-loop delay (p99 over 2 seconds) is above 500 ms. The `runner` health check and `pipeline status` show the workers, their memory and delay with the job capacity.
-- Database connections on Postgres: each worker has a pool of 8 (role `worker`, `autocraft-worker`) and up to 2 more for `Db.exclusive` locks, and listens through the runner. The workers stay within `AUTOCRAFT_DB_CONNECTIONS_RUNNER` (default 56, so 5 workers and 50 connections), whatever the number of jobs.
+- Database connections on Postgres: each worker has a pool of 8 (role `worker`, `autocraft-worker`) and up to 2 more for `Db.exclusive` locks, and listens through the runner. The pool's workers stay within `AUTOCRAFT_DB_CONNECTIONS_RUNNER` (default 56, so 5 workers and 50 connections), whatever the number of jobs. The job workers below are outside it: their connections grow with their replicas, not with their jobs.
 - A worker gets 8 jobs before the next worker starts, so a few jobs share one worker's memory; past that the jobs spread over the workers, at most `AUTOCRAFT_RUNNER_WORKER_JOBS` each.
 - Each worker logs what its jobs print outside their own logs to `worker-<n>.log` in the job log directory.
 
@@ -687,6 +687,27 @@ The tool calls a model session makes in its workspace (shell, read, edit and the
 - `job` is the rollback: no host takes a new lease from then on, leases held go on until they are idle, and a job serves nothing of a workspace a host still holds. A switch to `pool` while a job serves a workspace can fail the tool calls running there at that moment, as a restart does; from then on the job claims nothing a host holds.
 - **Rollback.** Before deploying a version whose runner serves tool calls itself while no worker runs, run `autocraft-server runner park off`, `runner unpark` and `runner tool-host job`, in that order (`tool-host job` refuses while parking is on; see [Parked jobs](#parked-jobs)), and deploy only then. With `pool` and parking left on, such a runner hosts every workspace on its own event loop, which can block it for seconds and lose its lease.
 - A worker given SIGTERM (a deploy, the pool's stop) gives up the serve leases of its workspaces where nothing runs before it exits (waiting at most 5 seconds for the database), so other workers take them at once. A workspace with a call running keeps its lease, and another worker takes it over, re-attaching its shell commands, once the worker has exited.
+
+### Job worker
+
+`autocraft-server jobworker serve` runs a process that claims queued jobs and runs them itself, so the runner can keep only its singletons. `autocraft-server jobworker status` prints the setting `job_host` and each worker's row (version, saved-state version, age of its last beat, jobs against its room, memory, event-loop delay, draining). A worker beats into the `job_workers` table every 2 seconds and removes its row when it stops; a row whose beat is 10 minutes old is removed by another worker.
+
+The setting `job_host` (`runner`, the default, or `workers`; no CLI switch, set it in the settings table) decides whether the workers claim: under `runner` they claim nothing. Until the dispatch of issue 686 lands, the runner also keeps claiming every queued job under `workers`, and nothing sends the `jobs_ready` notification, so a worker finds jobs by its poll. A worker also does the parts any process may do: it wakes parked jobs that are due and takes back running jobs whose lease ran out (as a crash resume).
+
+A worker runs its jobs in its own process; a step flagged `isolate` gets a process of its own. It takes no new job while the pipeline drains, while its event-loop delay or memory is over its limit (as a pool worker, see [Worker pool](#worker-pool)), or after one of its jobs left work running past its end (it then exits once its jobs have ended, for its Deployment to start a new one). It also serves the workspace tool calls of leased model calls while `workspace_tool_host` is `pool`.
+
+| Variable | Meaning |
+|---|---|
+| `AUTOCRAFT_JOB_WORKER_JOBS` | Jobs one job worker runs at once. A whole number of at least 1, default 24; the worker refuses to start with anything else. |
+| `AUTOCRAFT_JOB_WORKER_POLL_MS` | Time between passes when no notification comes. A whole number of at least 1, default 2000. |
+| `AUTOCRAFT_HEALTH_LISTEN` | `host:port` of a listener with `/healthz`, `/readyz` (ready while the database answers and the worker does not drain) and `/metrics`. Unset: no listener. `/metrics` needs no authentication and each request counts the queued jobs. |
+| `AUTOCRAFT_STOP_TIMEOUT` | Seconds the worker may take to stop. Default 25; the worker is killed after it. |
+
+`/metrics` has two gauges: `autocraft_job_runs_waiting`, the number of jobs in state queued (all of them, also those no job worker takes: automatic jobs while the pipeline is off, unknown steps, and jobs the runner claims), and `autocraft_job_runs_active`, the jobs this worker runs.
+
+On SIGTERM or SIGINT the worker marks its row draining and claims nothing more, stops its jobs (a wait that can park parks, the others are queued to resume; neither counts as a crash or a failure), gives up its leases, removes its row and exits, within `AUTOCRAFT_STOP_TIMEOUT`. Set the orchestrator's grace period above that value. If the database is gone, the leases run out and another worker takes the jobs back.
+
+Database connections on Postgres: each replica uses the role `jobworker` with a pool of 8, its one listening connection and up to 2 more for `Db.exclusive` locks, 11 in all, whatever the number of jobs. Size `max_connections` for the replicas on top of the other processes and the pool's budget.
 
 ### Item core
 
@@ -995,8 +1016,8 @@ Every path is set by an environment variable. When a variable is unset, the code
 | `AUTOCRAFT_CLAUDE_BIN` | `claude` on `PATH` | `/usr/local/bin/claude` | unset (`<root>/.local/bin` is on `PATH`) |
 | `AUTOCRAFT_LISTEN` (dashboard) | `127.0.0.1:8993` | `0.0.0.0:3005` | `127.0.0.1:3005` |
 | `AUTOCRAFT_WORKER_LISTEN` (worker API) | `127.0.0.1:8981` | `0.0.0.0:8981` | `127.0.0.1:8981` |
-| `AUTOCRAFT_HEALTH_LISTEN` (runner probes only) | none | none | none |
-| `AUTOCRAFT_STOP_TIMEOUT` (seconds the runner may take to stop) | `25` | unset | unset |
+| `AUTOCRAFT_HEALTH_LISTEN` (runner and job worker probes only) | none | none | none |
+| `AUTOCRAFT_STOP_TIMEOUT` (seconds the runner or a job worker may take to stop) | `25` | unset | unset |
 | `AUTOCRAFT_RUNNER_REPLICAS` (copies of the runner and periodic; see [Two replicas](#two-replicas)) | `1` | unset | unset |
 | `HOME` | the user's home | `/data/home` | the app user's home |
 
@@ -1008,7 +1029,7 @@ The dashboard, the runner, sync and backup write to stdout and stderr. The runne
 
 ### Health endpoints
 
-`GET /healthz` answers 200 `ok` while the process is up. `GET /readyz` answers 200 while the database answers a query and 503 otherwise. A runner that waits as a standby (see [Two replicas](#two-replicas)) answers `/healthz` with 200 `ok: standby` and `/readyz` with 503 `not ready: standby`. In Kubernetes with two replicas every runner pod is ready on `/healthz` and the worker API's EndpointSlice names the leader alone (Two replicas). Neither needs authentication and neither returns data. They are served by the dashboard (before sign-in), by the runner's worker API listener (before the worker key check) and, when `AUTOCRAFT_HEALTH_LISTEN` is set, by a listener of the runner that serves only these two paths.
+`GET /healthz` answers 200 `ok` while the process is up. `GET /readyz` answers 200 while the database answers a query and 503 otherwise. A runner that waits as a standby (see [Two replicas](#two-replicas)) answers `/healthz` with 200 `ok: standby` and `/readyz` with 503 `not ready: standby`. In Kubernetes with two replicas every runner pod is ready on `/healthz` and the worker API's EndpointSlice names the leader alone (Two replicas). Neither needs authentication and neither returns data. They are served by the dashboard (before sign-in), by the runner's worker API listener (before the worker key check) and, when `AUTOCRAFT_HEALTH_LISTEN` is set, by a listener of the runner that serves only these two paths. The job worker's listener (see [Job worker](#job-worker)) also serves `/metrics`, which carries the queued-job count and needs no authentication.
 
 ### Health checks
 

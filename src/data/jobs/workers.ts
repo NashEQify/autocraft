@@ -1,5 +1,6 @@
 // The job workers (`job_workers`, src/jobworker/main.ts): each registers and beats into its own row, and removes it at its stop;
-// the worker's status command, its metrics and the runner read them.
+// today only the status command (`jobworker status`, src/jobworker/index.ts) reads them. The worker's metrics count the queued runs
+// in the jobs table, and the runner does not read this table.
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";

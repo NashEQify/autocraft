@@ -32,7 +32,7 @@ import { JobHost } from "../runner/job-host.ts";
 import { JobLogCopy, logsDir } from "../runner/job-log.ts";
 import { watchJobStalls } from "../runner/job-run.ts";
 import { routeConsoleToJobs } from "../runner/job-scope.ts";
-import { reclaimExpired } from "../runner/lifecycle.ts";
+import { endJob, reclaimExpired } from "../runner/lifecycle.ts";
 import { wakeDueJobs } from "../runner/park.ts";
 import { workerMaxMb } from "../runner/pool.ts";
 import { SAVED_STATE_VERSION } from "../runner/saved-state.ts";
@@ -41,8 +41,19 @@ import { BEAT_MS, HOST_CLOSE_MS, WORKER_LAG_MAX_MS } from "../runner/worker-main
 
 /** How often a worker passes when no `jobs_ready` notification wakes it (on SQLite, always). */
 export const POLL_MS = 2000;
-/** Jobs a worker runs at once (AUTOCRAFT_JOB_WORKER_JOBS, default 24). */
-export const jobWorkerRoom = (): number => Number(envVar("JOB_WORKER_JOBS")) || 24;
+/** The whole number of at least 1 in AUTOCRAFT_<name>; `fallback` when it is unset or empty. Anything else is an error (never a fraction, zero or a negative). */
+function wholeEnv(name: string, fallback: number): number {
+  const raw = envVar(name)?.trim();
+  if (!raw) return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1) throw new Error(`AUTOCRAFT_${name} must be a whole number of at least 1, not "${raw}"`);
+  return n;
+}
+
+/** Jobs a worker runs at once (AUTOCRAFT_JOB_WORKER_JOBS, a whole number of at least 1, default 24). */
+export const jobWorkerRoom = (): number => wholeEnv("JOB_WORKER_JOBS", 24);
+/** Time between passes (AUTOCRAFT_JOB_WORKER_POLL_MS, a whole number of at least 1, default POLL_MS). */
+export const jobWorkerPollMs = (): number => wholeEnv("JOB_WORKER_POLL_MS", POLL_MS);
 
 export type JobWorkerOptions = {
   db: Db;
@@ -83,6 +94,12 @@ export class JobWorker {
   private toolHost: WorkspaceHost | null = null;
   private readonly hostStop = new AbortController();
   private wake: (() => void) | null = null;
+  /** A `jobs_ready` notification or a stuck job came while a pass ran: the next wait ends at once. */
+  private woken = false;
+  /** Beats started and not yet finished: stop() waits for them, so none writes the row back after it removed it. */
+  private readonly beating = new Set<Promise<void>>();
+  /** stop() removed (or is about to remove) the row: no beat writes it. */
+  private rowGone = false;
   private stopped: Promise<void> | null = null;
 
   constructor(o: JobWorkerOptions) {
@@ -107,7 +124,20 @@ export class JobWorker {
   private onStuck(id: number): void {
     if (!this.stuck) this.log(`job ${id}: its work still runs after its end; claiming nothing more, exiting once the other jobs have ended`);
     this.stuck = true;
-    this.wake?.();
+    this.notify();
+  }
+
+  /** Ends the wait between passes; during a pass, the next wait ends at once. */
+  private notify(): void {
+    if (this.wake) this.wake();
+    else this.woken = true;
+  }
+
+  /** A beat whose failure is logged, tracked until it ends (see `beating`). */
+  private beatLogged(): Promise<void> {
+    const p: Promise<void> = this.beat().catch((e: unknown) => this.log(`beat: ${(e as Error).message}`)).finally(() => this.beating.delete(p));
+    this.beating.add(p);
+    return p;
   }
 
   /** Whether it claims new jobs now: not stopping, no stuck job, its event-loop delay and memory under their limits. */
@@ -117,6 +147,7 @@ export class JobWorker {
 
   /** Reads its event-loop delay (p99 since the last beat) and memory, and writes its row. */
   async beat(): Promise<void> {
+    if (this.rowGone) return;
     this.lagMs = Math.round(this.lag.percentile(99) / 1e6);
     this.lag.reset();
     this.rssMb = Math.round(process.memoryUsage().rss / 2 ** 20);
@@ -131,8 +162,11 @@ export class JobWorker {
     try { await fn(); } catch (e) { this.log(`${name}: ${(e as Error)?.message ?? String(e)}`); }
   }
 
-  /** One pass (see the module comment). Returns the ids of the jobs it claimed. */
-  async pass(): Promise<number[]> {
+  /**
+   * One pass (see the module comment). Returns the ids of the jobs it claimed. Once `signal` aborts it claims and starts nothing
+   * more; a job claimed but not started (the abort, or a failure to start) is given back, as after a stop.
+   */
+  async pass(signal?: AbortSignal): Promise<number[]> {
     const { db, host } = this;
     await this.part("ends", () => host.recordEnds());
     await this.part("running", async () => {
@@ -145,7 +179,7 @@ export class JobWorker {
     const cfg = await freshConfig(db, [SETTINGS.jobHost.name, SETTINGS.pipelineEnabled.name, SETTINGS.stepParallel.name, SETTINGS.sessionCapMinutes.name]);
     this.jobHost = cfg.jobHost;
     // While the pipeline drains nothing new starts; automatic jobs wait while it is off (as the runner's start pass).
-    if (cfg.jobHost !== "workers" || cfg.pipelineDraining || !this.mayClaim()) return [];
+    if (cfg.jobHost !== "workers" || cfg.pipelineDraining || !this.mayClaim() || signal?.aborted) return [];
     const free = this.room - host.running.size;
     if (free <= 0) return [];
     const steps = await loadSteps();
@@ -159,16 +193,31 @@ export class JobWorker {
       },
     });
     if (!claimed.length) return [];
-    const cursors = await loadLogCursors(db, claimed.filter((c) => c.resumes > 0).map((c) => c.id));
-    const limits: DeadlineLimits = { sessionCapMinutes: cfg.sessionCapMinutes };
-    for (const c of claimed) {
-      const step = steps.get(c.step)!;
-      const logPath = host.logPath(c.id);
-      const started = await host.start(c, step.name, c.epoch, logPath, JobLogCopy.open(c.id, logPath, cursors.get(c.id)), host.deadline(step.name, c.limit ?? undefined, limits), limits, step.isolate ? "spawn" : "inproc");
-      // A process of its own: one that takes over on this machine stops what it left by its pid.
-      if (started?.pid) await setPids(db, [{ id: c.id, pid: started.pid }]).catch((e: unknown) => this.log(`job ${c.id}: pid not stored: ${(e as Error).message}`));
+    // Every claimed job runs, or is given back at once: one left running in the row but not in `host.running` is never renewed.
+    let next = 0;
+    try {
+      const cursors = await loadLogCursors(db, claimed.filter((c) => c.resumes > 0).map((c) => c.id));
+      const limits: DeadlineLimits = { sessionCapMinutes: cfg.sessionCapMinutes };
+      for (; next < claimed.length && !signal?.aborted; next++) {
+        const c = claimed[next]!;
+        const step = steps.get(c.step)!;
+        const logPath = host.logPath(c.id);
+        const started = await host.start(c, step.name, c.epoch, logPath, JobLogCopy.open(c.id, logPath, cursors.get(c.id)), host.deadline(step.name, c.limit ?? undefined, limits), limits, step.isolate ? "spawn" : "inproc");
+        // A process of its own: one that takes over on this machine stops what it left by its pid.
+        if (started?.pid) await setPids(db, [{ id: c.id, pid: started.pid }]).catch((e: unknown) => this.log(`job ${c.id}: pid not stored: ${(e as Error).message}`));
+      }
+    } catch (e) {
+      this.log(`pass: jobs not started: ${(e as Error)?.message ?? String(e)}`);
     }
-    return claimed.map((c) => c.id);
+    // The job that failed to start has no entry in host.running either; the ones after it were never tried.
+    await this.giveBack(claimed.slice(next).filter((c) => !host.mine(c.id)));
+    return claimed.slice(0, next).map((c) => c.id);
+  }
+
+  /** Queues claimed jobs that did not start to resume (as a stop does, not as a crash) and gives up their leases. */
+  private async giveBack(jobs: readonly { id: number; epoch: number }[]): Promise<void> {
+    await Promise.all(jobs.map((c) => endJob(this.db, c.id, 143, null, null, true, { holder: this.holder, epoch: c.epoch })
+      .catch((e: unknown) => this.log(`job ${c.id}: not given back, its lease runs out: ${(e as Error).message}`))));
   }
 
   /** Passes on each `jobs_ready` notification and every `pollMs` until `signal` aborts or a stuck job's worker has no job left, then stops. */
@@ -181,17 +230,21 @@ export class JobWorker {
       accepting: async () => !this.hostStop.signal.aborted && !this.draining && !this.stuck && this.lagMs < WORKER_LAG_MAX_MS && this.jobHost === "workers" && (await toolHostMode(db)) === "pool",
       log: this.log,
     });
-    const ready = db.listen(JOBS_READY_CHANNEL, () => this.wake?.());
-    await this.beat().catch((e: unknown) => this.log(`beat: ${(e as Error).message}`));
-    const beats = setInterval(() => void this.beat().catch((e: unknown) => this.log(`beat: ${(e as Error).message}`)), BEAT_MS);
+    const ready = db.listen(JOBS_READY_CHANNEL, () => this.notify());
+    await this.beatLogged();
+    const beats = setInterval(() => void this.beatLogged(), BEAT_MS);
     try {
       while (!signal.aborted && !(this.stuck && !this.host.running.size)) {
+        // A notification that comes during the pass is kept for the wait that follows.
+        this.woken = false;
         try {
-          await this.pass();
+          await this.pass(signal);
         } catch (e) {
           this.log(`pass: ${(e as Error)?.stack ?? String(e)}`);
         }
         await new Promise<void>((resolve) => {
+          // An abort or a notification that came during the pass has no listener to fire: the wait does not start.
+          if (signal.aborted || this.woken) return resolve();
           const done = (): void => { clearTimeout(t); signal.removeEventListener("abort", done); this.wake = null; resolve(); };
           const t = setTimeout(done, this.pollMs);
           this.wake = done;
@@ -212,15 +265,19 @@ export class JobWorker {
   stop(): Promise<void> {
     this.stopped ??= (async () => {
       this.draining = true;
-      await this.beat().catch((e: unknown) => this.log(`beat: ${(e as Error).message}`));
+      await this.beatLogged();
       this.hostStop.abort();
       let timer: NodeJS.Timeout | undefined;
       // The database may be gone: the leases then run out, and another worker takes them over.
       const closed = Promise.race([this.toolHost?.close().catch(() => undefined), new Promise<void>((r) => { timer = setTimeout(r, HOST_CLOSE_MS); })]);
-      await this.host.stop();
+      // A failure here (the database read of its cancels) must not skip the rest: the jobs' leases then run out.
+      await this.host.stop().catch((e: unknown) => this.log(`jobs not stopped: ${(e as Error)?.message ?? String(e)}; their leases run out and another worker takes them back`));
       await closed;
       clearTimeout(timer);
       this.lag.disable();
+      // A beat the interval started before it was cleared lands first, and none writes after the row is removed.
+      this.rowGone = true;
+      await Promise.all([...this.beating]);
       await removeJobWorker(this.db, this.holder).catch((e: unknown) => this.log(`row not removed: ${(e as Error).message}`));
       if (this.host.unrecorded.size) this.log(`${this.host.unrecorded.size} job ends not recorded; their leases run out and another worker takes them back`);
     })();
@@ -231,7 +288,7 @@ export class JobWorker {
   async metrics(): Promise<string> {
     const waiting = await countQueuedRuns(this.db);
     return [
-      "# HELP autocraft_job_runs_waiting Job runs queued and not claimed by any worker yet.",
+      "# HELP autocraft_job_runs_waiting Job runs in state queued: all of them, including those no job worker takes (automatic jobs while the pipeline is off, unknown steps) and those the runner claims.",
       "# TYPE autocraft_job_runs_waiting gauge",
       `autocraft_job_runs_waiting ${waiting}`,
       "# HELP autocraft_job_runs_active Job runs this worker runs now.",
@@ -256,11 +313,20 @@ export class JobWorker {
  * AUTOCRAFT_HEALTH_LISTEN when it is set (ready while the database answers and it does not drain). Exits 1 after a stuck job.
  */
 export async function jobWorkerMain(): Promise<number> {
+  let room: number;
+  let pollMs: number;
+  try {
+    room = jobWorkerRoom();
+    pollMs = jobWorkerPollMs();
+  } catch (e) {
+    console.error(`jobworker: ${(e as Error).message}`);
+    return 1;
+  }
   setDbRole("jobworker");
   // Each in-process job's output goes to its own log.
   routeConsoleToJobs();
   const db = await openDb();
-  const worker = new JobWorker({ db, dbTarget: dbTarget(), logs: logsDir(), pollMs: Number(envVar("JOB_WORKER_POLL_MS")) || POLL_MS });
+  const worker = new JobWorker({ db, dbTarget: dbTarget(), logs: logsDir(), room, pollMs });
   const stopStalls = watchJobStalls(() => [...worker.host.running.keys()].map(String));
   const ac = new AbortController();
   process.once("SIGTERM", () => ac.abort());

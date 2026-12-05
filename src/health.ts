@@ -1,4 +1,5 @@
-// Liveness and readiness probes for the dashboard and the runner. No auth and no data in the answer.
+// Liveness and readiness probes for the dashboard and the runner. No auth and no data in the probe answers. The listener can also
+// serve extra routes (the job worker's /metrics): those are unauthenticated too and may carry counts, so expose the port with that in mind.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { parseListen } from "./dash/server/config.ts";
 import { pingDb } from "./data/control/index.ts";
