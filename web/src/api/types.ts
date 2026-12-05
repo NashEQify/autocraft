@@ -89,12 +89,15 @@ export interface Progress {
   mainCi: MainCiSummary;
 }
 
-/** CI on a repo's default branch: red = a gate check failed; optional = only optional checks failed; none = no checks. */
-export type MainCiState = "green" | "red" | "optional" | "running" | "none";
+/**
+ * CI on a repo's default branch: red = a gate check failed; optional = only optional checks failed; superseded = the run ended
+ * untested because a newer commit became the tip; none = no checks.
+ */
+export type MainCiState = "green" | "red" | "optional" | "running" | "superseded" | "none";
 export type MainCiSummary = Record<MainCiState, number>;
 export interface MainCiRepo {
   repo: RepoName;
-  /** What the branch counts as: red also while the newest head's checks run after a red head. */
+  /** What the branch counts as: red also while the newest head's checks run, or its run was superseded, after a red head. */
   state: MainCiState;
   /** The newest head's own state. */
   headState: MainCiState;
@@ -113,7 +116,7 @@ export interface MainCiRepo {
   /** What AutoCraft is doing about the red head ("rerunning failed jobs", "asked an operator", "needs a fix", ...); null when nothing. */
   autocraft: string | null;
 }
-/** GET /api/main-ci: red first, then optional, running, none, green; each group by name. */
+/** GET /api/main-ci: red first, then optional, running, superseded, none, green; each group by name. */
 export interface MainCi {
   summary: MainCiSummary;
   repos: MainCiRepo[];
@@ -894,7 +897,7 @@ export type AgentRunTranscript = {
 export type TranscriptEntry = {
   at: string | null;         // arrival of the event on the Task Runner
   kind: "system" | "user" | "text" | "thinking" | "tool" | "result" | "final" | "event";
-  name?: string;             // tool: the tool's name
+  name?: string;             // tool: the tool's name; user: the sender of a message steered into the running call
   text: string;              // capped; `truncated` counts the characters left out
   truncated?: number;
   isError?: boolean;

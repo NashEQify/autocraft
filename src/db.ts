@@ -496,6 +496,8 @@ const BASE_INDEXES = [
   // The workspace tool hosts look for queued tool calls, and for running ones under another holder's lease (src/build/workspace-host.ts).
   "CREATE INDEX IF NOT EXISTS main.workspace_calls_queued ON workspace_calls(workspace_id) WHERE state = 'queued'",
   "CREATE INDEX IF NOT EXISTS main.workspace_calls_running ON workspace_calls(workspace_id) WHERE state = 'running'",
+  // The health check's count of the last hour's failed tool calls that hit a start deadline (src/data/build/workspace-calls.ts countStartDeadlines).
+  "CREATE INDEX IF NOT EXISTS main.workspace_calls_failed ON workspace_calls(finished_at) WHERE state = 'failed'",
   // Covers the claims' read of the queued remote calls (src/remote/calls.ts queuedCalls) and the room count, so neither walks the overflow pages of each row's bundle.
   // remote_calls_queued, the same index without the pick columns, stays while the previous release may still read it
   // (INDEXED BY) during a rollout: the deploy migrates the database before the old processes restart. The next release drops it.
@@ -687,6 +689,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // The scheduler's score of a queued call's and a requested workspace's task (src/sched/pass.ts); NULL: no task.
   ["remote_calls", "sched_score", "REAL"],
   ["workspaces", "sched_score", "REAL"],
+  // whether the latest lease could be steered (Claim.steer of a protocol 6 claude claim, on a call with stream-json output; lease ends leave it as it was, so read it only while state is leased): its heartbeats carry steer messages (remote_steers).
+  ["remote_calls", "steer", "INTEGER NOT NULL DEFAULT 0"],
 ];
 
 const STATE_INDEXES = [

@@ -104,7 +104,7 @@ const CHECKPOINT_FILE = "/work/.ws/checkpoint.diff";
 const RESUME_FILE = "/work/.ws/resume.diff";
 /** Reads of a layout-2 workspace's CI gate before it fails, and the wait between them. */
 export const PREPARE_TRIES = 3;
-const PREPARE_RETRY_MS = 30_000;
+export const PREPARE_RETRY_MS = 30_000;
 /** A pod pinned to a warm node that the scheduler cannot place there for this long starts again on another warm node, or cold on any node. */
 export const WARM_PLACE_MS = 3 * 60_000;
 /**
@@ -135,24 +135,29 @@ rc=$(cat /work/.ws/${name}.rc)
 mv /work/.ws/${name}.tmp /work/.ws/${name}.diff`;
 const CHECKPOINT_SH = diffScript("checkpoint");
 
-/** What is in flight between passes. */
+/**
+ * What is in flight between passes. One state is shared by every environment's pass: each per-workspace entry swept at the end
+ * of a pass carries the environment it belongs to, so a pass drops only its own environment's entries (sweepOwn), also when the
+ * pass fails; the entries of an environment that gets no pass (deleted, or a warm writer) are dropped by workspacePass (sweepUnpassed).
+ */
 export class WorkspaceState {
   busy = new Map<number, Promise<void>>();
-  unknownSince = new Map<number, number>();
-  /** When each workspace's last checkpoint was tried, so a failing one is retried on the same schedule, not every pass. */
-  checkpointTried = new Map<number, number>();
+  /** Since when each workspace's pod has been in phase Unknown, and its environment. */
+  unknownSince = new Map<number, { since: number; env: string }>();
+  /** When each workspace's last checkpoint was tried, so a failing one is retried on the same schedule, not every pass; and its environment. */
+  checkpointTried = new Map<number, { at: number; env: string }>();
   backoff = new Map<string, number>();
   counts = new Map<string, string>();
-  /** Failed reads of each requested workspace's CI gate: how many, and when the next may start. */
-  prepareTries = new Map<number, { tries: number; next: number }>();
+  /** Failed reads of each requested workspace's CI gate: how many, when the next may start, and its environment. */
+  prepareTries = new Map<number, { tries: number; next: number; env: string }>();
   /** Seeds of each seeding workspace that failed in a way that passes (seedPasses): how many, when the next may start, and its environment. */
   seedTries = new Map<number, { tries: number; next: number; env: string }>();
   /** The idle ready workspaces being parked for a requested one that waits for their slot. */
   yielding = new Set<number>();
-  /** Per workspace, the pod resize the kubelet reported it cannot apply now that the log already has. */
-  resizeNoted = new Map<number, string>();
-  /** Per workspace, the last failure of lowering its CPU request that the log has. */
-  lowerFailed = new Map<number, string>();
+  /** Per workspace, the pod resize the kubelet reported it cannot apply now that the log already has, and its environment. */
+  resizeNoted = new Map<number, { pending: string; env: string }>();
+  /** Per workspace, the last failure of lowering its CPU request that the log has, and its environment. */
+  lowerFailed = new Map<number, { why: string; env: string }>();
   /** Why the nodes could not be read for the warm choice, logged when it changes. */
   nodesError: string | null = null;
   /**
@@ -170,8 +175,8 @@ export class WorkspaceState {
 
 /**
  * Fails the calls still marked running past their deadline (their time limit plus CALL_GRACE_MS): the process that ran them
- * died (a runner or dashboard pod replaced mid-call), so nothing will settle them. Rows without a deadline are the
- * session relay's own, taken over when its job resumes. Returns the rows failed.
+ * died (a runner or dashboard pod replaced mid-call), so nothing will settle them. A claimed tool call's deadline is its
+ * claim's until its exec starts (WAIT_LIMIT and CALL_GRACE_MS); rows without a deadline are left alone. Returns the rows failed.
  */
 export async function sweepStuckCalls(db: Db, now: number): Promise<number> {
   return await failStuckCalls(db, new Date(now).toISOString());
@@ -213,15 +218,25 @@ export async function workspacePass(d: LauncherDeps, state: WorkspaceState): Pro
   const envs = (await loadEnvPass(d.db, "workspace")).envs;
   const session = sessionEnvs(envs);
   const sessionEnv = session.length === 1 ? session[0]!.id : null;
+  const passed = new Set<string>();
   for (const env of envs) {
     const s = envSettings(env);
     if (s.warmWriter) continue;
+    passed.add(env.id);
+    const c: Ctx = { d, state, api, env, s, now: d.now ?? Date.now, pass: { rows: [], calls: new Map(), bound: new Map(), queuedSince: new Map() }, release: new Map(), waitPark: null, promises: env.id === sessionEnv, unusable: null };
     try {
-      await envPass({ d, state, api, env, s, now: d.now ?? Date.now, pass: { rows: [], calls: new Map(), bound: new Map(), queuedSince: new Map() }, release: new Map(), waitPark: null, promises: env.id === sessionEnv, unusable: null });
+      await envPass(c);
     } catch (e) {
       d.log(`workspace launcher: ${env.id}: ${(e as Error).stack ?? e}`);
+      // The pass stopped before its own sweep: run it, or this environment's entries stay while only its pass drops them.
+      try {
+        sweepOwn(c, await liveRows(c));
+      } catch (e2) {
+        d.log(`workspace launcher: ${env.id}: sweep: ${(e2 as Error).stack ?? e2}`);
+      }
     }
   }
+  sweepUnpassed(state, passed);
 }
 
 const liveRows = async (c: Ctx): Promise<WorkspaceRow[]> =>
@@ -289,15 +304,32 @@ async function envPass(c: Ctx): Promise<void> {
   const kept = (p: KPod): boolean => podNames.has(p.metadata.name) || fetchPodKept(p, owned, c.now()) || buildPodKept(p, owned);
   for (const p of pods) if (!kept(p) && !p.metadata.deletionTimestamp) await api.deletePod(ns, p.metadata.name).catch((e: Error) => c.d.log(`workspace launcher: delete pod ${p.metadata.name}: ${e.message}`));
   for (const v of pvcs) if (!pvcNames.has(v.metadata.name)) await api.deletePvc(ns, v.metadata.name).catch((e: Error) => c.d.log(`workspace launcher: delete volume ${v.metadata.name}: ${e.message}`));
-  for (const m of [c.state.unknownSince, c.state.checkpointTried, c.state.prepareTries, c.state.resizeNoted, c.state.lowerFailed]) for (const id of m.keys()) if (!owned.some((w) => w.id === id)) m.delete(id);
-  // The state is shared by every environment's pass: each takes back only its own workspaces' entries.
-  for (const [id, t] of c.state.seedTries) if (t.env === c.env.id && !owned.some((w) => w.id === id)) c.state.seedTries.delete(id);
+  sweepOwn(c, owned);
 
   const n = (st: string) => owned.filter((w) => w.state === st).length;
   const line = `${n("starting") + n("seeding") + n("ready")}/${s.workspaceSlots} running (${n("ready")} ready), ${n("parked")} parked, ${n("requested")} waiting`;
   if (c.state.counts.get(c.env.id) !== line) {
     c.state.counts.set(c.env.id, line);
     c.d.log(`workspace launcher: ${c.env.id}: workspaces ${line}`);
+  }
+}
+
+/**
+ * Drops the per-workspace entries of this pass's environment whose workspace is no longer live. The state is shared by every
+ * environment's pass, and a workspace never moves between environments: each pass takes back only its own environment's entries.
+ */
+function sweepOwn(c: Ctx, owned: readonly WorkspaceRow[]): void {
+  const live = new Set(owned.map((w) => w.id));
+  const { state } = c;
+  for (const m of [state.unknownSince, state.checkpointTried, state.prepareTries, state.seedTries, state.resizeNoted, state.lowerFailed]) {
+    for (const [id, t] of m) if (t.env === c.env.id && !live.has(id)) m.delete(id);
+  }
+}
+
+/** Drops the per-workspace entries of the environments that got no pass this round (deleted, or a warm writer): no pass of theirs will sweep them. */
+function sweepUnpassed(state: WorkspaceState, passed: ReadonlySet<string>): void {
+  for (const m of [state.unknownSince, state.checkpointTried, state.prepareTries, state.seedTries, state.resizeNoted, state.lowerFailed]) {
+    for (const [id, t] of m) if (!passed.has(t.env)) m.delete(id);
   }
 }
 
@@ -546,7 +578,7 @@ async function prepare(c: Ctx, id: number): Promise<void> {
       c.state.prepareTries.delete(id);
       return await giveUp(c, w, `${why} (${tries} tries)`);
     }
-    c.state.prepareTries.set(id, { tries, next: c.now() + PREPARE_RETRY_MS });
+    c.state.prepareTries.set(id, { tries, next: c.now() + PREPARE_RETRY_MS, env: c.env.id });
     c.d.log(`workspace launcher: workspace ${id}: ${why} (try ${tries} of ${PREPARE_TRIES})`);
   }
 }
@@ -790,8 +822,8 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[], pvcs: KPvc[]): Pro
   }
   const phase = pod.status?.phase;
   if (phase === "Unknown") {
-    const since = c.state.unknownSince.get(w.id) ?? now;
-    c.state.unknownSince.set(w.id, since);
+    const since = c.state.unknownSince.get(w.id)?.since ?? now;
+    c.state.unknownSince.set(w.id, { since, env: c.env.id });
     if (now - since > STUCK_MS) return lost(c, w, "The workspace pod's node stopped reporting");
     return;
   }
@@ -862,14 +894,14 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[], pvcs: KPvc[]): Pro
     const { item } = release;
     return background(c, w.id, () => park(c, w.id, "its item has no queued or running task", async () => !(await liveTasks(c.d.db, item)).length));
   }
-  const tried = c.state.checkpointTried.get(w.id) ?? 0;
+  const tried = c.state.checkpointTried.get(w.id)?.at ?? 0;
   const lastCheckpoint = Math.max(Date.parse(w.state_at), w.checkpoint_at ? Date.parse(w.checkpoint_at) : 0, tried);
   // A call back in the queue after its session did work: the next session's prompt states the checkpoint's changes.
   const requeued = bound === "queued" && w.last_call_at !== null && (w.checkpoint_at === null || w.last_call_at > w.checkpoint_at) && now - tried > REQUEUE_CHECKPOINT_MS;
   // A checkpoint waits for a dependency fetch, which rewrites Cargo.lock, and for a seed call (a fix session's reseed, restore
   // or dependency fetch), which replaces the tree: the next pass takes it. (a fix session's reseed, restore or dependency fetch) replaces the tree: the next pass takes it.
   if ((now - lastCheckpoint > CHECKPOINT_EVERY_MS || requeued) && !callRunning(c.pass, w.id, now, "fetch_dependencies") && !callRunning(c.pass, w.id, now, "seed") && !callRunning(c.pass, w.id, now, UPSTREAM_CLONE_TOOL)) {
-    c.state.checkpointTried.set(w.id, now);
+    c.state.checkpointTried.set(w.id, { at: now, env: c.env.id });
     background(c, w.id, async () => void await checkpoint(c, w.id));
   }
 }
@@ -889,8 +921,8 @@ async function cpuPass(c: Ctx, w: WorkspaceRow, pods: KPod[]): Promise<void> {
   if (!pod || pod.metadata.deletionTimestamp || pod.status?.phase !== "Running" || pod.metadata.labels?.["craft.build/workspace"] !== String(w.id)) return;
   const pending = resizePending(pod);
   if (!pending) c.state.resizeNoted.delete(w.id);
-  else if (c.state.resizeNoted.get(w.id) !== pending) {
-    c.state.resizeNoted.set(w.id, pending);
+  else if (c.state.resizeNoted.get(w.id)?.pending !== pending) {
+    c.state.resizeNoted.set(w.id, { pending, env: c.env.id });
     c.d.log(`workspace launcher: workspace ${w.id}: its pod's CPU resize is ${pending}; its commands run at the current request`);
   }
   const requested = pod.spec?.containers?.find((x) => x.name === WS_CONTAINER)?.resources?.requests?.cpu;
@@ -907,8 +939,8 @@ async function cpuPass(c: Ctx, w: WorkspaceRow, pods: KPod[]): Promise<void> {
     // A pod this pass's own steps just deleted (parked, lost) needs no lowering.
     if (e instanceof KubeError && e.status === 404) return;
     const why = errText(e);
-    if (c.state.lowerFailed.get(w.id) === why) return;
-    c.state.lowerFailed.set(w.id, why);
+    if (c.state.lowerFailed.get(w.id)?.why === why) return;
+    c.state.lowerFailed.set(w.id, { why, env: c.env.id });
     c.d.log(`workspace launcher: workspace ${w.id}: lowering its CPU request failed: ${why}`);
   }
 }

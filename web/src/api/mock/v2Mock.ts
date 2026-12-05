@@ -3,7 +3,7 @@ import type { Api } from "../client";
 import { nowMs } from "../../lib/format";
 import { mockRole } from "./mockApi";
 import { parseItemQuery, PRESETS } from "../../../../src/core/item-query.ts";
-import type { CostResponse, HeadlineResponse, HomeResponse, OverviewResponse, RatesResponse, SpendTotals, ItemEntry, ItemEventsResponse, ItemResponse, ItemsResponse, ItemsRow, CarFeedEntry, QueueCarShape, QueueCheckShape, QueueEntryShape, QueueResponse, QuestionShape, RequestResult, RowFacts, ViewLabel } from "../v2";
+import type { CostResponse, HeadlineResponse, HomeResponse, OverviewResponse, RatesResponse, SpendTotals, ItemEntry, ItemEventsResponse, ItemResponse, ItemsResponse, ItemsRow, CarFeedEntry, CarLanding, QueueCarShape, QueueCheckShape, QueueEntryShape, QueueResponse, QuestionShape, RequestResult, RowFacts, ViewLabel } from "../v2";
 
 const wait = <T,>(v: T, ms = 60) => new Promise<T>((r) => setTimeout(() => r(structuredClone(v)), ms));
 const LABELS: ViewLabel[] = ["Not started", "Working", "Waiting for author", "Waiting", "Needs answer", "On hold", "Backlog", "Merged", "Closed"];
@@ -206,8 +206,9 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
   };
 }
 
-// The merge queue: craft-libs with three stacked cars (the bottom one green and landing, one running, one building), four PRs waiting
-// for company, one ejected PR and two landed cars; photocraft and designcraft have nothing queued.
+// The merge queue: craft-libs with four stacked cars (the bottom one green and landing, one running, one red, one built on the red one),
+// PRs waiting for company, one ejected PR and two landed cars; photocraft with two running cars and a PR waiting for the next one;
+// designcraft has nothing queued.
 const QUEUE_PRS: [number, string, string][] = [
   [902, "Bump the image decoder to 0.25 and drop the vendored copy", "david"], [911, "Share one glyph cache between text layers", "mira"],
   [915, "Fix the colour profile lookup on big-endian hosts", "lee"], [918, "Add a fast path for opaque blits", "jo"],
@@ -221,36 +222,54 @@ function queueMock(): QueueResponse {
   const entry = (i: number): QueueEntryShape => {
     const [number, title, author] = QUEUE_PRS[i]!;
     return { title, author, url: null, githubState: "open", draft: false, createdAt: iso(-600), updatedAt: iso(-20), item: { repo: "craft-libs", number }, place: i + 1,
-      approver: "mira", weight: 5, head: "4c1d2e0", batch: null, redMain: false, line: "In the merge queue", label: "Working", delayed: false, refused: null };
+      approver: (["ochre-fox", "mira", null, "kiri-n"] as const)[i % 4] ?? null, weight: 5, head: "4c1d2e0", batch: null, redMain: false, line: "In the merge queue", label: "Working", delayed: false, refused: null };
   };
-  const chk = (name: string, state: QueueCheckShape["state"], startMin: number | null, endMin: number | null, role: QueueCheckShape["role"] = "required", url: string | null = `https://github.com/example/craft-libs/actions/runs/${name.length}`): QueueCheckShape =>
+  const chkIn = (repo: string) => (name: string, state: QueueCheckShape["state"], startMin: number | null, endMin: number | null, role: QueueCheckShape["role"] = "required", url: string | null = `https://github.com/example/${repo}/actions/runs/${name.length}`): QueueCheckShape =>
     ({ name, role, state, startedAt: startMin === null ? null : iso(startMin), completedAt: endMin === null ? null : iso(endMin), url });
+  const chk = chkIn("craft-libs"), photoChk = chkIn("photocraft");
   const ev = (min: number, kind: CarFeedEntry["kind"], x: Partial<CarFeedEntry> = {}): CarFeedEntry => ({ at: iso(min), kind, number: null, text: null, from: null, ...x });
-  const base = (id: number, index: number, phase: QueueCarShape["phase"], members: number[], openedMin: number, ciMin: number | null) => ({
-    id, index, of: 4, state: phase === "building" ? "checking" : "open", phase, pr: phase === "building" ? null : 4400 + id, prUrl: phase === "building" ? null : `https://github.com/example/craft-libs/pull/${4400 + id}`,
+  const lands = (fromMin: number, atMin: number, lateMin: number, via: [string, number, string] | null = null): CarLanding =>
+    ({ from: iso(fromMin), at: iso(atMin), late: iso(lateMin), last: via?.[2] ?? null, via: via && { name: via[0], at: iso(via[1]) }, cars: 20 });
+  const base = (id: number, index: number, phase: QueueCarShape["phase"], members: number[], openedMin: number, ciMin: number | null, repo = "craft-libs") => ({
+    id, index, of: 4, state: phase === "building" ? "checking" : "open", phase, pr: phase === "building" ? null : 4400 + id, prUrl: phase === "building" ? null : `https://github.com/example/${repo}/pull/${4400 + id}`,
     members, minutesLeft: null, ciEndsAt: ciMin === null ? null : iso(ciMin + 24), failedJob: null as string | null, openedAt: iso(openedMin), ciStartedAt: ciMin === null ? null : iso(ciMin),
   });
   const cars: QueueCarShape[] = [
     { ...base(41, 1, "green", [902, 911, 915], -28, -25), checks: [chk("AutoCraft CI", "passed", -25, -3, "required", "/ci/47/log"), chk("CodeQL", "passed", -25, -9), chk("Lockfile", "passed", -25, -20, "optional")],
-      wait: { kind: "green" }, waitText: "green; it lands next", feed: [ev(-28, "opened"), ev(-25, "ci-started")] },
+      wait: { kind: "green" }, waitText: "green; it lands next", feed: [ev(-28, "opened"), ev(-25, "ci-started")], lands: lands(-25, 1, 2) },
     { ...base(42, 2, "running", [918, 920], -12, -9), checks: [chk("AutoCraft CI", "running", -9, null, "required", "/ci/48/log"), chk("CodeQL", "passed", -9, -2), chk("Analyze", "passed", -9, -3), chk("Docs", "skipped", -9, -8), chk("Lockfile", "pending", null, null, "optional")],
-      wait: { kind: "checks", pending: ["AutoCraft CI"] }, waitText: "waiting for AutoCraft CI; checks: 2 of 5 passed, 2 running", feed: [ev(-12, "opened"), ev(-9, "ci-started"), ev(-6, "left", { number: 919, text: "it was closed" })] },
+      wait: { kind: "checks", pending: ["AutoCraft CI"] }, waitText: "waiting for AutoCraft CI; checks: 2 of 5 passed, 2 running", feed: [ev(-12, "opened"), ev(-9, "ci-started"), ev(-6, "left", { number: 919, text: "it was closed" })], lands: lands(-9, 14, 21, ["AutoCraft CI", 9, "gate"]) },
     { ...base(43, 3, "fixing", [923, 925], -50, -46), failedJob: "docs (scorecard)", checks: [chk("AutoCraft CI", "failed", -46, -30, "required", "/ci/46/log"), chk("CodeQL", "passed", -46, -38)],
-      wait: { kind: "fixing", job: "docs (scorecard)", task: 51234 }, waitText: "docs (scorecard) failed with no PR named in the log; a model triages it in task #51234", feed: [ev(-50, "opened"), ev(-46, "ci-started"), ev(-30, "failed", { text: "docs (scorecard)" })] },
-    { ...base(44, 4, "building", [927], -3, null), checks: [], wait: { kind: "building", note: null }, waitText: "building the car", feed: [ev(-3, "opened")] },
+      wait: { kind: "fixing", job: "docs (scorecard)", task: 51234 }, waitText: "docs (scorecard) failed with no PR named in the log; a model triages it in task #51234", feed: [ev(-50, "opened"), ev(-46, "ci-started"), ev(-30, "failed", { text: "docs (scorecard)" })], lands: null },
+    { ...base(44, 4, "building", [927], -3, null), checks: [], wait: { kind: "building", note: null }, waitText: "building the car", feed: [ev(-3, "opened")], lands: null },
+  ];
+  const photo = (number: number, title: string, place: number): QueueEntryShape => ({ ...entry(place), title, item: { repo: "photocraft", number }, place });
+  const photoCars: QueueCarShape[] = [
+    { ...base(61, 1, "running", [20076, 19963], -6, -4, "photocraft"), of: 2, checks: [photoChk("Workspace / build", "running", -4, null), photoChk("Workspace / test", "pending", null, null)],
+      wait: { kind: "checks", pending: ["Workspace / build", "Workspace / test"] }, waitText: "waiting for Workspace / build, Workspace / test", feed: [ev(-6, "opened"), ev(-4, "ci-started")],
+      lands: lands(-4, 21, 27, ["Workspace / build", 12, "Workspace / test"]) },
+    { ...base(62, 2, "running", [18849, 20074], -5, -3, "photocraft"), of: 2, checks: [], wait: { kind: "no-report", until: iso(12) }, waitText: "no check has reported yet", feed: [ev(-5, "opened"), ev(-3, "ci-started")],
+      lands: lands(-3, 24, 31) },
   ];
   return { repos: [
     { repo: "craft-libs", entries: QUEUE_PRS.map((_, i) => entry(i)),
       cars,
       wait: { kind: "quiet", until: iso(2) },
+      next: { leaves: iso(2), at: null, late: null, waits: "quiet", cars: 20 },
       ejected: [{ item: { repo: "craft-libs", number: 897 }, title: "Inline the row filter in the PNG encoder", at: iso(-95), reason: "Its car failed in test (ubuntu): png::filters::paeth_roundtrip, and the same car without it passed" }],
       landed: [
         { id: 40, pr: 4440, prUrl: "https://github.com/example/craft-libs/pull/4440", at: iso(-70), members: [{ item: { repo: "craft-libs", number: 889 }, title: "Cache the parsed font tables" }, { item: { repo: "craft-libs", number: 893 }, title: "Clamp the blur radius to the image size" }],
           feed: [ev(-100, "opened"), ev(-96, "ci-started"), ev(-72, "failed", { text: "test (ubuntu)" }), ev(-71, "rerun"), ev(-70, "landed")] },
         { id: 39, pr: 4439, prUrl: "https://github.com/example/craft-libs/pull/4439", at: iso(-140), members: [{ item: { repo: "craft-libs", number: 885 }, title: "Drop the unused SIMD feature flag" }], feed: [ev(-165, "opened"), ev(-160, "ci-started"), ev(-140, "landed")] },
       ] },
-    { repo: "photocraft", entries: [], cars: [], wait: null, ejected: [], landed: [] },
-    { repo: "designcraft", entries: [], cars: [], wait: null, ejected: [], landed: [] },
+    { repo: "photocraft",
+      entries: [photo(20076, "Show embedded History in File Info", 1), photo(19963, "Marquee: Ctrl+Shift inside a selection", 2), photo(18849, "View, Show, Slices starts off with fresh settings", 3),
+        photo(20074, "Limit matched locations to the destination canvas", 4), photo(20147, "Show names beside icons in collapsed panel columns", 5)],
+      cars: photoCars,
+      wait: { kind: "slots", until: null },
+      next: { leaves: iso(21), at: iso(48), late: iso(57), waits: "slots", cars: 20 },
+      ejected: [], landed: [] },
+    { repo: "designcraft", entries: [], cars: [], wait: null, next: null, ejected: [], landed: [] },
   ] };
 }
 
@@ -356,7 +375,7 @@ function mockOverview(staff: boolean): OverviewResponse {
       finished: { reviews: 31, fixups: 12, implementations: 4, link: "/agents" },
     },
     train: [{
-      repo: "photocraft", link: "/queue?repo=photocraft", queued: 6, inCi: 2, minutesLeft: 25,
+      repo: "photocraft", link: "/merge-train?repo=photocraft", queued: 6, inCi: 2, minutesLeft: 25,
       rebuilt: [{ reason: "outside", n: 2 }, { reason: "left", n: 1 }],
       waitingJobs: [{ car: 812, pr: 12090, name: "build (macos-14)", since: ago(34), url: null }],
     }],

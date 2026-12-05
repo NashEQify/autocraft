@@ -13,7 +13,7 @@ import { createEnv } from "../src/build/envs.ts";
 import type { ExecOptions, ExecResult, KNode, KPod, KubeApi } from "../src/build/kube-api.ts";
 import { launcherPass, LauncherState } from "../src/build/launcher.ts";
 import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
-import { IDLE_PARK_MS, NODE_LOST_MS, PARKED_VOLUME_MS, RESUME_PENDING_MS, workspacePass, WorkspaceState } from "../src/build/workspace-launch.ts";
+import { CHECKPOINT_EVERY_MS, IDLE_PARK_MS, NODE_LOST_MS, PARKED_VOLUME_MS, RESUME_PENDING_MS, workspacePass, WorkspaceState } from "../src/build/workspace-launch.ts";
 import { createWorkspace, endWorkspace, getCheckpoint, getWorkspace, RESUME_TRIES, resumeWorkspace } from "../src/build/workspaces.ts";
 import { WS_POD_PATH } from "../src/build/workspace.ts";
 import { FETCH_LABEL, memberOptConfig } from "../src/build/workspace-pods.ts";
@@ -59,6 +59,8 @@ class FakeKube implements KubeApi {
   pods = new Map<string, Pod>();
   pvcs = new Map<string, { metadata: { name: string; labels?: Record<string, string> } }>();
   execs: string[][] = [];
+  /** The pod of each exec, in the same order. */
+  execPods: string[] = [];
   untarBytes = 0;
   /** Whether the volume still holds the tree (the resume check's answer). */
   kept = true;
@@ -79,8 +81,9 @@ class FakeKube implements KubeApi {
   async deletePvc(_ns: string, name: string) { this.pvcs.delete(name); }
   async canI() { return true; }
   async resizePodCpu(_ns: string, name: string): Promise<KPod> { return { metadata: { name } }; }
-  async exec(_ns: string, _pod: string, _container: string, argv: string[], opts: ExecOptions): Promise<ExecResult> {
+  async exec(_ns: string, pod: string, _container: string, argv: string[], opts: ExecOptions): Promise<ExecResult> {
     this.execs.push(argv);
+    this.execPods.push(pod);
     const ok = (stdout: Buffer | string): ExecResult => ({ exitCode: 0, stdout: Buffer.from(stdout), stderr: Buffer.alloc(0), truncated: false });
     if (argv[0] === WS_POD_PATH && argv[1] === "untar" && this.untarDrops > 0) {
       this.untarDrops--;
@@ -449,4 +452,30 @@ test("the opt-level config names only the workspace's members, and only names a 
   assert.ok(!/\[profile\.dev\]|"\*"/.test(config), "the dev profile and the other packages keep their settings");
   assert.equal(memberOptConfig("not json"), null);
   assert.equal(memberOptConfig(JSON.stringify({ packages: [], workspace_members: [] })), null);
+});
+
+test("a failing checkpoint keeps its schedule across another environment's pass", async () => {
+  // The workspace is in "pods"; "mirrored" runs its pass in the same workspacePass.
+  const id = await readyWorkspace();
+  const pod = (await getWorkspace(db, id))!.pod;
+  const reads = () => kube.execs.filter((a, i) => a[0] === "head" && kube.execPods[i] === pod).length;
+  kube.checkpointFails = true;
+  try {
+    const before = reads();
+    // Two checkpoint turns stay under IDLE_PARK_MS, so the workspace stays ready throughout.
+    clock += CHECKPOINT_EVERY_MS + 60_000;
+    await pass();
+    assert.equal(reads(), before + 1, "the checkpoint is due");
+    await pass();
+    await pass();
+    assert.equal(reads(), before + 1, "a failed checkpoint is not retried before its next turn, whatever the other environment's pass does");
+    clock += CHECKPOINT_EVERY_MS + 60_000;
+    await pass();
+    assert.equal(reads(), before + 2, "it is tried again on its schedule");
+    assert.equal((await getWorkspace(db, id))!.state, "ready");
+  } finally {
+    kube.checkpointFails = false;
+    await endWorkspace(db, id, clock);
+    await pass();
+  }
 });
