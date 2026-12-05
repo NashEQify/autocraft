@@ -18,7 +18,9 @@ import { ownerOf } from "../../owners.ts";
 import { deniedPush, type GateInput, type GateRecord, type KindModule, type RunEnd, type SessionReport, type Task, type TaskResult, type TaskRun } from "../contract.ts";
 import { gate, gateDeps, type GateDeps } from "../gate.ts";
 import { failedOf, followUpsOf, questionOf, unreadQuestionEnd } from "./report.ts";
-import { superseded } from "../session.ts";
+import { HarnessFault, superseded } from "../session.ts";
+import { StoppedError } from "../../agents/call.ts";
+import { ParkedError } from "../../runner/park.ts";
 import { TAKEOVER_BEHIND_COMMITS } from "../takeover-text.ts";
 
 /** AutoCraft's clone with the PR head and the default branch head in it. */
@@ -194,8 +196,13 @@ export function reportEnd(r: SessionReport, repo: string): RunEnd {
   return { end: "outcome", outcome: "needs-decision", result: { ...result, question } };
 }
 
-/** A run of a harness merge kind that ended before its end: an error a layer raised is infra; anything else fails the try as AutoCraft's own. */
+/**
+ * A run of a harness merge kind that ended before its end: an error a layer raised is infra; anything else fails the try as
+ * AutoCraft's own. A park (the gate waits for a build task), a stop of the job or the task, and AutoCraft's own fault are no end of
+ * the try: they go on to the task step, as a session run's do (src/task/session.ts runTask), so a parked run goes on when woken.
+ */
 export function harnessError(e: unknown): RunEnd {
+  if (e instanceof ParkedError || e instanceof StoppedError || e instanceof HarnessFault) throw e;
   const layer = infraLayerOf(e);
   if (layer) return { end: "infra", layer, error: (e as Error).message };
   return ownFailed(`the harness failed: ${(e as Error).message}`);
@@ -218,7 +225,8 @@ async function behindBy(side: MergeSide): Promise<number> {
 
 /**
  * The harness merge of the default branch: a clean merge is pushed through the gate; a branch that already holds the default
- * branch head has nothing to do; a conflict fails the try, naming the files, so next() starts `conflict`; a branch that cannot
+ * branch head has nothing to do; a conflict ends it with nothing to do, naming the files (TaskResult.unclean), and next() starts
+ * `conflict` on that whatever GitHub's mergeability says; a branch that cannot
  * take the merge from AutoCraft (`pushTarget`) takes nothing, and the PR goes on through a merge batch. No model runs.
  *
  * The update a review takeover starts first (TaskTrigger.takeover) merges only a branch at least TAKEOVER_BEHIND_COMMITS behind
@@ -237,7 +245,10 @@ export async function runUpdate(db: Db, task: Task, run: TaskRun, deps: MergeDep
     }
     const target = await pushTarget(db, task, side, m.tree, deps.branch);
     if (target.to === "own-side" && target.found) return await landsOwnSide(db, task, target.found, deps.now ?? (() => new Date().toISOString()));
-    if (m.state === "conflict") return failed(`${side.defaultBranch} at ${short(side.defaultHead)} does not merge cleanly: conflicts in ${m.files.join(", ")}`);
+    if (m.state === "conflict") {
+      const summary = `${side.defaultBranch} at ${short(side.defaultHead)} does not merge cleanly: conflicts in ${m.files.join(", ")}. A conflict fix merges it.`;
+      return { end: "outcome", outcome: "nothing-to-do", result: { summary, unclean: { base: side.defaultHead, files: m.files } } };
+    }
     return await pushCleanMerge(db, task, run, side, m.tree, deps);
   } catch (e) {
     return harnessError(e);

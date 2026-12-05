@@ -15,13 +15,19 @@ import type { Seed, WorkspaceDeps } from "../src/task/workspace.ts";
 import { resolvedRef, runConflict } from "../src/task/kinds/conflict.ts";
 import { runCiFix } from "../src/task/kinds/ci-fix.ts";
 import type { TreeReader } from "../src/task/protected.ts";
-import { reportEnd, runUpdate, type MergeSide } from "../src/task/kinds/update.ts";
+import { reportEnd, runUpdate, updateKind, type MergeSide } from "../src/task/kinds/update.ts";
 import { TAKEOVER_BEHIND_COMMITS } from "../src/task/takeover-text.ts";
 import type { Facts, ItemKey } from "../src/item/contract.ts";
 import { recheckItem, reduceItem, type ReduceDeps } from "../src/item/reduce.ts";
 import { ownEdges, reviewFacts } from "../src/item/facts.ts";
 import { loadItemRow, openQuestion } from "../src/data/item/index.ts";
-import { endsWithoutProgress, insertTask, moveTask, stopsOfRuns, tasksOf, triesAt } from "../src/data/task/index.ts";
+import { endsWithoutProgress, insertRun, insertTask, loadRun, loadTask, moveTask, stopsOfRuns, tasksOf, triesAt } from "../src/data/task/index.ts";
+import { saveSettings } from "../src/data/control/settings.ts";
+import { failQueuedTasks } from "../src/data/build/index.ts";
+import { awaitBuildTask, gateTaskOnce, LINT_STEP } from "../src/task/build-check.ts";
+import { taskStep } from "../src/runner/core-steps.ts";
+import { JobScope } from "../src/runner/job-scope.ts";
+import { ParkedError, parkJob, withParking } from "../src/runner/park.ts";
 import { carFixesAt, loadLanding, resolutionAt } from "../src/data/landing/index.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
@@ -95,8 +101,8 @@ test("a clean update needs no model and pushes a merge commit; a conflict fails 
     assert.equal(await r.git.must(["cat-file", "blob", `${sha}:a.txt`]), "ONE\ntwo\nthree\n");
 
     const conflict = await runUpdate(db, task("update", r.conflicting), run, { ...deps, source: async () => r.side(r.conflicting) });
-    assert.equal(conflict.end === "outcome" && conflict.outcome, "failed");
-    assert.match(conflict.end === "outcome" && conflict.outcome === "failed" ? conflict.why : "", /a\.txt/);
+    assert.ok(conflict.end === "outcome" && conflict.outcome === "nothing-to-do", "a conflict is no failed try of the update");
+    assert.deepEqual(conflict.result?.unclean, { base: r.main, files: ["a.txt"] }, "it names the default branch head and the files for the conflict task");
     assert.equal(pushed.length, 1, "a conflicting update pushes nothing");
 
     // GitHub denies the push for good. On a branch in the repo itself (a missing permission of the app) a person is asked; a fork's
@@ -110,6 +116,62 @@ test("a clean update needs no model and pushes a merge commit; a conflict fails 
     assert.ok(denied.end === "outcome" && denied.outcome === "nothing-to-do" && denied.result.landing?.why === "push-denied", "a push a fork's branch refuses for good leaves the merge to a batch");
     const lint = await runUpdate(db, task("update", r.clean), run, { ...deps, gate: { ...deps.gate, lint: async () => [{ step: "lint", code: "clippy", detail: "unused import" }] }, source: async () => r.side(r.clean) });
     assert.ok(lint.end === "outcome" && lint.outcome === "failed" && !lint.own && !lint.cannot);
+  } finally {
+    await t.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an update whose gate waits for a queued build task parks its job and does not end; woken by the task's end, the run goes on to its push", async () => {
+  const root = mkdtempSync(join(tmpdir(), "merge-kinds-"));
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    const r = await repo(root);
+    await putRepos(db, { name: "demo" });
+    await saveSettings(db, [{ key: "core_v2", value: "1" }], "test");
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(r.clean);
+    await leased(db, "update", r.clean);
+    const harnessRun = await insertRun(db, { taskId: 1, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: run.claimedAt });
+    const at = new Date().toISOString();
+    const jobId = Number((await db.get(db.k.insertInto("jobs").values({ step: "task", params: JSON.stringify({ task: 1 }), requested_by: "core", requested_at: at, state: "running", started_at: at, pid: 4242 }).returning("id")))!.id);
+    const checked: GateInput[] = [], pushed: GateInput[] = [];
+    const seams = gateSeams(checked, pushed, r.git);
+    // The gate's lint as the real one waits: a build task of the merged tree, read once it ended.
+    const gd: GateDeps = {
+      ...seams,
+      async lint(input, d) {
+        const id = await gateTaskOnce(d, {
+          jobId, step: LINT_STEP, repo: "demo", number: 7, headSha: input.base, baseSha: r.main, requires: { os: "linux", toolchains: ["rust-stable"] },
+          plan: [{ name: "clippy", cmd: ["true"], network: "none", timeoutSec: 60 }], patch: "diff --git a/a.txt b/a.txt\n",
+        }, async () => false);
+        await awaitBuildTask(d, id);
+        return [];
+      },
+    };
+    const update = { ...updateKind, run: (d: Db, tk: Task, rn: TaskRun) => runUpdate(d, tk, rn, { gate: gd, recordGate: async () => {}, identity: async () => who, source: async () => r.side(r.clean) }) };
+    // One execution of the task job, as its host runs it: a fresh scope with its waits parkable.
+    const execute = async (resumes: number) => await new JobScope(jobId, () => {}).run(() => withParking({ db, jobId, waits: resumes }, () =>
+      taskStep(db, new Date().toISOString(), { kinds: { update } }, { taskId: 1, job: { id: jobId, resumes } })));
+
+    const thrown = await execute(0).then(() => null, (e: unknown) => e);
+    assert.ok(thrown instanceof ParkedError, "the wait for the queued build task parks the run instead of failing it");
+    assert.equal((await loadRun(db, harnessRun.id))!.end, null, "the parked run has not ended");
+    assert.equal((await loadTask(db, 1))!.state, "running");
+    assert.equal(await parkJob(db, jobId, thrown.req), "waiting");
+    assert.equal(pushed.length, 0);
+
+    const [build] = await db.all(db.k.selectFrom("build_tasks").select("id"));
+    await failQueuedTasks(db, [{ id: build!.id, summary: "no environment runs it" }], new Date().toISOString());
+    const woken = (await db.get(db.k.selectFrom("jobs").select(["state", "resumes"]).where("id", "=", jobId)))!;
+    assert.equal(woken.state, "queued", "the build task's end woke the job");
+    await db.run(db.k.updateTable("jobs").set({ state: "running", started_at: new Date().toISOString() }).where("id", "=", jobId));
+
+    await execute(Number(woken.resumes));
+    const ended = (await loadRun(db, harnessRun.id))!.end;
+    assert.equal(ended?.end === "outcome" && ended.outcome, "pushed", "the woken job runs the run on to its push");
+    assert.equal(pushed.length, 1, "the merge was pushed once");
+    assert.equal((await db.all(db.k.selectFrom("build_tasks").select("id"))).length, 1, "the resumed run read the build task it waited for and queued none");
   } finally {
     await t.close();
     rmSync(root, { recursive: true, force: true });
@@ -459,8 +521,8 @@ test("a car's CI fix goes to AutoCraft's own branch with production-shaped deps:
   }
 });
 
-test("a conflicting PR whose update fails starts a conflict task and asks nothing", async () => {
-  const db = await connectDb(":memory:");
+/** An approved PR at h1 over the real item and task tables, with GitHub's mergeability `mergeable` and green CI. */
+function conflictWorld(mergeable: "conflicting" | "unknown") {
   const T0 = "2026-11-29T10:00:00.000Z";
   const at = (min: number) => new Date(Date.parse(T0) + min * 60_000).toISOString();
   const pr: ItemKey = { repo: "org/app", number: 1 };
@@ -490,10 +552,16 @@ test("a conflicting PR whose update fails starts a conflict task and asks nothin
         redMain: null,
         ci: { head, state: "green", total: 1, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
         review: reviewFacts(row, head, tasks, ownEdges([], tasks)),
-        merge: { batch: null, place: null, mergeable: "conflicting", inFlight: null, refused: null, approverCanWrite: true, humanRule: null, ejected: null },
+        merge: { batch: null, place: null, mergeable, inFlight: null, refused: null, approverCanWrite: true, humanRule: null, ejected: null },
       } satisfies Facts;
     },
   };
+  return { T0, at, pr, runs, deps };
+}
+
+test("a conflicting PR whose update fails starts a conflict task and asks nothing", async () => {
+  const db = await connectDb(":memory:");
+  const { T0, at, pr, runs, deps } = conflictWorld("conflicting");
   try {
     // Approved for merge at h1 and a final review covers it: the conflict is all that stands before the merge.
     await reduceItem(db, { item: pr, at: T0, key: "comment:m1", kind: "command", by: { login: "mira", at: T0, via: "github" }, commands: [{ word: "merge", fullReview: false }], text: "merge" }, deps);
@@ -511,6 +579,37 @@ test("a conflicting PR whose update fails starts a conflict task and asks nothin
     assert.equal(await openQuestion(db, pr), null, "a conflict is no question for a person");
     assert.equal(tasks.filter((t) => t.kind === "update").length, 1, "the update is not tried again");
     assert.ok(tasks.some((t) => t.kind === "conflict" && (t.state === "queued" || t.state === "running")), "a conflict task starts");
+  } finally {
+    await db.close();
+  }
+});
+
+test("an update that finds the default branch not merging cleanly starts a conflict task while GitHub does not call the PR conflicting", async () => {
+  const db = await connectDb(":memory:");
+  const { T0, at, pr, runs, deps } = conflictWorld("unknown");
+  try {
+    await reduceItem(db, { item: pr, at: T0, key: "comment:m1", kind: "command", by: { login: "mira", at: T0, via: "github" }, commands: [{ word: "merge", fullReview: false }], text: "merge" }, deps);
+    const review = await insertTask(db, { item: pr, kind: "review", scope: "final", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "h1" }, at(1));
+    for (const t of await tasksOf(db, pr)) if (t.id !== review.id) await moveTask(db, t.id, ["queued", "running"], { state: "cancelled", at: at(1) });
+    await moveTask(db, review.id, ["queued"], { state: "done", at: at(1), outcome: "replied", result: { summary: "fine" } });
+    // The update a CI fix that found the failure not the PR's asked for, ending on an unclean merge of the default branch.
+    const update = await insertTask(db, { item: pr, kind: "update", scope: null, pushes: true, instruction: null, trigger: { notOurs: { main: "m1" } }, requestedBy: null, headAtStart: "h1" }, at(2));
+    await moveTask(db, update.id, ["queued"], { state: "running", at: at(2) });
+    const unclean = { summary: "main at m1 does not merge cleanly: conflicts in a.txt. A conflict fix merges it.", unclean: { base: "m1", files: ["a.txt"] } };
+    runs.set(901, { ...run, id: 901, taskId: update.id, runner: null, endedAt: at(3), end: { end: "outcome", outcome: "nothing-to-do", result: unclean } });
+    const r = await reduceItem(db, { item: pr, at: at(3), kind: "run-ended", taskId: update.id, runId: 901 }, deps);
+    assert.notEqual(r.after, "asking");
+    assert.equal(await openQuestion(db, pr), null, "no failed-twice question");
+    const conflict = (await tasksOf(db, pr)).find((t) => t.kind === "conflict" && (t.state === "queued" || t.state === "running"));
+    assert.ok(conflict, "a conflict task starts");
+
+    // The default branch moved on and the conflict task finds the branch holding it: the item goes on, with no second conflict task.
+    await moveTask(db, conflict.id, ["queued"], { state: "running", at: at(4) });
+    runs.set(902, { ...run, id: 902, taskId: conflict.id, endedAt: at(5), end: { end: "outcome", outcome: "nothing-to-do", result: { summary: "The branch already holds main at m2.", mergedDefault: "m2" } } });
+    const after = await reduceItem(db, { item: pr, at: at(5), kind: "run-ended", taskId: conflict.id, runId: 902 }, deps);
+    assert.notEqual(after.after, "asking");
+    assert.equal(await openQuestion(db, pr), null);
+    assert.equal((await tasksOf(db, pr)).filter((t) => t.kind === "conflict").length, 1, "no second conflict task");
   } finally {
     await db.close();
   }
