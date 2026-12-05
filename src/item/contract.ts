@@ -405,8 +405,11 @@ export type Cause =
    */
   | { kind: "decision"; head: string | null; taskId: number | null; rule?: LinkRule | "uncovered" | "dropped-work" | TakeoverRule; detail?: string }
   | { kind: "author-work"; head: string; from: string; taskId: number }
-  /** `onMain`: of an ejected PR's CI fix on the moved default branch (TaskTrigger.onMain), whose tries count under `ci-fix:main`. */
-  | { kind: "failed-twice"; head: string | null; task: TaskKind; taskId: number; trigger?: string; onMain?: true }
+  /**
+   * `onMain`: of an ejected PR's CI fix on the moved default branch (TaskTrigger.onMain), whose tries count under `ci-fix:main`.
+   * `batch`: of a CI fix for the merge batch the PR failed alone in (TaskTrigger.failedBatch), as opposed to the PR's own red CI.
+   */
+  | { kind: "failed-twice"; head: string | null; task: TaskKind; taskId: number; trigger?: string; onMain?: true; batch?: number }
   /**
    * `taskId`: the task whose end found it (`FailedEnd.cannot`); absent for a rule the merge facts found. `too-large`: a rule no
    * longer asked (a change too large to review, before every change was reviewed), kept so stored questions still read.

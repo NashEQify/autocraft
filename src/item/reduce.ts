@@ -140,8 +140,9 @@ export async function reduce(db: Db, event: Event, o?: { after?: string; deps?: 
 async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: string): Promise<Reduced[]> {
   const redMainPr = event.kind === "main-ci" ? await db.write(() => d.onMainCi(db, event.repo, event.head, event.red, event.failing, event.at)) : null;
   const items = event.kind === "time-due" ? await d.waitsDue(db, event.at, { after }) : event.keys.length ? await d.itemsWaitingOn(db, event.keys) : [];
-  // A question's cause can read the default branch: an ejection is set aside once the branch moves past its car base, and
-  // failures can be the default branch's. Questions carry no re-check key, so each default-branch head re-runs the repo's.
+  // A question's cause can read the default branch: the failed-twice question of an ejection's CI fix on the car's base gives way
+  // once the branch moves past that base (the ejection's `onMain`), and failures can be the default branch's. Questions carry no
+  // re-check key, so each default-branch head re-runs the repo's.
   if (event.kind === "main-ci" || event.kind === "main-moved") items.push(...(await d.itemsInStates(db, ["asking"], { repo: event.repo })));
   if (redMainPr) items.push(redMainPr);
   // New code released AutoCraft's own faults (src/runner/core-health.ts releaseFaults): it may have fixed what failed on any

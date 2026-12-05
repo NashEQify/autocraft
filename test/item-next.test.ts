@@ -433,6 +433,10 @@ describe("next() on a pull request", () => {
       assert.equal(again.task.trigger.ciAt, "ddd4444", "the failures are still read at the car's tip");
     }
     assert.equal(causeHolds(q, onMainFacts({ question: q })), false);
+    // A question of the PR's own red CI (no failed batch in its cause) is not the ejection's: it holds as before.
+    const own: Question = { ...q, id: 9, cause: { kind: "failed-twice", head: "aaa1111", task: "ci-fix", taskId: 0 } };
+    assert.equal(causeHolds(own, onMainFacts({ question: own })), causeHolds(own, pr({ row: approved(), review: covered, ci: stale, merge: alone, tries, question: own })));
+    assert.equal(causeHolds(own, onMainFacts({ question: own })), true);
     // Two failed tries of that CI fix ask, in their own question, which holds.
     const mainTries = { ...tries, "ci-fix:main": { head: "aaa1111", since: null, work: 2, infra: 0 } };
     const twiceMain = decide(onMainFacts({ tries: mainTries }));

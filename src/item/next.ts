@@ -863,8 +863,9 @@ export function causeHolds(question: Question, facts: Facts): boolean {
     case "failed-twice": {
       const key = triesKey({ kind: c.task, taskId: c.taskId, trigger: c.onMain ? { onMain: true } : {} });
       if (c.task === "ci-fix" && f.kind === "pr" && notOursAsk(f)) return true;
-      // The CI fix of an ejection on the car's base gives way to the one on the moved default branch, which has tries of its own.
-      if (c.task === "ci-fix" && !c.onMain && f.kind === "pr" && f.merge.ejected?.onMain) return false;
+      // The CI fix of an ejection on the car's base (its question names the failed batch) gives way to the one on the moved default
+      // branch, which has tries of its own. The PR's own red CI has no batch in its question, and that question holds as before.
+      if (c.task === "ci-fix" && !c.onMain && c.batch !== undefined && f.kind === "pr" && f.merge.ejected?.onMain) return false;
       return workTries(key ? f.tries[key] : undefined) >= WORK_TRIES_MAX && triggerHolds(f, c.task);
     }
     case "cannot":
@@ -1348,7 +1349,7 @@ export function failedTwiceAsk(task: Pick<Task, "kind" | "scope" | "instruction"
       : `${what} failed twice at ${at}${why ? `: ${why}` : ""}.${whose} Try again, or answer with instructions?`,
     recommendation: again,
     options: [{ label: batch ? "Batch again" : "Try again", commands: again }, { label: "Hold", commands: [{ word: "hold" }] }],
-    cause: { kind: "failed-twice", head: task.headAtStart, task: task.kind, taskId, ...(checks?.length ? { trigger: checks.join(", ") } : {}), ...(task.kind === "ci-fix" && task.trigger.onMain ? { onMain: true as const } : {}) },
+    cause: { kind: "failed-twice", head: task.headAtStart, task: task.kind, taskId, ...(checks?.length ? { trigger: checks.join(", ") } : {}), ...(task.kind === "ci-fix" && task.trigger.onMain ? { onMain: true as const } : {}), ...(batch ? { batch: batch.id } : {}) },
   };
 }
 
