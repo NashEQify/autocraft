@@ -163,7 +163,7 @@ async function queue(db: Db, input: GateInput, step: string, plan: BuildPlan, tr
       warm: { key: warmKeyOf(input.repo), role: "use" }, plan, ...(patch && { patch }),
     }, passed);
   } catch (e) {
-    if (e instanceof BuildError && e.status === 429) throw new InfraError("lint", e.message, { cause: e });
+    if (e instanceof BuildError && e.status === 429) throw new InfraError("lint", `${NO_ROOM} ${e.message}`, { cause: e });
     throw e;
   }
 }

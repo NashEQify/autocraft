@@ -5,10 +5,8 @@
 // recorded) without asking the session again. Inside a stage, the gate's build tasks are marked read by the stage
 // (src/task/build-check.ts), so only that stage, resumed, gets an ended task back.
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { GateInput, GateResult, SessionReport } from "./contract.ts";
+import { GATE_STAGE_PREFIX, type GateInput, type GateResult, type SessionReport } from "./contract.ts";
 
-/** What every gate stage's name starts with. */
-export const GATE_STAGE_PREFIX = "gate:";
 /** The gate stage of the report call `callId` returned. */
 export const gateStage = (callId: string): string => `${GATE_STAGE_PREFIX}${callId}`;
 

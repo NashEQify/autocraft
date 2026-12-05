@@ -4,7 +4,7 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { triesKey, type By, type ItemKey, type RouteRow, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
-import { GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type RunEnd, type SessionLimit, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
+import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type RunEnd, type SessionLimit, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
 import { isStopLayer, STOP_LAYERS, STOPPED_LAYERS, stopsOfRuns, wentOnOfLayer, type TaskStops } from "./stops.ts";
 
 const parse = <T>(text: string | null | undefined, fallback: T): T => {
@@ -439,8 +439,13 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
     // A run the task goes on from (a stop, an infra end) keeps its passes record for the next try; any other end drops it.
     ...(end.end !== "stopped" && end.end !== "infra" && { pass_record: null }),
     }).where("id", "=", id).where("ended_at", "is", null))).changes === 1;
-    // The run's journal serves only its own next job; a later try starts its stages afresh.
-    if (ended) await q.run(q.k.deleteFrom("main.task_run_stages").where("run_id", "=", id));
+    // The run's journal serves only its own next job; a later try starts its stages afresh. A gate stage still open at an infra
+    // end stays (pruneStages takes it later): its push may have landed before the cut, and the task's next run finds it there
+    // (src/task/session.ts headMovedEnd).
+    if (ended) {
+      const rows = q.k.deleteFrom("main.task_run_stages").where("run_id", "=", id);
+      await q.run(end.end !== "infra" ? rows : rows.where((eb) => eb.not(eb.and([eb("stage", "like", `${GATE_STAGE_PREFIX}%`), eb("result", "is", null)]))));
+    }
     return ended;
   });
 }

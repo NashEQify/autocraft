@@ -444,6 +444,8 @@ export const REPORT_LOST = "the report was lost:";
  * never counts toward the infra bound (INFRA_SAME_MAX, INFRA_GIVE_UP_MAX).
  */
 export const NO_ROOM = "no room:";
+/** What every gate stage's name in a run's journal starts with (src/task/journal.ts gateStage). */
+export const GATE_STAGE_PREFIX = "gate:";
 /** The progress limit a model session was stopped at: no progress for SESSION_LIMIT_DEFAULTS.idleMinutes, or the hard cap. */
 export type SessionLimit = "idle" | "cap";
 /**

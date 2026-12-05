@@ -127,7 +127,7 @@ test("infra ends before the newest outcome do not count toward the overall cap, 
   assert.notEqual(d.type, "cannot", "the ends before the outcome do not cap the task");
 });
 
-test("a fresh run whose head moved to its own push, shown only by its open gate stage and the landed push, ends pushed with the stored report", async () => {
+test("a fresh run whose head moved to its own push, shown only by an open gate stage of the task and the landed push, ends pushed with the stored report, also in a new run after the sweep ended the cut one", async () => {
   const t = await testDatabase();
   const db = await t.open({ app: true });
   const PUSHED = "ccc3333ccc3333ccc3333ccc3333ccc3333ccc33";
@@ -158,10 +158,16 @@ test("a fresh run whose head moved to its own push, shown only by its open gate 
   await addOwnPush(db, { repo: item.repo, number: item.number, from: HEAD, to: PUSHED, action: "fix", lines: 3 }, NOW);
   await landOwnPush(db, { repo: item.repo, number: item.number, to: PUSHED }, NOW);
   const end = await runTask(db, task, run, fixKind, deps);
+  // The cut run ended by the sweep: the task's next run is a new row, and the open stage is in the ended run's journal.
+  await endRun(db, run.id, { end: "infra", layer: "runner", error: "the task was running with no run; the sweep ended its try" }, { at: NOW });
+  const next = await insertRun(db, { taskId: task.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: NOW });
+  const later = await runTask(db, task, next, fixKind, deps);
   await t.close();
-  assert.ok(end.end === "outcome" && end.outcome === "pushed", `the run ended ${end.end}`);
-  assert.equal(end.pushedHead, PUSHED);
-  assert.equal(end.result.summary, "Fix the crash", "the end is the stored report's");
-  assert.deepEqual(end.result.fixedParts, [1, 2], "with the parts its push fixed");
-  assert.ok(!end.result.reportLost);
+  for (const [which, e] of [["the cut run", end], ["the next run", later]] as const) {
+    assert.ok(e.end === "outcome" && e.outcome === "pushed", `${which} ended ${e.end}`);
+    assert.equal(e.pushedHead, PUSHED);
+    assert.equal(e.result.summary, "Fix the crash", `${which}: the end is the stored report's`);
+    assert.deepEqual(e.result.fixedParts, [1, 2], `${which}: with the parts its push fixed`);
+    assert.ok(!e.result.reportLost);
+  }
 });
