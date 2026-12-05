@@ -48,6 +48,26 @@ const run = (argv: string[], stdin?: Buffer, at = root) => {
 
 type Spec = { metadata: { name: string; labels: Record<string, string> }; spec: any };
 
+/**
+ * Reads shell call `id` with shell_status until it reads a final state or the tries run out, and keeps the output of every
+ * read: a read may take part of the output while the command still runs, and the read that sees its end only the rest.
+ * Returns the last read's status line and the output of all reads, joined.
+ */
+async function untilExited(call: (tool: string, args: unknown) => Promise<{ text: string }>, id: number, { waitSec = 2, tries = 60 } = {}) {
+  let status = "";
+  const output: string[] = [];
+  for (let i = 0; i < tries; i++) {
+    const { text } = await call("shell_status", { id, wait_sec: waitSec });
+    const nl = text.indexOf("\n");
+    status = nl < 0 ? text : text.slice(0, nl);
+    const body = nl < 0 ? "" : text.slice(nl + 1);
+    // Reads of the wait for a pod or a slot carry no output of the command.
+    if (/^(running|exited|killed|timed out) /.test(status) && body !== "(no new output)") output.push(body);
+    if (/^(exited|killed|timed out|failed)/.test(status)) break;
+  }
+  return { status, output: output.join("") };
+}
+
 class BuildKube implements Partial<KubeApi> {
   created: Spec[] = [];
   resized = 0;
@@ -242,9 +262,9 @@ test("a foreground command still waiting for room at its bound goes on in the ba
   assert.match((await call("shell_status", { id, wait_sec: 0 })).text, /waiting for cluster room/);
 
   kube.pendingReads = 0;
-  let st = await call("shell_status", { id, wait_sec: 5 });
-  for (let i = 0; i < 10 && /^(running|waiting|the build pod)/.test(st.text); i++) st = await call("shell_status", { id, wait_sec: 2 });
-  assert.match(st.text, /^exited 4 after .*\nchecked/, st.text);
+  const st = await untilExited(call, id);
+  assert.match(st.status, /^exited 4 after/, st.status);
+  assert.ok(st.output.includes("checked"), st.output);
 });
 
 const shellCall = async (args: Record<string, unknown>) => await new WorkspaceSession(db, api, ws).call("shell", args, Number((await db.get(db.k.insertInto("workspace_calls")
@@ -321,9 +341,9 @@ test("an agent workspace's heavy command waits for an agent build slot by its pl
 
   // The other build ends: the command gets the slot, its pod, and runs to its end.
   await db.run(db.k.deleteFrom("agent_build_slots").where("workspace_id", "=", bobWs).where("n", "=", 1));
-  let st = await call("shell_status", { id, wait_sec: 5 });
-  for (let i = 0; i < 15 && !/^exited/.test(st.text); i++) st = await call("shell_status", { id, wait_sec: 2 });
-  assert.match(st.text, /^exited 0 after .*\nagent build/, st.text);
+  const st = await untilExited(call, id);
+  assert.match(st.status, /^exited 0 after/, st.status);
+  assert.ok(st.output.includes("agent build"), st.output);
 
   const pod = kube.created.at(-1)!;
   assert.equal(pod.spec.priorityClassName, "craft-session-build");
@@ -360,14 +380,39 @@ test("a background command waiting for an agent build slot survives a runner res
   await next.resumeBuilds();
   const call = async (tool: string, a: unknown) => await next.call(tool, a, await newRow(tool, a));
   let st = await call("shell_status", { id, wait_sec: 0 });
-  for (let i = 0; i < 5 && !/agent build slot/.test(st.text); i++) st = await call("shell_status", { id, wait_sec: 1 });
+  for (let i = 0; i < 20 && !/agent build slot/.test(st.text); i++) st = await call("shell_status", { id, wait_sec: 1 });
   assert.match(st.text, /^waiting for an agent build slot: 1st in line.*the command has not started/, st.text);
   assert.equal(kube.created.length, before, "no pod while it has no slot");
 
   await db.run(db.k.deleteFrom("agent_build_slots").where("workspace_id", "=", bobWs).where("n", "=", 2));
-  for (let i = 0; i < 15 && !/^exited/.test(st.text); i++) st = await call("shell_status", { id, wait_sec: 2 });
-  assert.match(st.text, /^exited 0 after .*\nresumed\nfrom stdin/, st.text);
+  const done = await untilExited(call, id);
+  assert.match(done.status, /^exited 0 after/, done.status);
+  assert.ok(done.output.includes("resumed\nfrom stdin"), done.output);
   assert.ok(kube.created.at(-1)!.spec.containers[0].command.join(" ").includes("x".repeat(3000)), "the whole command ran");
+});
+
+test("a shell_status whose wait sees the build pod start the command waits the rest of wait_sec for its end, and returns all its output in one read", async () => {
+  const agent = await createWorkspace(db, { repo: "open-app", baseSha: "a".repeat(40), envId: "pods", owner: "agent:dave" });
+  await moveWorkspace(db, agent, ["requested"], "ready", { pod: "ws-1", pvc: "ws-1", node: "node-a" });
+  await db.run(db.k.updateTable("workspaces").set({ next_call: 6500 }).where("id", "=", agent));
+  await db.run(db.k.deleteFrom("settings").where("key", "=", "agent_build_slots"));
+  await db.run(db.k.insertInto("settings").values({ key: "agent_build_slots", value: "1" }));
+  const at = new Date().toISOString();
+  await db.run(db.k.insertInto("agent_build_slots").values({ workspace_id: bobWs, n: 5, env_id: "pods", login: "bob", state: "granted", created_at: at, granted_at: at, seen_at: at }));
+  // It runs for longer than the wait's own reads are apart, so one of them sees it running.
+  writeFileSync(join(root, "src/test-wait.sh"), "echo early\nsleep 3\necho late\n");
+  const session = new WorkspaceSession(db, api, agent);
+  const call = async (tool: string, args: unknown) => await session.call(tool, args, Number((await db.get(db.k.insertInto("workspace_calls")
+    .values({ workspace_id: agent, tool, args: JSON.stringify(args), state: "queued", created_at: new Date().toISOString() }).returning("id")))!.id));
+  kube.pendingReads = 0;
+  const started = await call("shell", { command: "sh ./test-wait.sh", background: true });
+  assert.ok(!started.isError, started.text);
+  const { id } = JSON.parse(started.text) as { id: number };
+
+  await db.run(db.k.deleteFrom("agent_build_slots").where("workspace_id", "=", bobWs).where("n", "=", 5));
+  const st = await call("shell_status", { id, wait_sec: 30 });
+  assert.match(st.text, /^exited 0 after/, st.text);
+  assert.ok(st.text.includes("early\nlate"), st.text);
 });
 
 /** An agent workspace of `login` whose call numbers start at `from`, its rows, and a background command waiting for a slot whose runner ended. */
