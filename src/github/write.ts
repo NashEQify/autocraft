@@ -672,6 +672,15 @@ export async function ghEditComment(w: Writer, g: CommentGrant, exec: Exec, acti
     ["api", "-X", "PATCH", `repos/${slugOf(o.repo)}/issues/comments/${o.commentId}`, "-F", "body=@-"], body);
 }
 
+/** Replaces an issue's title and body (`gh issue edit`); `action` is the audit action of the caller's stage. */
+export async function ghEditIssue(w: Writer, g: Grant, exec: Exec, action: string, o: { repo: string; number: number; title: string; body: string }, note: Note, details: Details = {}): Promise<ExecResult> {
+  covers(g, o.repo, o.number);
+  exec = await laneExec(w, g, exec);
+  const body = posted(note, o.body), title = scrub(o.title);
+  return viaGh(w, idOf(w, g), exec, action, refOf(o.repo, o.number), { ...details, title, text: body },
+    ["issue", "edit", String(o.number), "--repo", `${slugOf(o.repo)}`, "--title", title, "--body-file", "-"], body);
+}
+
 /** A PR description's text as compared: line ends as `\n`. */
 const lf = (s: string): string => s.replace(/\r\n?/g, "\n");
 
