@@ -23,11 +23,13 @@ import { rootSection } from "../loop-sections.ts";
  * Connections per process role. Each process that listens holds one more outside its pool, except the runner's worker and job
  * processes, which listen through the runner (src/db/ipc-listener.ts). Jobs run in the runner's worker pool (src/runner/pool.ts)
  * hold no connection of their own: W workers x 8 pool, plus up to EXCLUSIVE_AT_ONCE lock connections each, within the runner's
- * worker budget (src/runner/pool.ts poolSize, AUTOCRAFT_DB_CONNECTIONS_RUNNER), flat in the number of jobs. A job in a process of its own (`runner_pool_steps` leaves its step out) holds 1. The
- * dashboard 8 + 4 + 2 listeners, runner 4 + 1, planner 2 and periodic 2 + 1 come to about 24 per replica.
+ * worker budget (src/runner/pool.ts poolSize, AUTOCRAFT_DB_CONNECTIONS_RUNNER), flat in the number of jobs. A job in a process of its own (`runner_pool_steps` leaves its step out) holds 1.
+ * A job worker (`jobworker`, src/jobworker/main.ts) runs its jobs in its own process: 8 pool, its one listening connection and up
+ * to EXCLUSIVE_AT_ONCE lock connections, so the connections grow with the workers, not with the jobs they run.
+ * The dashboard 8 + 4 + 2 listeners, runner 4 + 1, planner 2 and periodic 2 + 1 come to about 24 per replica.
  */
-export const POOL_MAX: Record<DbRole, number> = { dashboard: 8, "dashboard-remote": 4, runner: 4, worker: 8, job: 1, planner: 2, periodic: 2, cli: 1 };
-/** Db.exclusive lock connections a worker process holds at once (each lock takes a connection of its own): later ones wait their turn. */
+export const POOL_MAX: Record<DbRole, number> = { dashboard: 8, "dashboard-remote": 4, runner: 4, worker: 8, jobworker: 8, job: 1, planner: 2, periodic: 2, cli: 1 };
+/** Db.exclusive lock connections a worker or job worker process holds at once (each lock takes a connection of its own): later ones wait their turn. */
 export const EXCLUSIVE_AT_ONCE = 2;
 
 /** Up to `n` holders at once: `take` waits up to `ms` for a turn and returns what gives it back (once). */
@@ -843,10 +845,10 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
     loneRowWrite: () => !!opts.rowWrites && !fenceSql(),
     exclusiveLock: async (name: string, waitMs: number) => {
       // A connection of its own, outside the pool (a job's pool has one connection), closed with the lock: closing the
-      // session releases it, and so does the server when this process dies (SERVER_KEEPALIVE). A worker process runs many
-      // jobs, so its lock connections are capped (EXCLUSIVE_AT_ONCE); the wait for a turn counts toward `waitMs`.
+      // session releases it, and so does the server when this process dies (SERVER_KEEPALIVE). A worker or job worker process runs
+      // many jobs, so its lock connections are capped (EXCLUSIVE_AT_ONCE); the wait for a turn counts toward `waitMs`.
       const t0 = Date.now();
-      const turn = opts.role === "worker" ? await lockTurns.take(waitMs) : () => {};
+      const turn = opts.role === "worker" || opts.role === "jobworker" ? await lockTurns.take(waitMs) : () => {};
       const wait = Math.max(1, Math.floor(waitMs - (Date.now() - t0)));
       const c = new pg.Client({ connectionString: pgConnectionString(url), application_name: "autocraft-lock", keepAlive: true, keepAliveInitialDelayMillis: CLIENT_KEEPALIVE_MS, connectionTimeoutMillis: 10_000, query_timeout: wait + 5_000 });
       let held = false;

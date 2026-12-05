@@ -22,7 +22,7 @@ import type { LockKind } from "./lock-stats.ts";
 export type Dialect = "sqlite" | "postgres";
 
 /** What a process (or worker thread) uses its handle for; on Postgres it sets the connection pool size. */
-export type DbRole = "dashboard" | "dashboard-remote" | "runner" | "worker" | "job" | "planner" | "periodic" | "cli";
+export type DbRole = "dashboard" | "dashboard-remote" | "runner" | "worker" | "jobworker" | "job" | "planner" | "periodic" | "cli";
 
 /** The table types Kysely queries are checked against, generated from the migrated schema (scripts/gen-db-types.ts). */
 export type { DB } from "./types.ts";

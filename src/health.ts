@@ -19,11 +19,14 @@ export async function serveHealth(req: IncomingMessage, res: ServerResponse, rea
   return true;
 }
 
-/** A listener that serves only the probes (AUTOCRAFT_HEALTH_LISTEN, host:port). */
-export async function startHealthServer(listen: string, ready: () => Promise<boolean>, state?: () => string): Promise<{ url: string; close: () => Promise<void> }> {
+/**
+ * A listener that serves only the probes (AUTOCRAFT_HEALTH_LISTEN, host:port), and `extra`'s routes: it is tried on each other
+ * request and answers true when it served it.
+ */
+export async function startHealthServer(listen: string, ready: () => Promise<boolean>, state?: () => string, extra?: (req: IncomingMessage, res: ServerResponse) => Promise<boolean>): Promise<{ url: string; close: () => Promise<void> }> {
   const { host, port } = parseListen(listen);
   const server: Server = createServer({ requestTimeout: 10_000, headersTimeout: 5_000, maxHeaderSize: 4 * 1024 }, (req, res) => {
-    void serveHealth(req, res, ready, state).then((served) => {
+    void serveHealth(req, res, ready, state).then(async (served) => served || (extra ? await extra(req, res) : false)).then((served) => {
       if (served) return;
       res.writeHead(404, { ...PROBE_HEADERS, "content-type": "text/plain; charset=utf-8" });
       res.end("not found\n");

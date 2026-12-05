@@ -1,5 +1,5 @@
-// Jobs share worker processes (src/runner/pool.ts), so module state a job's code changes is shared by every job of its worker.
-// This scan lists the module-level mutable state reachable from the worker's entry: `let`/`var` bindings, `const` object and
+// Jobs share worker processes (src/runner/pool.ts) and job worker processes (src/jobworker/main.ts), so module state a job's code
+// changes is shared by every job of its process. This scan lists the module-level mutable state reachable from their entries: `let`/`var` bindings, `const` object and
 // array literals and class instances (`new X(...)`); constants in UPPER_CASE or typed Readonly* are left out. Each must be in ALLOWED with why sharing it is safe, or
 // move into the job's scope (src/runner/job-scope.ts `scoped`).
 import assert from "node:assert/strict";
@@ -8,7 +8,7 @@ import { dirname, relative, resolve } from "node:path";
 import { test } from "node:test";
 
 const ROOT = resolve(import.meta.dirname, "..");
-const ENTRY = "src/runner/worker-main.ts";
+const ENTRIES = ["src/runner/worker-main.ts", "src/jobworker/main.ts"];
 
 /** Read-through memos and TTL caches keyed by their input: any job may use another's answer, as a later read would. */
 const CACHE = "cache keyed by its input";
@@ -283,10 +283,10 @@ const ALLOWED: Record<string, string> = {
   "worker/node.ts:out": SCRIPT,
 };
 
-/** The src files reachable from `entry` by static and literal dynamic imports (type-only imports left out). */
-function reachable(entry: string): Set<string> {
+/** The src files reachable from `entries` by static and literal dynamic imports (type-only imports left out). */
+function reachable(entries: readonly string[]): Set<string> {
   const seen = new Set<string>();
-  const queue = [resolve(ROOT, entry)];
+  const queue = entries.map((e) => resolve(ROOT, e));
   while (queue.length) {
     const f = queue.pop()!;
     if (seen.has(f) || !existsSync(f)) continue;
@@ -325,7 +325,7 @@ function declared(rest: string): string[] {
 /** `file:name` of each module-level mutable binding of the reachable files. */
 function mutableGlobals(): string[] {
   const out: string[] = [];
-  for (const f of [...reachable(ENTRY)].sort()) {
+  for (const f of [...reachable(ENTRIES)].sort()) {
     const rel = relative(resolve(ROOT, "src"), f);
     for (const line of readFileSync(f, "utf8").split("\n")) {
       const v = /^(?:export )?(?:let|var) (.*)$/.exec(line);
