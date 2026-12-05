@@ -302,6 +302,35 @@ test("a review cut off while its passes run takes back their calls, asks none ag
   await t.close();
 });
 
+test("a review resumed from merged candidates saved before cleared claims were kept goes on to the integrator with its candidates", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, CLAIMED);
+  const config = { specialists: { model: "haiku", count: 2, lenses: "split" }, integrator: { model: "opus", ownPass: true }, effort: "high", tools: { ra: false } };
+  const leak = { title: "Handle leaked on the error path", detail: "d", file: "src/a.rs", line: 10, id: "c1", passes: 2 };
+  // The shape a run saved before this change: merged has no cleared list.
+  const saved = {
+    run: { name: "arm-c*", config }, done: {},
+    merged: { listed: [leak], total: 1, calls: [{ step: "specialist", model: "haiku", effort: "high", ms: 5, cost: 0.01, candidates: 1 }, { step: "specialist", model: "haiku", effort: "high", ms: 5, cost: 0.01, candidates: 1 }], unread: [{ files: [] }, { files: [] }] },
+  };
+  const diff = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-old\n+new\n";
+  const base: KindModule = {
+    kind: "review", seed: () => ({ at: "head", ref: null }), prompt: () => "review", scopeSentence: () => null,
+    end: (_t, r) => ({ end: "outcome", outcome: r.outcome, result: { summary: r.summary } }) as never,
+  };
+  let turns = 0;
+  const plan = await reviewPasses(db, {
+    task, input: { task, item: { title: "Change", body: "", comments: [] }, diff, ciLogs: [], instruction: "", parts: [], ownerStatements: [], earlier: null, context: null },
+    saved, save: async () => {}, place: async () => {}, treeChanged: () => false, stalled: async () => null, withdraw: async () => {},
+    turn: async () => { turns++; throw new Error("no pass runs again"); },
+  }, base);
+  assert.ok(plan && "prompt" in plan, "the review goes on to the integrator");
+  assert.equal(turns, 0, "no pass runs again");
+  assert.equal(plan.as?.promptId, "task.review.integrate");
+  assert.ok(plan.prompt.includes("<candidates>") && plan.prompt.includes(leak.title), "the integrator's prompt has its candidates");
+  assert.ok(!plan.prompt.includes("<cleared>"), "and no cleared block, as none was saved");
+  await t.close();
+});
 
 /**
  * A review task whose run, in a job of `job` (inserted running), queued a call that Bob's Task Runner leased; the job's process is
