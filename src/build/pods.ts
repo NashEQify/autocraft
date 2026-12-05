@@ -380,7 +380,7 @@ export const CACHE_STEP_WRAPPER = [
   COPY_SOURCE,
   "if command -v sccache >/dev/null 2>&1; then",
   '  if b=$(command -v bash); then',
-  `    printf '%s\\n' "#!$b" 'exec env "CARGO_TERM_COLOR=$AUTOCRAFT_CI_TERM_COLOR" sccache "$@"' > /tmp/.rustc-wrapper && chmod 755 /tmp/.rustc-wrapper && export RUSTC_WRAPPER=/tmp/.rustc-wrapper`,
+  `    printf '%s\\n' "#!$b" 'if [ -n "\${AUTOCRAFT_RUSTC_DROP_JOBS:-}" ] && [ "\${CARGO_BUILD_JOBS:-}" = "$AUTOCRAFT_RUSTC_DROP_JOBS" ]; then unset CARGO_BUILD_JOBS; fi' 'exec env "CARGO_TERM_COLOR=$AUTOCRAFT_CI_TERM_COLOR" sccache "$@"' > /tmp/.rustc-wrapper && chmod 755 /tmp/.rustc-wrapper && export RUSTC_WRAPPER=/tmp/.rustc-wrapper`,
   '  else echo "the toolchain image has no bash: the compile cache wrapper cannot run, so this step builds without the compile cache" >&2; fi',
   'else echo "the toolchain image has no sccache: this step builds without the compile cache" >&2; fi',
   PEAK_START,
@@ -399,7 +399,7 @@ export const WARM_STEP_WRAPPER = [
   'if [ -z "${SCCACHE_WEBDAV_ENDPOINT:-}" ]; then echo "the CI gate names no cache version: this step builds without the compile cache" >&2',
   "elif command -v sccache >/dev/null 2>&1; then",
   '  if b=$(command -v bash); then',
-  `    printf '%s\n' "#!$b" 'exec env -u CARGO_NET_OFFLINE "CARGO_TERM_COLOR=$AUTOCRAFT_CI_TERM_COLOR" sccache "$@"' > /tmp/.rustc-wrapper && chmod 755 /tmp/.rustc-wrapper && export RUSTC_WRAPPER=/tmp/.rustc-wrapper`,
+  `    printf '%s\n' "#!$b" 'if [ -n "\${AUTOCRAFT_RUSTC_DROP_JOBS:-}" ] && [ "\${CARGO_BUILD_JOBS:-}" = "$AUTOCRAFT_RUSTC_DROP_JOBS" ]; then unset CARGO_BUILD_JOBS; fi' 'exec env -u CARGO_NET_OFFLINE "CARGO_TERM_COLOR=$AUTOCRAFT_CI_TERM_COLOR" sccache "$@"' > /tmp/.rustc-wrapper && chmod 755 /tmp/.rustc-wrapper && export RUSTC_WRAPPER=/tmp/.rustc-wrapper`,
   '  else echo "the toolchain image has no bash: the compile cache wrapper cannot run, so this step builds without the compile cache" >&2; fi',
   'else echo "the toolchain image has no sccache: this step builds without the compile cache" >&2; fi',
   PEAK_START,
@@ -588,16 +588,52 @@ export const planCpu = (s: KubeSettings, cpu: StepCpu | null | undefined, plan: 
   Math.max(stepCpu(s, null, ""), ...plan.map((p) => stepCpu(s, cpu, p)));
 
 /**
- * A step container's resources; `extraMemory` bytes (the in-memory warm target) are added to its memory request and limit.
- * `cpuM`: its CPU request in millicores (stepCpu); the environment's cpuRequest without one.
+ * A plan step container's CPU limit in millicores for a request of `requestM`: twice the request, at most the environment's
+ * cpuLimit and never below the request. Builds and test runs stop getting faster a little above the cores they ask for, and an
+ * unbounded step takes CPU its node promised to other pods.
+ */
+export const stepCpuLimitM = (s: KubeSettings, requestM: number): number =>
+  Math.max(requestM, Math.min(2 * requestM, Math.ceil(quantity(s.cpuLimit) * 1000)));
+/**
+ * The cargo job and Rust test-thread counts of a plan step container with a request of `requestM` millicores: the request's
+ * cores, for each variable the step's own env (`env`) does not set, so a repository that pins one keeps its value. (nextest
+ * follows the container's CPU quota by itself.) With CARGO_BUILD_JOBS set here, AUTOCRAFT_RUSTC_DROP_JOBS carries the same
+ * value: the rustc wrappers drop CARGO_BUILD_JOBS while it still equals it, because sccache keys a compile on every CARGO_*
+ * variable and a pod-size-dependent value would split the compile cache from the CI runners' entries and between pod sizes;
+ * the launcher reads it back as the job count the run had (stepJobs).
+ */
+export function stepThreadEnv(requestM: number, env: Record<string, string>): Record<string, string> {
+  const n = String(Math.max(1, Math.ceil(requestM / 1000)));
+  const out: Record<string, string> = {};
+  if (!Object.hasOwn(env, "CARGO_BUILD_JOBS")) Object.assign(out, { CARGO_BUILD_JOBS: n, AUTOCRAFT_RUSTC_DROP_JOBS: n });
+  if (!Object.hasOwn(env, "RUST_TEST_THREADS")) out.RUST_TEST_THREADS = n;
+  return out;
+}
+/** The cargo job count a step container's env gave it (stepThreadEnv); null when the repository set its own. */
+export function stepJobs(env: readonly { name: string; value?: string }[] | undefined): number | null {
+  const v = (name: string) => env?.find((e) => e.name === name)?.value;
+  const n = Number(v("AUTOCRAFT_RUSTC_DROP_JOBS"));
+  return Number.isInteger(n) && n > 0 && v("CARGO_BUILD_JOBS") === String(n) ? n : null;
+}
+/**
+ * A container's resources in a step pod; `extraMemory` bytes (the in-memory warm target) are added to its memory request and
+ * limit. `cpuM`: a plan step's CPU request in millicores (stepCpu, at most the pod's cpuCap), whose limit is stepCpuLimitM;
+ * without one (the AutoCraft-image warm containers), the environment's cpuRequest (at most `cap`) and cpuLimit.
  */
 function stepResources(s: KubeSettings, m: StepMemory | null | undefined, extraMemory = 0, cpuM?: number, cap?: number): Resources {
   const mem = stepMemory(s, m);
-  if (cap !== undefined) cpuM = Math.min(cap, cpuM ?? Math.ceil(quantity(s.cpuRequest) * 1000));
   const memory = (q: string) => (extraMemory ? String(Math.ceil(quantity(q) + extraMemory)) : q);
+  const ephemeral = { requests: s.ephemeralRequest, limits: s.ephemeralLimit };
+  if (cpuM !== undefined) {
+    return {
+      requests: { cpu: `${cpuM}m`, memory: memory(mem.request), "ephemeral-storage": ephemeral.requests },
+      limits: { cpu: `${stepCpuLimitM(s, cpuM)}m`, memory: memory(mem.limit), "ephemeral-storage": ephemeral.limits },
+    };
+  }
+  const requestCpu = cap === undefined ? s.cpuRequest : `${Math.min(cap, Math.ceil(quantity(s.cpuRequest) * 1000))}m`;
   return {
-    requests: { cpu: cpuM === undefined ? s.cpuRequest : `${cpuM}m`, memory: memory(mem.request), "ephemeral-storage": s.ephemeralRequest },
-    limits: { cpu: s.cpuLimit, memory: memory(mem.limit), "ephemeral-storage": s.ephemeralLimit },
+    requests: { cpu: requestCpu, memory: memory(mem.request), "ephemeral-storage": ephemeral.requests },
+    limits: { cpu: s.cpuLimit, memory: memory(mem.limit), "ephemeral-storage": ephemeral.limits },
   };
 }
 
@@ -899,10 +935,11 @@ export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskSt
       : { ...(offline ? prepared.env : {}), ...(mp ? mp.env : {}), HOME: "/tmp", CARGO_HOME: "/cache/cargo", CARGO_TARGET_DIR: "/target", CI: "1" };
     if (c.s.display && !writing) Object.assign(env, renderEnv(c.s.arch));
     if (step.postgres) Object.assign(env, POSTGRES_ENV);
-    return container(stepContainer(i), image, stepResources(c.s, c.memory, extraMemory ?? copyMemory ?? 0, stepCpu(c.s, c.cpu, step), c.cpuCap), {
+    const cpuM = Math.min(c.cpuCap ?? Infinity, stepCpu(c.s, c.cpu, step));
+    return container(stepContainer(i), image, stepResources(c.s, c.memory, extraMemory ?? copyMemory ?? 0, cpuM), {
       command: ["/bin/sh", "-c", writing && ci ? WARM_STEP_WRAPPER : cached(step) ? CACHE_STEP_WRAPPER : STEP_WRAPPER, "step", String(stepCap(c.s, step)), ...step.cmd],
       workingDir: ci ? checkout : "/src",
-      env: [...envList(env), ...(writing && cached(step) ? writerEnv(c.s.writerSecret!, "SCCACHE_WEBDAV_USERNAME", "SCCACHE_WEBDAV_PASSWORD") : [])],
+      env: [...envList({ ...stepThreadEnv(cpuM, env), ...env }), ...(writing && cached(step) ? writerEnv(c.s.writerSecret!, "SCCACHE_WEBDAV_USERNAME", "SCCACHE_WEBDAV_PASSWORD") : [])],
       volumeMounts: mounts,
     });
   });

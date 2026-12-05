@@ -1,6 +1,6 @@
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import assert from "node:assert/strict";
-import { claimJob, claimReady, clearLeases, expiredHolds, loadHeldLeaseKeys, loadJobs, markResumed, releaseJobHold, releaseLeases, renewJobHolds, takeLeases, type ClaimRules, type ReadyJob } from "../../src/data/jobs/index.ts";
+import { claimJob, claimReady, clearLeases, expiredHolds, loadHeldLeaseKeys, loadJobs, markResumed, releaseJobHold, releaseLeases, renewJobHolds, serverNowIso, takeLeases, type ClaimRules, type ReadyJob } from "../../src/data/jobs/index.ts";
 import { queryDb } from "../../src/db/query-db.ts";
 import { expectFlat } from "../helpers/query-count.ts";
 import { both, flat, seedJobs } from "./jobs-fixture.ts";
@@ -33,8 +33,13 @@ both("a claim takes the job's lease under a new claim number; once another proce
   assert.notEqual(first, null);
   const held = (await loadJobs(db, [id!])).get(id!)!;
   assert.equal(held.held_by, "pod-a:1");
-  assert.deepEqual(await renewJobHolds(db, "pod-a:1", [{ id: id!, epoch: first! }], Date.now() + 60_000), [], "the holder renews its own lease");
-  assert.ok((await loadJobs(db, [id!])).get(id!)!.held_until! > held.held_until!, "the renewal moved the lease's end later");
+  assert.ok(held.held_until! > await serverNowIso(db), "the claim's lease runs ahead of the server's clock");
+  const q = queryDb(db);
+  const past = new Date(Date.now() - 1000).toISOString();
+  await q.run(q.k.updateTable("jobs").set({ held_until: past }).where("id", "=", id!));
+  assert.deepEqual(await renewJobHolds(db, "pod-a:1", [{ id: id!, epoch: first! }]), [], "the holder renews its own lease");
+  const renewed = (await loadJobs(db, [id!])).get(id!)!.held_until!;
+  assert.ok(renewed > past && renewed > await serverNowIso(db), "the renewal moved the lease's end later, ahead of the server's clock");
   assert.deepEqual(await renewJobHolds(db, "pod-b:1", [{ id: id!, epoch: first! }]), [id], "another process renews nothing");
   // The holder gives the job up at its stop; another process claims it.
   assert.equal((await markResumed(db, [{ id: id!, kind: "handover" }])).length, 1);
@@ -60,6 +65,28 @@ both("expiredHolds finds running jobs whose lease ran out, not one still held or
   return null;
 });
 
+/** Runs `fn` with this process's clock (Date) `skewMs` off the real time; the database's clock stays right. */
+async function withSkewedClock<T>(skewMs: number, fn: () => Promise<T>): Promise<T> {
+  mock.timers.enable({ apis: ["Date"], now: Date.now() + skewMs });
+  try {
+    return await fn();
+  } finally {
+    mock.timers.reset();
+  }
+}
+
+both("job leases are written and judged on the server's clock: a process whose clock runs fast or slow agrees on a live lease", async (db) => {
+  const [fastRead, slowClaim] = await seedJobs(db, [{ step: "review", repo: "app" }, { step: "review", repo: "lib" }]);
+  const rules = (repo: string) => ({ step: "review", repo, number: null, cap: null, mutexSteps: [], logPath: "/tmp/x.log" });
+  assert.notEqual(await claimJob(db, { ...rules("app"), id: fastRead!, holder: "pod-a:1" }), null);
+  // A claim made by a process whose clock runs 5 minutes slow still takes a lease that has not already run out.
+  assert.notEqual(await withSkewedClock(-300_000, () => claimJob(db, { ...rules("lib"), id: slowClaim!, holder: "pod-b:1" })), null);
+  assert.ok((await loadJobs(db, [slowClaim!])).get(slowClaim!)!.held_until! > await serverNowIso(db), "the slow process's lease runs ahead of the server's clock");
+  // A process whose clock runs 5 minutes fast finds neither lease run out.
+  assert.deepEqual(await withSkewedClock(300_000, () => expiredHolds(db)), []);
+  return null;
+});
+
 both("claimReady: two holders claim disjoint jobs, at once too, and a job whose work another claim took stays queued", async (db) => {
   const ids = await seedJobs(db, [
     { step: "review", repo: "app" }, { step: "review", repo: "app" }, { step: "review", repo: "lib" }, { step: "review", repo: "web" }, { step: "sync", repo: null }, { step: "review", repo: "doc" },
@@ -76,4 +103,24 @@ both("claimReady: two holders claim disjoint jobs, at once too, and a job whose 
   assert.equal(claimed.length, ids.length - 1);
   assert.deepEqual(await claimReady(db, { holder: "pod-c:1", limit: 3, rules: () => null }), [], "a holder that runs none of the steps claims nothing");
   return claimed.length;
+});
+
+both("claimReady reads past full pages of blocked or unclaimable queued rows", async (db) => {
+  // For limit 1 a page is 4 rows: 8 reviews of `app` blocked by the running one fill two pages, 4 rows rules leave queued a third.
+  const ids = await seedJobs(db, [
+    { step: "review", repo: "app", state: "running" },
+    ...Array.from({ length: 8 }, () => ({ step: "review", repo: "app" })),
+    ...Array.from({ length: 4 }, (_, i) => ({ step: "other", repo: `o${i}` })),
+    { step: "review", repo: "lib" }, { step: "review", repo: "web" },
+  ]);
+  const lib = ids.length - 2, web = ids.length - 1;
+  const rules = (j: ReadyJob): ClaimRules | null => (j.step === "other" ? null : { step: j.step, repo: j.repo, number: null, cap: null, mutexSteps: [], logPath: `/tmp/job-${j.id}.log` });
+  const at = (jobs: { id: number }[]): number[] => jobs.map((j) => ids.indexOf(j.id));
+  const first = at(await claimReady(db, { holder: "pod-a:1", limit: 1, rules }));
+  assert.deepEqual(first, [lib], "the claimable job behind the blocked and unclaimable rows is claimed");
+  const rows = await loadJobs(db, ids);
+  assert.deepEqual(ids.slice(1).map((id) => rows.get(id)!.state), ids.slice(1).map((_, i) => (i + 1 === lib ? "running" : "queued")), "the rest stays queued");
+  const second = at(await claimReady(db, { holder: "pod-a:1", limit: 1, rules }));
+  assert.deepEqual(second, [web]);
+  return [first, second];
 });
