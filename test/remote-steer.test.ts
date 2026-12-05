@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { addLogin } from "../src/access.ts";
+import { writeSetting } from "../src/data/control/index.ts";
 import { createToken } from "../src/dash/mcp/tokens.ts";
 import { HttpError } from "../src/dash/server/util.ts";
 import { bundleOf, claimCall, enqueueCall, expireLeases, leaseHeartbeat, parseClaim, steerable, submitCall, withdrawCall, type Caller } from "../src/remote/calls.ts";
@@ -18,6 +19,8 @@ import { putRepos } from "./helpers/repos.ts";
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "remote-steer-"));
 const db = await connectDb(join(dir, "t.db"));
+// Steering mode is off by default (call_steering); these tests cover it switched on.
+await writeSetting(db, "call_steering", "1");
 after(async () => {
   await db.close();
   rmSync(dir, { recursive: true, force: true });
