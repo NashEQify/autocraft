@@ -223,6 +223,58 @@ test("a failing step ends the task without running later pods", async () => {
   assert.equal(kube.pods.size, 0);
 });
 
+test("the steps of a parallel run are one pod's concurrent containers; the next step waits for all of them, and a failure in any one fails the task", async () => {
+  const plan = [
+    { name: "fetch deps", cmd: ["cargo", "fetch"], network: "fetch" as const, timeoutSec: 600 },
+    { name: "a", cmd: ["true"], network: "none" as const, timeoutSec: 600, parallel: "x" },
+    { name: "b", cmd: ["true"], network: "none" as const, timeoutSec: 900, parallel: "x", cpuFromRequest: true },
+    { name: "after", cmd: ["true"], network: "none" as const, timeoutSec: 600 },
+  ];
+  const task = { step: "verify", repo: "open-app", headSha: SHA, requires: { os: "linux" as const, toolchains: ["rust-stable"] } };
+  await assert.rejects(createTask(db, { ...task, plan: [{ ...plan[0]!, parallel: "x" }, plan[1]!, plan[2]!] }), /parallel is only for offline steps/);
+  await assert.rejects(createTask(db, { ...task, plan: [plan[1]!, plan[3]!, plan[2]!] }), /must be consecutive/);
+  /** A task's pod of its parallel run, after its task, source and fetch pods. */
+  const toRun = async (id: number): Promise<Pod> => {
+    await pass();
+    kube.end(kube.only(id));
+    await pass();
+    kube.end(kube.only(id), { source: { exitCode: 0, message: JSON.stringify({ ok: true, env: {}, mounts: [], packages: [], checkouts: [] }) } });
+    await pass();
+    kube.end(kube.only(id));
+    await pass();
+    return kube.only(id);
+  };
+  type C = { name: string; resources: { requests: { cpu: string } }; env: { name: string; value: string }[] };
+
+  const failing = await createTask(db, { ...task, plan });
+  const pod = await toRun(failing);
+  assert.deepEqual(pod.spec.initContainers.map((x: C) => x.name), ["disk"], "nothing of the run waits on another step");
+  assert.deepEqual(pod.spec.containers.map((x: C) => x.name), ["step-1", "step-2"], "the run's steps start together; the step after it is not in this pod");
+  const [a, b] = pod.spec.containers as C[];
+  assert.ok(quantity(b!.resources.requests.cpu) > quantity(a!.resources.requests.cpu), "each step has its own CPU request");
+  for (const c of [a!, b!]) assert.equal(Number(envOf(c).CARGO_BUILD_JOBS), Math.ceil(quantity(c.resources.requests.cpu)), "and job count from it");
+  assert.ok(pod.spec.activeDeadlineSeconds < plan[1]!.timeoutSec + plan[2]!.timeoutSec, "the deadline counts the run's longest step, not their sum");
+
+  kube.end(pod, { "step-2": { exitCode: 1 } });
+  await pass();
+  const failed = (await getTask(db, failing))!;
+  assert.equal(failed.state, "failed");
+  assert.match(failed.summary ?? "", /b failed \(exit 1\)/);
+  assert.deepEqual(failed.results.map((r) => [r.step, r.exitCode]), [["fetch deps", 0], ["a", 0], ["b", 1]], "every step of the run keeps its result");
+  assert.equal(kube.pods.size, 0, "the step after the run never starts");
+
+  const passing = await createTask(db, { ...task, plan });
+  kube.end(await toRun(passing));
+  await pass();
+  const next = kube.only(passing);
+  assert.deepEqual(next.spec.containers.map((x: C) => x.name), ["step-3"], "the step after the run starts once all of it passed");
+  kube.end(next);
+  await pass();
+  const done = (await getTask(db, passing))!;
+  assert.equal(done.state, "done");
+  assert.deepEqual(done.results.map((r) => r.step), ["fetch deps", "a", "b", "after"]);
+});
+
 test("a task whose pod disappears is requeued once, then failed", async () => {
   const id = await createTask(db, { step: "verify", repo: "open-app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [{ name: "t", cmd: ["true"], network: "none", timeoutSec: 60 }] });
   await pass();

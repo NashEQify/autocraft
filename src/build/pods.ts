@@ -5,7 +5,9 @@
 //   stage 1  source   AutoCraft image, network `fetch`: source tarball, patch, CI gate inputs; reports them in its termination message
 //   stage 2+ steps    toolchain image, one pod per run of consecutive plan steps with the same network mode (`fetch`, `mirror` or `none`);
 //                     each step is a container (ordered init containers, the last one the pod's container), so the runner
-//                     reads exit codes, OOM kills and times from pod status and output from the pod log
+//                     reads exit codes, OOM kills and times from pod status and output from the pod log. A parallel run (offline
+//                     steps with one `parallel` key) ends its pod: its steps are the pod's regular containers, which start together
+//                     after the init containers, and the next step gets a new pod once all of them have ended
 //   last     upload   AutoCraft image, network `api`: uploads the artifacts of the steps that ran (only when a step names any)
 // The pod key reaches only the `api` pods, which run no repository code; it can fetch the task and upload artifacts,
 // never report a result. `none` pods have no egress; `fetch` pods reach DNS and public 80/443; `mirror` pods reach only the
@@ -226,15 +228,42 @@ export const PULL_REASONS = new Set(["ErrImagePull", "ImagePullBackOff", "Invali
 
 export type Group = { network: TaskStep["network"]; steps: number[] };
 
-/** Runs of consecutive steps with the same network mode. */
+/**
+ * The parallel runs of a plan: each run of consecutive steps with the same `parallel` key and at least two steps, as plan
+ * indexes in order (src/build/tasks.ts parsePlan accepts the key only on consecutive offline steps).
+ */
+export function parallelRuns(plan: readonly { parallel?: string }[]): number[][] {
+  const out: number[][] = [];
+  plan.forEach((s, i) => {
+    if (!s.parallel) return;
+    const last = out[out.length - 1];
+    if (last && last[last.length - 1] === i - 1 && plan[i - 1]!.parallel === s.parallel) last.push(i);
+    else out.push([i]);
+  });
+  return out.filter((r) => r.length >= 2);
+}
+
+/**
+ * Runs of consecutive steps with the same network mode; a parallel run (parallelRuns) ends its group, so the step after it
+ * starts in a new pod only when every step of the run has ended.
+ */
 export function groupsOf(plan: TaskStep[]): Group[] {
+  const ends = new Set(parallelRuns(plan).map((r) => r[r.length - 1]!));
   const out: Group[] = [];
   plan.forEach((s, i) => {
     const last = out[out.length - 1];
-    if (last && last.network === s.network) last.steps.push(i);
+    if (last && last.network === s.network && !ends.has(i - 1)) last.steps.push(i);
     else out.push({ network: s.network, steps: [i] });
   });
   return out;
+}
+
+/** The plan indexes of the parallel run that ends `group` (its steps run at the same time, as the pod's containers); null when it has none. */
+export function parallelRun(plan: TaskStep[], group: Group): number[] | null {
+  const last = group.steps[group.steps.length - 1];
+  const run = parallelRuns(plan).find((r) => r[r.length - 1] === last);
+  const steps = run?.filter((i) => group.steps.includes(i)) ?? [];
+  return steps.length >= 2 ? steps : null;
 }
 
 export const STAGE_TASK = 0;
@@ -296,8 +325,9 @@ export function parsePrepared(message: string | undefined): { ok: true; prepared
 /**
  * `memory`: the repository's step memory (src/build/sizing.ts); absent, the environment's. `cpu`: the cores the repository's plan
  * steps typically use (stepCpu). `node`: the node the run is placed on. A later stage's pod may run only there (its volume is
- * bound there); the task pod prefers it (nodeAffinity). `cpuCap`: millicores no step container requests more than (a pod that
- * shrank its request because its node had no room for more).
+ * bound there); the task pod prefers it (nodeAffinity). `cpuCap`: millicores no step container requests more than, and that
+ * the containers of a parallel run share (runCpu): the run's reservation, or less after a pod shrank its request because its
+ * node had no room for more.
  */
 export type PodCtx = { s: KubeSettings; envId: string; taskId: number; stage: number; name: string; pvc: string; deadlineSec: number; memory?: StepMemory | null; cpu?: StepCpu; node?: string | null; cpuCap?: number; lane?: BuildLane };
 
@@ -449,7 +479,7 @@ export function mirrorParts(s: KubeSettings, appImage: string, tmpVolume: string
 }
 /** What a `postgres` step gets: libpq's variables and DATABASE_URL for the sidecar's superuser, which may create databases. */
 export const POSTGRES_ENV = { DATABASE_URL: "postgres://postgres@127.0.0.1:5432/postgres", PGHOST: "127.0.0.1", PGPORT: "5432", PGUSER: "postgres", PGDATABASE: "postgres" };
-/** The sidecar's room, held beside every step after it in its pod (taskRequest and taskLimits add it). */
+/** The sidecar's room, held beside every step after it in its pod (taskRequest, taskLimits and runCpu add it). */
 const POSTGRES_RESOURCES: Resources = {
   requests: { cpu: "500m", memory: "1Gi", "ephemeral-storage": "1Gi" },
   limits: { cpu: "4", memory: "4Gi", "ephemeral-storage": "8Gi" },
@@ -531,7 +561,8 @@ export function stepMemory(s: KubeSettings, m: StepMemory | null | undefined): {
 /** Per plan step name, the millicores the step asks for before the environment's bounds (stepCpuOf). */
 export type StepCpu = Record<string, number>;
 /** A plan step as CPU sizing reads it; a bare name is a step without `cpuFromRequest`. */
-export type CpuStep = string | Pick<TaskStep, "name" | "cpuFromRequest">;
+export type CpuStep = string | Pick<TaskStep, "name" | "cpuFromRequest" | "parallel">;
+const keyed = (plan: readonly CpuStep[]): { parallel?: string }[] => plan.map((p) => (typeof p === "string" ? {} : p));
 const stepName = (step: CpuStep): string => (typeof step === "string" ? step : step.name);
 const fromRequest = (step: CpuStep): boolean => typeof step !== "string" && !!step.cpuFromRequest;
 /**
@@ -579,13 +610,47 @@ export const SHRINK_MIN_CPU_M = 1000;
 export function shrunkCpu(s: KubeSettings, cpu: StepCpu | null | undefined, plan: TaskStep[], index: number, oldM: number): number | null {
   const first = groupsOf(plan)[index]?.steps[0];
   if (first === undefined) return null;
-  const sized = plan.slice(first).filter((x) => x.cpuFromRequest);
-  const request = Math.max(SHRINK_MIN_CPU_M, Math.floor(oldM / 2), ...sized.map((x) => Math.min(oldM, stepCpu(s, cpu, x))));
+  // The `cpuFromRequest` steps of a parallel run share the request, so they need their sum.
+  const runs = parallelRuns(plan);
+  const need = (i: number): number => {
+    const run = runs.find((r) => r.includes(i));
+    return (run ?? [i]).filter((j) => plan[j]!.cpuFromRequest).reduce((n, j) => n + stepCpu(s, cpu, plan[j]!), 0);
+  };
+  const sized = plan.map((x, i) => i).filter((i) => i >= first && plan[i]!.cpuFromRequest);
+  const request = Math.max(SHRINK_MIN_CPU_M, Math.floor(oldM / 2), ...sized.map((i) => Math.min(oldM, need(i))));
   return request < oldM ? request : null;
 }
-/** The largest CPU request (millicores) of the plan's steps (stepCpu); the environment's cpuRequest for an empty plan. */
+/**
+ * The largest CPU request (millicores) a stage of the plan makes: its largest step's (stepCpu), or a parallel run's sum, whose
+ * steps run at the same time; the environment's cpuRequest for an empty plan.
+ */
 export const planCpu = (s: KubeSettings, cpu: StepCpu | null | undefined, plan: readonly CpuStep[]): number =>
-  Math.max(stepCpu(s, null, ""), ...plan.map((p) => stepCpu(s, cpu, p)));
+  Math.max(stepCpu(s, null, ""), ...plan.map((p) => stepCpu(s, cpu, p)), ...parallelRuns(keyed(plan)).map((r) => r.reduce((n, i) => n + stepCpu(s, cpu, plan[i]!), 0)));
+/** The least CPU request (millicores) a step of a parallel run gets when the run's reservation is short (runCpu). */
+export const RUN_MIN_CPU_M = 100;
+/**
+ * The CPU requests (millicores) of the steps of a parallel run, which run at the same time beside a Postgres sidecar of `pgM`
+ * millicores: each step's own (stepCpu), scaled down in proportion, to at least RUN_MIN_CPU_M, when with the sidecar they come
+ * to more than `capM` (the run's reservation, cpuCap).
+ */
+export function runCpu(s: KubeSettings, cpu: StepCpu | null | undefined, steps: readonly CpuStep[], capM: number | undefined, pgM = 0): number[] {
+  const want = steps.map((x) => stepCpu(s, cpu, x));
+  const total = want.reduce((n, m) => n + m, 0);
+  if (capM === undefined || total + pgM <= capM) return want;
+  const scale = Math.max(0, capM - pgM) / total;
+  return want.map((m) => Math.max(RUN_MIN_CPU_M, Math.floor(m * scale)));
+}
+/**
+ * What the parallel runs of a plan hold at once in their pods: the most steps of one run, and the largest sum of one run's
+ * containers' CPU limits (stepCpuLimitM of stepCpu); one step and no limit sum without a run.
+ */
+export function widestRun(s: KubeSettings, cpu: StepCpu | null | undefined, plan: readonly CpuStep[]): { steps: number; cpuLimitM: number } {
+  const runs = parallelRuns(keyed(plan));
+  return {
+    steps: Math.max(1, ...runs.map((r) => r.length)),
+    cpuLimitM: Math.max(0, ...runs.map((r) => r.reduce((n, i) => n + stepCpuLimitM(s, stepCpu(s, cpu, plan[i]!)), 0))),
+  };
+}
 
 /**
  * A plan step container's CPU limit in millicores for a request of `requestM`: twice the request, at most the environment's
@@ -654,29 +719,32 @@ export function warmCopyMemory(bytes: number | null | undefined): number | null 
 
 /**
  * The most CPU (millicores) and memory (bytes) one stage of a task requests: what its run holds on its node while it lives.
- * Stages run one at a time and a pod's request is its largest container's (steps are init containers), so this is the larger
- * of an app pod and a step pod. `extra` is an in-memory warm target's bytes (warmMemory for a producer, warmCopyMemory for a
- * consumer), which the offline pod's step containers add. `stepCpuM`: the largest step's CPU request (planCpu); the environment's
- * cpuRequest without one.
+ * Stages run one at a time and a pod's request is its largest container's (steps are init containers), except that the steps of
+ * a parallel run run at the same time and add up, so this is the larger of an app pod and a step pod. `extra` is an in-memory
+ * warm target's bytes (warmMemory for a producer, warmCopyMemory for a consumer), which the offline pod's step containers add.
+ * `stepCpuM`: the largest stage's CPU request (planCpu, which adds up a parallel run); the environment's cpuRequest without one.
+ * `concurrent`: the most steps one parallel run of the plan has (widestRun), whose memory adds up.
  */
-export function taskRequest(s: KubeSettings, memory?: StepMemory | null, extra = 0, postgres = false, stepCpuM?: number): { cpuM: number; memBytes: number } {
+export function taskRequest(s: KubeSettings, memory?: StepMemory | null, extra = 0, postgres = false, stepCpuM?: number, concurrent = 1): { cpuM: number; memBytes: number } {
   const pg = (k: "cpu" | "memory") => (postgres ? quantity(POSTGRES_RESOURCES.requests[k]!) : 0);
   return {
     cpuM: Math.ceil(Math.max(quantity(APP_CPU_REQUEST), (stepCpuM === undefined ? quantity(s.cpuRequest) : stepCpuM / 1000) + pg("cpu")) * 1000),
-    memBytes: Math.ceil(Math.max(quantity(APP_MEMORY_REQUEST), quantity(stepMemory(s, memory).request) + extra + pg("memory"))),
+    memBytes: Math.ceil(Math.max(quantity(APP_MEMORY_REQUEST), concurrent * (quantity(stepMemory(s, memory).request) + extra) + pg("memory"))),
   };
 }
 
 /**
  * The limits and ephemeral storage one stage counts against a quota, beside taskRequest's requests: the largest container's,
- * since every pod runs its containers one after another (steps are init containers).
+ * since a pod runs its init containers one after another, or a parallel run's sum, whose containers run at the same time.
+ * `run`: the plan's widest parallel run (widestRun), whose CPU limits add up to `cpuLimitM`.
  */
-export function taskLimits(s: KubeSettings, memory?: StepMemory | null, extra = 0, postgres = false): { cpuM: number; memBytes: number; ephRequest: number; ephLimit: number } {
+export function taskLimits(s: KubeSettings, memory?: StepMemory | null, extra = 0, postgres = false, run: { steps: number; cpuLimitM: number } = { steps: 1, cpuLimitM: 0 }): { cpuM: number; memBytes: number; ephRequest: number; ephLimit: number } {
   const pg = (side: "requests" | "limits", k: "cpu" | "memory" | "ephemeral-storage") => (postgres ? quantity(POSTGRES_RESOURCES[side][k]!) : 0);
+  const n = run.steps;
   return {
-    cpuM: Math.ceil(Math.max(quantity(APP_CPU_LIMIT), quantity(s.cpuLimit) + pg("limits", "cpu")) * 1000),
-    memBytes: Math.ceil(Math.max(quantity(APP_MEMORY_LIMIT), quantity(stepMemory(s, memory).limit) + extra + pg("limits", "memory"))),
-    ephRequest: Math.ceil(quantity(s.ephemeralRequest) + pg("requests", "ephemeral-storage")), ephLimit: Math.ceil(quantity(s.ephemeralLimit) + pg("limits", "ephemeral-storage")),
+    cpuM: Math.ceil(Math.max(quantity(APP_CPU_LIMIT), Math.max(quantity(s.cpuLimit), run.cpuLimitM / 1000) + pg("limits", "cpu")) * 1000),
+    memBytes: Math.ceil(Math.max(quantity(APP_MEMORY_LIMIT), n * (quantity(stepMemory(s, memory).limit) + extra) + pg("limits", "memory"))),
+    ephRequest: Math.ceil(n * quantity(s.ephemeralRequest) + pg("requests", "ephemeral-storage")), ephLimit: Math.ceil(n * quantity(s.ephemeralLimit) + pg("limits", "ephemeral-storage")),
   };
 }
 
@@ -868,8 +936,13 @@ export const MAX_RECHECK = 200;
  * `warm-copy` for CARGO_HOME only before its steps, so their fetch finds the version's crates in place. The copy is the
  * AutoCraft image and runs no repository code; only it mounts the node's warm dir.
  *
- * A group with a `postgres` step runs the `postgres` sidecar and `postgres-wait` right before the first such step
- * (postgresParts); those steps get POSTGRES_ENV. Without `postgresImage` the launcher refuses the group before this.
+ * A group with a `postgres` step runs the `postgres` sidecar and `postgres-wait` right before the first such step, or before
+ * the parallel run when that step is in it (postgresParts); those steps get POSTGRES_ENV. Without `postgresImage` the launcher
+ * refuses the group before this.
+ *
+ * A group that ends with a parallel run (parallelRun, not in a warm producer's pod) has the run's steps as the pod's regular
+ * containers, after its other steps as init containers: Kubernetes starts them together, ends the pod when all of them have
+ * exited and fails it when any one failed. Each gets its own CPU request, limit and job counts (runCpu, stepThreadEnv).
  */
 export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskStep[], group: Group, prepared: Prepared, checkPackages: boolean, repo: string, warm?: WarmPod, use?: WarmUse) {
   const offline = group.network === "none";
@@ -907,6 +980,12 @@ export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskSt
     );
   }
   const gateEnv = gateEnvOf(prepared);
+  // A warm producer's steps stay in order: its publish has to follow the build.
+  const par = writing ? null : parallelRun(plan, group);
+  const pgFirst = group.steps.findIndex((i) => plan[i]!.postgres);
+  const pg = pgFirst >= 0 && c.s.postgresImage ? postgresParts(c.s.postgresImage, c.s) : null;
+  // The steps of a parallel run share the run's reservation, beside the sidecar.
+  const parCpu = par ? runCpu(c.s, c.cpu, par.map((i) => plan[i]!), c.cpuCap, pg ? Math.ceil(quantity(POSTGRES_RESOURCES.requests.cpu!) * 1000) : 0) : [];
   const steps = group.steps.map((i) => {
     const step = plan[i]!;
     const ci = atCi(step);
@@ -935,7 +1014,7 @@ export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskSt
       : { ...(offline ? prepared.env : {}), ...(mp ? mp.env : {}), HOME: "/tmp", CARGO_HOME: "/cache/cargo", CARGO_TARGET_DIR: "/target", CI: "1" };
     if (c.s.display && !writing) Object.assign(env, renderEnv(c.s.arch));
     if (step.postgres) Object.assign(env, POSTGRES_ENV);
-    const cpuM = Math.min(c.cpuCap ?? Infinity, stepCpu(c.s, c.cpu, step));
+    const cpuM = par?.includes(i) ? parCpu[par.indexOf(i)]! : Math.min(c.cpuCap ?? Infinity, stepCpu(c.s, c.cpu, step));
     return container(stepContainer(i), image, stepResources(c.s, c.memory, extraMemory ?? copyMemory ?? 0, cpuM), {
       command: ["/bin/sh", "-c", writing && ci ? WARM_STEP_WRAPPER : cached(step) ? CACHE_STEP_WRAPPER : STEP_WRAPPER, "step", String(stepCap(c.s, step)), ...step.cmd],
       workingDir: ci ? checkout : "/src",
@@ -953,11 +1032,14 @@ export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskSt
     ? [container(PACKAGES_CONTAINER, image, appResources(c.s), { command: ["/bin/sh", "-c", PACKAGES_CHECK, "check", ...prepared.packages], env: envList({ HOME: "/tmp" }), volumeMounts: [{ name: "check-tmp", mountPath: "/tmp" }] })]
     : [];
   const spec = mp?.spec ?? {};
-  // The sidecar starts right before the group's first `postgres` step, so the steps before it run without it.
-  const pgAt = group.steps.findIndex((i) => plan[i]!.postgres);
-  const pg = pgAt >= 0 && c.s.postgresImage ? postgresParts(c.s.postgresImage, c.s) : null;
+  // The pod's regular containers: the steps of its parallel run, or its last step.
+  const runAt = par ? group.steps.indexOf(par[0]!) : steps.length - 1;
+  // The sidecar starts right before the group's first `postgres` step, so the steps before it run without it; when that step
+  // is in the parallel run, right before the run.
+  const pgAt = Math.min(pgFirst, runAt);
   if (pg) volumes.push(...pg.volumes);
   const run = pg ? [...steps.slice(0, pgAt), pg.server, pg.wait, ...steps.slice(pgAt)] : steps;
+  const regular = steps.length - runAt;
   if (!writing) {
     const labels: Record<string, string> = { ...(group.steps.some((i) => cached(plan[i]!)) ? { "craft.build/cache": "read" } : {}), ...(offline ? HEAVY_LABEL : {}) };
     const copy = starting || seeding
@@ -966,7 +1048,7 @@ export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskSt
         container(WARM_COPY_CONTAINER, appImage, stepResources(c.s, c.memory, copyMemory ?? 0, undefined, c.cpuCap), warmCopyParts(use!, { checkout: checkout!, image, envHash: warmEnvHash(prepared), targetVolume, tmpVolume: "check-tmp", cargoOnly: seeding })),
       ]
       : [];
-    return pod(c, group.network, volumes, [disk, ...wait, ...check, ...copy, ...run.slice(0, -1)], run.slice(-1), labels, spec);
+    return pod(c, group.network, volumes, [disk, ...wait, ...check, ...copy, ...run.slice(0, -regular)], run.slice(-regular), labels, spec);
   }
   const w = warmPhases(c, appImage, warm!, slugOf(repo), target!, checkout!, image, warmEnvHash(prepared), targetVolume, extraMemory);
   const [init, last] = warm!.gc ? [[...run, w.publish], [w.gc]] : [run, [w.publish]];

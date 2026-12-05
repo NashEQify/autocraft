@@ -28,7 +28,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { Requires, SandboxEnv, TaskResult, TaskStep } from "../../web/src/api/types.ts";
 import { envVar } from "../env.ts";
 import { envSettings, hashKey, newPodKey, type EnvHeadWait, type EnvHealth } from "./envs.ts";
-import { computeCapacity, feedbackCapacity, overQuota, placeOrder, quotaHard, quotaRoom, toCapNode, toCapPod, type Capacity, type CapNode, type CapPod, type Res } from "./capacity.ts";
+import { computeCapacity, feedbackCapacity, overQuota, placeOrder, podRequest, quotaHard, quotaRoom, toCapNode, toCapPod, type Capacity, type CapNode, type CapPod, type Res } from "./capacity.ts";
 import { classifyPodEnd, disruptionPolicy, MAX_DISRUPTIONS, pendingKind } from "./disruption.ts";
 import { guardedApi, inClusterApi, KubeError, type CapacityApi, type KResourceQuota, type ConfigMapApi, type ContainerStatus, type KPod, type KPvc, type KubeApi } from "./kube-api.ts";
 import { volumeStall, volumeWaitText, waitsOnVolume, type VolumeStall } from "./volumes.ts";
@@ -44,7 +44,7 @@ import { MirrorAllowlistWriter } from "./mirror-sources.ts";
 import {
   APP_LABEL, ARCH_LABEL, DISK_CONTAINER, MIRROR_WAIT_CONTAINER, POSTGRES_CONTAINER, POSTGRES_WAIT_CONTAINER, envSelector, FIRST_GROUP, groupsOf, CREATE_TRIES, kubeCapabilities, LIST_GRACE_MS, PACKAGES_CONTAINER, parsePrepared, PENDING_LIMIT_MS, PENDING_WARN_MS, PULL_LIMIT_MS,
   ciCheckout, PULL_REASONS, pvcSpec, stepMemory, warmEnvHash, quantity, sourcePod, STAGE_SOURCE, STAGE_TASK, stepCap, stepContainer, stepCpuMs, stepJobs, stepPod, STUCK_MS, taskLimits, taskPod, taskRequest, toolchainImage, uploadPod, uploadStage,
-  stepPeak, WARM_GC_CONTAINER, WARM_PUBLISH_CONTAINER, WARM_RESTORE_CONTAINER, type Group, type KubeSettings, BUILD_CLASS_FLOOR, laneOf, type PodCtx, planCpu, shrunkCpu, stepCpuOf, type StepCpu, type Prepared, type StepMemory, type WarmPod, warmCopyMemory, warmMemory,
+  stepPeak, WARM_GC_CONTAINER, WARM_PUBLISH_CONTAINER, WARM_RESTORE_CONTAINER, type Group, type KubeSettings, BUILD_CLASS_FLOOR, laneOf, type PodCtx, parallelRun, planCpu, shrunkCpu, stepCpuOf, widestRun, type StepCpu, type Prepared, type StepMemory, type WarmPod, warmCopyMemory, warmMemory,
 } from "./pods.ts";
 import { autocraftVersion, recordTrimmedPublish, recordWarmBytes, releaseGc, takeGc, WARM_PRODUCER_REV, warmBytes } from "./warm-queue.ts";
 import { workspacePass, WorkspaceState } from "./workspace-launch.ts";
@@ -471,8 +471,8 @@ const sizingOf = async (c: EnvCtx, repo: string) => c.inputs?.sizings.get(repo) 
 
 /**
  * The repository's step memory and what one of its runs reserves on its node (pods.ts taskRequest): its largest step's CPU
- * request (planCpu) and its memory, with an in-memory warm target: a producer's, or a consumer's sized from the key's last
- * published version (decideWarm checks the node's version against what was reserved).
+ * request or its widest parallel run's sum (planCpu, widestRun) and its memory, with an in-memory warm target: a producer's,
+ * or a consumer's sized from the key's last published version (decideWarm checks the node's version against what was reserved).
  */
 async function requestOf(c: EnvCtx, repo: string, step: string, requires: Requires, plan: readonly TaskStep[]): Promise<{ res: Res; memory: StepMemory }> {
   const sizing = await sizingOf(c, repo);
@@ -483,8 +483,11 @@ async function requestOf(c: EnvCtx, repo: string, step: string, requires: Requir
   else if (step !== WARM_STEP && !c.s.warmWriter && sizing.warmTarget === "tmpfs") extra = warmCopyMemory(sizing.warmBytes) ?? 0;
   // A task with a `postgres` step holds its sidecar's room too (the service is in its requirements, tasks.ts).
   const postgres = !!requires.services?.includes("postgres");
-  const lim = taskLimits(c.s, memory, extra, postgres);
-  return { res: { ...toRes(taskRequest(c.s, memory, extra, postgres, planCpu(c.s, stepCpuOf(c.s, sizing, plan), plan))), limCpu: lim.cpuM, limMem: lim.memBytes, ephReq: lim.ephRequest, ephLim: lim.ephLimit }, memory };
+  const cpu = stepCpuOf(c.s, sizing, plan);
+  // A parallel run's containers run at the same time: their requests and limits add up.
+  const run = widestRun(c.s, cpu, plan);
+  const lim = taskLimits(c.s, memory, extra, postgres, run);
+  return { res: { ...toRes(taskRequest(c.s, memory, extra, postgres, planCpu(c.s, cpu, plan), run.steps)), limCpu: lim.cpuM, limMem: lim.memBytes, ephReq: lim.ephRequest, ephLim: lim.ephLimit }, memory };
 }
 
 /** This pass's capacity view for the env (see CapView); the reads happen on the first call that needs them. */
@@ -772,7 +775,8 @@ async function podLog(c: EnvCtx, run: Run, container: string, step: string, live
 
 /**
  * While a step pod runs: its finished warm restore and copy, its finished steps and its running step reach the task log,
- * in that order, as they would at the pod's end (endStage); containers that have not started are not read.
+ * in that order, as they would at the pod's end (endStage); containers that have not started are not read. The steps of a
+ * parallel run (the pod's regular containers) run at the same time, so each of them that runs is read.
  */
 async function followStage(c: EnvCtx, run: Run, t: TaskRow, pod: KPod): Promise<void> {
   const plan = json<TaskStep[]>(t.plan, []);
@@ -782,11 +786,12 @@ async function followStage(c: EnvCtx, run: Run, t: TaskRow, pod: KPod): Promise<
   for (const [name, step] of [[WARM_RESTORE_CONTAINER, "warm restore"], [WARM_COPY_CONTAINER, "warm copy"]] as const) {
     if (statusOf(pod, name)?.state?.terminated?.exitCode === 0) await podLog(c, run, name, step);
   }
+  const regular = new Set((pod.spec?.containers ?? []).map((x) => x.name));
   for (const i of g.steps) {
     const st = statusOf(pod, stepContainer(i))?.state;
     if (st?.terminated) await podLog(c, run, stepContainer(i), plan[i]!.name);
     else if (st?.running) await podLog(c, run, stepContainer(i), plan[i]!.name, true);
-    else break;
+    else if (!regular.has(stepContainer(i))) break;
   }
 }
 
@@ -944,8 +949,8 @@ async function disrupted(c: EnvCtx, run: Run, t: TaskRow, pod: KPod | null, why:
   return createStage(c, run, t, run.stage);
 }
 
-/** The largest CPU request (millicores) of a pod's containers. */
-const podCpuM = (pod: KPod): number => Math.max(0, ...[...pod.spec?.initContainers ?? [], ...pod.spec?.containers ?? []].map((x) => Math.ceil(quantity(x.resources?.requests?.cpu ?? "0") * 1000)));
+/** A pod's CPU request (millicores): the larger of its largest init container and its regular containers and sidecars together (a parallel run's steps). */
+const podCpuM = (pod: KPod): number => podRequest(pod.spec).cpu;
 
 /** A pod short of CPU only, not memory or storage (the caller checks that it is a step pod). */
 const shrinkable = (why: string): boolean => /Insufficient cpu/.test(why) && !/Insufficient (memory|ephemeral-storage)/.test(why);
@@ -1073,12 +1078,20 @@ async function endStage(c: EnvCtx, run: Run, t: TaskRow, pod: KPod): Promise<voi
         failed = (name === WARM_RESTORE_CONTAINER ? reported(term.message) : clean(term.message)) || fallback;
       }
     }
+    // The pod's regular containers (a parallel run's steps, or its last step) all ran: each one's log and result are kept, and
+    // the first failure in plan order is the stage's. The init containers before them stop at the first failure.
+    const regular = new Set((pod.spec?.containers ?? []).map((x) => x.name));
+    let oom: Awaited<ReturnType<typeof raiseAfterOom>> | null = null;
     for (const i of failed ? [] : g.steps) {
       const step = plan[i]!;
+      const concurrent = regular.has(stepContainer(i));
       const st = statusOf(pod, stepContainer(i))?.state;
       const term = st?.terminated;
       const startedAt = term?.startedAt ?? st?.running?.startedAt;
-      if (!term && !startedAt) break;
+      if (!term && !startedAt) {
+        if (concurrent) continue;
+        break;
+      }
       await podLog(c, run, stepContainer(i), step.name);
       const end = term?.finishedAt ? Date.parse(term.finishedAt) : c.now();
       const durationMs = Math.max(0, end - (startedAt ? Date.parse(startedAt) : end)) || 0;
@@ -1093,15 +1106,19 @@ async function endStage(c: EnvCtx, run: Run, t: TaskRow, pod: KPod): Promise<voi
       const jobs = step.cpuFromRequest ? null : stepJobs(spec?.env);
       results.push({ step: step.name, exitCode: timedOut ? null : term!.exitCode, durationMs, timedOut, ...(peak ? { peakMemBytes: peak } : {}), ...(cpuMs ? { cpuMs } : {}), ...(jobs ? { jobs } : {}), ...(oomKilled ? { oomKilled } : {}) });
       ran = Math.max(ran, i + 1);
-      if (timedOut) failed = `${step.name} timed out`;
+      let why: string | null = null;
+      if (timedOut) why = `${step.name} timed out`;
       else if (oomKilled) {
-        // The repository's next builds get more memory; this one fails as any failed step does.
-        const view = c.cluster ? await capacityView(c) : null;
-        const r = await raiseAfterOom(db, t.repo, c.s, view && !("error" in view) ? view.nodeMaxMem : null);
-        failed = `${step.name} ran out of memory; ${r.raised ? `the repository's next builds get ${gib(r.memory.limitBytes)}` : `${gib(r.memory.limitBytes)} is already the most a build pod gets`}`;
+        // The repository's next builds get more memory, once per pod; this one fails as any failed step does.
+        if (!oom) {
+          const view = c.cluster ? await capacityView(c) : null;
+          oom = await raiseAfterOom(db, t.repo, c.s, view && !("error" in view) ? view.nodeMaxMem : null);
+        }
+        why = `${step.name} ran out of memory; ${oom.raised ? `the repository's next builds get ${gib(oom.memory.limitBytes)}` : `${gib(oom.memory.limitBytes)} is already the most a build pod gets`}`;
       }
-      else if (term!.exitCode !== 0) failed = pod.status?.reason === "Evicted" ? `${step.name} failed: ${pod.status.message ?? "evicted"}`.slice(0, 300) : `${step.name} failed (exit ${term!.exitCode})`;
-      if (failed) break;
+      else if (term!.exitCode !== 0) why = pod.status?.reason === "Evicted" ? `${step.name} failed: ${pod.status.message ?? "evicted"}`.slice(0, 300) : `${step.name} failed (exit ${term!.exitCode})`;
+      failed ??= why;
+      if (why && !concurrent) break;
     }
     // A failed gc leaves the published version as it is: the task still succeeds, and a later warm pod runs the gc (the
     // lease taken at the pod's creation is released, so it is due again in a few hours).
@@ -1222,8 +1239,12 @@ async function createStage(c: EnvCtx, run: Run, t: TaskRow, stage: number): Prom
       if (!seeds) await appendLog(db, c.env.id, run.task_id, "warm copy", d.use ? `starts warm from ${d.use.key}@${d.use.commit.slice(0, 12)} (${d.use.target})\n` : `starts cold: ${d.why}\n`);
       else if (d.use) await appendLog(db, c.env.id, run.task_id, "warm copy", `copies CARGO_HOME from ${d.use.key}@${d.use.commit.slice(0, 12)} before "${plan[g.steps[0]!]!.name}"\n`);
     }
-    // The steps' limits, a minute each to copy the source, and two minutes to start the pod and measure its volume.
-    deadline = g.steps.reduce((n, i) => n + stepCap(c.s, plan[i]!) + 60, 120) + (warm ? WARM_PHASES_SEC : 0) + (use ? WARM_COPY_SEC : 0);
+    // The steps' limits, a minute each to copy the source, and two minutes to start the pod and measure its volume. The steps
+    // of a parallel run run at the same time: they count as their longest.
+    const par = warm ? null : parallelRun(plan, g);
+    const stepSec = (i: number) => stepCap(c.s, plan[i]!) + 60;
+    deadline = g.steps.filter((i) => !par?.includes(i)).reduce((n, i) => n + stepSec(i), 120) + Math.max(0, ...(par ?? []).map(stepSec))
+      + (warm ? WARM_PHASES_SEC : 0) + (use ? WARM_COPY_SEC : 0);
     spec = (ctx) => stepPod(ctx, kept.image, runImage(c, run), plan, g, kept, index === 0, t.repo, warm, use);
   } else if (stage === uploadStage(plan)) {
     const key = newPodKey(run.task_id);

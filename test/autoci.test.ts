@@ -148,3 +148,29 @@ test("the live check names the step the log is on, before the build pod records 
   assert.equal(out.title, "Running test");
   assert.match(out.summary, /done: build/);
 });
+
+test("the steps of a parallel run show together, each with its own time, and all run while the log is on one of them", () => {
+  const plan: TaskStep[] = [
+    { name: "fetch deps", cmd: ["true"], network: "fetch", timeoutSec: 60 },
+    ...["check", "test", "test:pg:ci"].map((name): TaskStep => ({ name, cmd: ["true"], network: "none", timeoutSec: 60, parallel: "ci" })),
+  ];
+  const ok = (step: string, durationMs: number): TaskResult => ({ step, exitCode: 0, durationMs, timedOut: false });
+  const results = [ok("fetch deps", 11_000), ok("check", 33_000), { ...ok("test", 132_000), exitCode: 1 }, ok("test:pg:ci", 180_000)];
+  const out = finalOutput({ state: "failed", summary: null, plan, results }, "not ok 1");
+  const lines = out.summary.split("\n");
+  const group = lines.findIndex((l) => /^- .*same time/.test(l));
+  assert.ok(group > lines.findIndex((l) => l.startsWith("- fetch deps")), "the run is one item after the step before it");
+  const under = lines.slice(group + 1);
+  for (const [step, time] of [["check", "33 s"], ["test", "2 min 12 s"], ["test:pg:ci", "3 min 0 s"]]) {
+    const line = under.find((l) => l.trimStart().startsWith(`- ${step}:`));
+    assert.ok(line && /^\s+- /.test(line) && line.includes(time), `${step} is under the run with its own time`);
+  }
+  assert.equal(out.title, "test failed");
+
+  const live = liveOutput({ state: "running", plan, results: results.slice(0, 1) } as unknown as Parameters<typeof liveOutput>[0], "ok 3 - suite", "test");
+  for (const step of ["check", "test", "test:pg:ci"]) {
+    assert.ok(live.summary.includes(`running: ${step}`), `${step} runs`);
+    assert.ok(live.title.includes(step));
+  }
+  assert.ok(!/done: (check|test)/.test(live.summary), "no step of the run is done before its result");
+});
