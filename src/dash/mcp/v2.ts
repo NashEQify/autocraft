@@ -136,8 +136,13 @@ export async function runSkillV2(db: Db, user: User, o: { items: ItemKey[]; skil
   return { ok: true, text: lines.join("\n") };
 }
 
-/** The options of an agent's request: its user's write check, and a `do` no runner can take soon is refused at once. */
-const agentOptions = (user: User, ro: RequestOptions): RequestOptions => ({ ...ro, canWrite: (repo) => user.canWrite(repo), refuseWithoutRunner: true });
+/**
+ * The options of an agent's request: its user's write check and why that check could not read the permission, and a `do` no
+ * runner can take soon is refused at once.
+ */
+const agentOptions = (user: User, ro: RequestOptions): RequestOptions => ({
+  ...ro, canWrite: (repo) => user.canWrite(repo), permissionError: async (repo) => (await user.permissionError?.(repo)) ?? null, refuseWithoutRunner: true,
+});
 
 /** `ro`: tests replace the store. */
 async function agentRequest(db: Db, user: User, req: Request, ro: RequestOptions = {}): Promise<string> {

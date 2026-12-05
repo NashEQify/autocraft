@@ -65,8 +65,11 @@ export type RequestStore = {
   question(db: Db, id: number): Promise<Question | null>;
   questions(db: Db, item: ItemKey): Promise<Question[]>;
   quiet(db: Db, items: ItemKey[]): Promise<ReadonlySet<string>>;
-  /** Why the actor may not send commands on the repo at the request's time `at`, or null. */
-  refusal(db: Db, login: string, repo: string, at: string, canWrite: ((repo: string) => Promise<boolean>) | undefined): Promise<{ code: RefusedCode; line: string } | null>;
+  /**
+   * Why the actor may not send commands on the repo at the request's time `at`, or null. `noWrite`: the write check refused, not
+   * the login, the role or the identity.
+   */
+  refusal(db: Db, login: string, repo: string, at: string, canWrite: ((repo: string) => Promise<boolean>) | undefined): Promise<{ code: RefusedCode; line: string; noWrite?: boolean } | null>;
   reduce(db: Db, event: ItemEvent): Promise<Reduced>;
   view(db: Db, item: ItemKey): Promise<View | null>;
   /**
@@ -102,6 +105,11 @@ export type RequestStore = {
 export type RequestOptions = {
   /** The surface's live write check of the sender (a GitHub comment's permission, the dashboard user's); else the cached permission. */
   canWrite?: (repo: string) => Promise<boolean>;
+  /**
+   * Why the surface's live write check could not tell the sender's permission on the repo (no session, a token GitHub refused or
+   * that could not be refreshed, a GitHub error), or null when it told it: a write refusal then gives this reason.
+   */
+  permissionError?: (repo: string) => Promise<string | null>;
   /** The app's mention names: a leading `@<slug>` is not part of the command. */
   slug?: string | readonly string[];
   /** The model readers; false reads with the parser only. */
@@ -152,7 +160,7 @@ const STORE: RequestStore = {
       (await canActMany(db, [{ login, repo: r }], { identity: "app", mode: "cached", maxAgeMs: PERM_READ_TTL, now: Date.parse(at) })).get(permKey(login, r))?.ok === true;
     const why = await actRefusal(db, { login, canWrite: canWrite ?? cached }, repo);
     if (!why) return null;
-    return { code: why === "no-login" ? "not-signed-in" : "no-write-access", line: refusalLines[why]!(login, repo) };
+    return { code: why === "no-login" ? "not-signed-in" : "no-write-access", line: refusalLines[why]!(login, repo), ...(why === "no-write" && { noWrite: true }) };
   },
   // The person waits for the answer, not for what the commit started (re-checks of the items waiting on freed workspaces,
   // a stopped gate's build cancel, the step's late reads and the re-step of this item they start): that runs after the step
@@ -499,6 +507,20 @@ const saidKey = (req: Request, fresh: string): string => (req.replyTo ? `request
 const messageId = (req: Request): string =>
   req.replyTo ? `m-${createHash("sha256").update(`${req.via}:${req.replyTo}`).digest("hex").slice(0, 40)}` : randomUUID();
 
+/**
+ * Why the sender may not send commands on the repo, or null (the store's refusal). A write refusal whose live check could not
+ * read the permission (`permissionError`) says why instead of that the sender has no write access.
+ */
+async function refusalOf(db: Db, s: RequestStore, o: RequestOptions, login: string, repo: string, at: string): Promise<{ code: RefusedCode; line: string } | null> {
+  const r = await s.refusal(db, login, repo, at, o.canWrite);
+  if (!r) return null;
+  const why = r.noWrite && o.permissionError ? await o.permissionError(repo).catch(() => null) : null;
+  return {
+    code: r.code,
+    line: why ? t("AutoCraft could not read {login}'s write access to {repo} from GitHub ({why}), so nothing runs; send it again shortly.", { login, repo, why }) : r.line,
+  };
+}
+
 /** What a request acts on before it is read: a refusal of the whole request, a note's people, or the items it names. */
 type Gathered =
   | { kind: "refused"; code: RefusedCode; line: string }
@@ -533,7 +555,7 @@ async function gather(db: Db, req: Request, s: RequestStore, o: RequestOptions):
     const key = { repo: repo ?? w.repo.split("/").pop()!, number: w.number };
     if (seen.some((x) => sameItem(x.key, key))) continue;
     if (!repo) { seen.push({ key, out: { item: key, ok: false, code: "not-tracked", line: t("AutoCraft does not track {repo}.", { repo: w.repo }) } }); continue; }
-    const refusal = await s.refusal(db, login, repo, now, o.canWrite);
+    const refusal = await refusalOf(db, s, o, login, repo, now);
     seen.push({ key, out: refusal ? { item: key, ok: false, ...refusal } : null });
   }
   const loaded = await Promise.all(seen.map((x) => (x.out ? null : factsOrRead(db, s, o, x.key, now))));
@@ -673,7 +695,7 @@ async function noteReach(db: Db, req: Request, s: RequestStore, o: RequestOption
   const repo = trackedRepo(tracked, items[0]!.repo);
   if (!repo) return no("not-tracked", t("AutoCraft does not track {repo}.", { repo: items[0]!.repo }));
   const item = { repo, number: items[0]!.number };
-  const refusal = await s.refusal(db, by.login, repo, by.at, o.canWrite);
+  const refusal = await refusalOf(db, s, o, by.login, repo, by.at);
   if (refusal) return no(refusal.code, refusal.line);
   const f = await factsOrRead(db, s, o, item, by.at);
   if (!("facts" in f)) return no(f.code, f.line);
