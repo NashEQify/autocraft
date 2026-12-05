@@ -210,7 +210,7 @@ export type Params = {
  * every pass, no `until`); `slots`: K runs are in flight (a run ending frees one, no `until`); `repin`: the top car waits for its
  * repin (src/merge/train/repin.ts), so no car is built on its tip yet (its lockfile rebuild ending, or failing, ends it; no `until`).
  */
-export type CloseWaitKind = "quiet" | "hold" | "pace" | "value" | "slots" | "repin";
+export type CloseWaitKind = "quiet" | "hold" | "pace" | "value" | "slots" | "repin" | "red";
 export type CloseWait = { kind: CloseWaitKind; until?: string };
 
 /** A car in flight as the close rule sees it. */
@@ -293,8 +293,8 @@ export interface CarCi {
   failing(car: Car): Promise<FailingTest[] | "unread">;
   /** Reruns the failed jobs of the runs; whether GitHub took it. */
   rerunFailed(car: Car, runIds: readonly number[]): Promise<boolean>;
-  /** Cancels the car's runs still going. */
-  cancel(car: Car): Promise<void>;
+  /** Cancels the car's runs still going; whether they are cancelled (or none was going), false when no cancel could be asked of GitHub. */
+  cancel(car: Car): Promise<boolean>;
   /** Closes the car's integration PR with a "Closing:" comment naming `reason`, and cancels its runs. */
   close(car: Car, reason: string): Promise<void>;
   /** Whether `sha` (a car's tip, or a PR head) has every required check green, read on that exact commit. */
@@ -392,6 +392,8 @@ export type PassCtx = {
   params: Params;
   /** The repo's queue, rank order. */
   queue: readonly Waiting[];
+  /** PRs of the queue snapshot that landed or were ejected earlier in the pass, as `<number>@<head>`: no car takes them. */
+  gone?: ReadonlySet<string>;
   now: Date;
   /** Applies an item event and resolves once it is written. */
   emit: (e: MergeEvent) => Promise<void>;

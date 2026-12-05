@@ -10,6 +10,7 @@ export interface Access {
   note: string | null;
   github_id: number | null;
   workspaces: Generated<number>;
+  workspaces_off: Generated<number>;
 }
 
 export interface AccountUsageSamples {
@@ -40,6 +41,18 @@ export interface ActivitySync {
   read_at: string;
   error: string | null;
   retry_at: string | null;
+}
+
+export interface AgentBuildSlots {
+  id: Generated<number>;
+  workspace_id: number;
+  n: number;
+  env_id: string;
+  login: string;
+  state: string;
+  created_at: string;
+  granted_at: string | null;
+  seen_at: string;
 }
 
 export interface AgentRunItems {
@@ -2621,6 +2634,7 @@ export interface RemoteCalls {
   refusals: Generated<number>;
   refused_token: number | null;
   sched_score: number | null;
+  steer: Generated<number>;
   lease_timeout_ms: number | null;
   stop: string | null;
   workspace_id: number | null;
@@ -2713,6 +2727,16 @@ export interface RemoteRunnerCooloffs {
   failures_since: number | null;
   drop_cooloffs: Generated<number>;
   drop_cooloff_at: number | null;
+}
+
+export interface RemoteSteers {
+  call_id: number;
+  seq: number;
+  lease_secret_hash: string;
+  text: string;
+  sent_by: string;
+  created_at: number;
+  delivered_at: number | null;
 }
 
 export interface RepoDeps {
@@ -3429,6 +3453,7 @@ export interface DB {
   account_usage_samples: AccountUsageSamples;
   actions: Actions;
   activity_sync: ActivitySync;
+  agent_build_slots: AgentBuildSlots;
   agent_run_items: AgentRunItems;
   agent_run_texts: AgentRunTexts;
   agent_run_tools: AgentRunTools;
@@ -3632,6 +3657,7 @@ export interface DB {
   remote_no_taker: RemoteNoTaker;
   remote_passages: RemotePassages;
   remote_runner_cooloffs: RemoteRunnerCooloffs;
+  remote_steers: RemoteSteers;
   repo_deps: RepoDeps;
   repo_permissions: RepoPermissions;
   repo_step_approvals: RepoStepApprovals;
@@ -3691,6 +3717,7 @@ export interface DB {
   "main.account_usage_samples": AccountUsageSamples;
   "main.actions": Actions;
   "main.activity_sync": ActivitySync;
+  "main.agent_build_slots": AgentBuildSlots;
   "main.agent_run_items": AgentRunItems;
   "main.agent_run_texts": AgentRunTexts;
   "main.agent_run_tools": AgentRunTools;
@@ -3894,6 +3921,7 @@ export interface DB {
   "main.remote_no_taker": RemoteNoTaker;
   "main.remote_passages": RemotePassages;
   "main.remote_runner_cooloffs": RemoteRunnerCooloffs;
+  "main.remote_steers": RemoteSteers;
   "main.repo_deps": RepoDeps;
   "main.repo_permissions": RepoPermissions;
   "main.repo_step_approvals": RepoStepApprovals;
@@ -3953,10 +3981,11 @@ export interface DB {
 
 /** Each table's and view's columns in table order (no rowid), for selecting a whole row: `kx.cols`. */
 export const COLUMNS = {
-  access: ["login", "role", "added_by", "added_at", "note", "github_id", "workspaces"],
+  access: ["login", "role", "added_by", "added_at", "note", "github_id", "workspaces", "workspaces_off"],
   account_usage_samples: ["account_id", "t", "five_hour_pct", "weekly_pct"],
   actions: ["id", "decision_id", "repo", "number", "kind", "state", "comment_url", "reason", "created_at", "attempts"],
   activity_sync: ["repo", "number", "head", "updated_at", "read_at", "error", "retry_at"],
+  agent_build_slots: ["id", "workspace_id", "n", "env_id", "login", "state", "created_at", "granted_at", "seen_at"],
   agent_run_items: ["run_id", "repo", "number"],
   agent_run_texts: ["run_id", "prompt", "output"],
   agent_run_tools: ["run_id", "seq", "tool", "args", "result_bytes", "is_error", "started_at", "ended_at", "check_id"],
@@ -4150,7 +4179,7 @@ export const COLUMNS = {
   release_apps: ["repo", "name", "stars", "updated_at"],
   release_assets: ["asset_id", "repo", "release_id", "tag", "release_name", "published_at", "prerelease", "name", "platform", "processor", "format", "downloads", "first_seen", "updated_at", "gone_at"],
   remote_call_items: ["call_id", "pos", "repo", "number"],
-  remote_calls: ["id", "job_id", "step", "stage", "run_id", "prompt_id", "prompt_version", "tier", "effort", "asked_model", "bundle", "state", "items", "repo", "repos", "class", "level", "since", "seen_at", "queued_since", "queued_ms", "user_login", "harness", "harness_version", "model", "lease_secret_hash", "token_id", "leased_at", "heartbeat_at", "started_at", "claim_id", "attempt", "max_attempts", "timeout_ms", "parent_id", "sticky_login", "for_login", "own_lane", "bound_slot", "lane", "fallback_login", "released_by", "released_at", "released_token", "release_wait_ms", "setup_retries", "progress", "reply", "usage", "turns", "session_id", "duration_ms", "error", "ended_at", "reference_repo", "root", "authors", "picked_by", "picked_at", "pick_until", "no_taker_since", "bundle_hash", "consumed_at", "base_stdin", "refusals", "refused_token", "sched_score", "lease_timeout_ms", "stop", "workspace_id"],
+  remote_calls: ["id", "job_id", "step", "stage", "run_id", "prompt_id", "prompt_version", "tier", "effort", "asked_model", "bundle", "state", "items", "repo", "repos", "class", "level", "since", "seen_at", "queued_since", "queued_ms", "user_login", "harness", "harness_version", "model", "lease_secret_hash", "token_id", "leased_at", "heartbeat_at", "started_at", "claim_id", "attempt", "max_attempts", "timeout_ms", "parent_id", "sticky_login", "for_login", "own_lane", "bound_slot", "lane", "fallback_login", "released_by", "released_at", "released_token", "release_wait_ms", "setup_retries", "progress", "reply", "usage", "turns", "session_id", "duration_ms", "error", "ended_at", "reference_repo", "root", "authors", "picked_by", "picked_at", "pick_until", "no_taker_since", "bundle_hash", "consumed_at", "base_stdin", "refusals", "refused_token", "sched_score", "steer", "lease_timeout_ms", "stop", "workspace_id"],
   remote_checks: ["id", "call_id", "run_id", "input", "state", "result", "requested_at", "ended_at"],
   remote_cooloffs: ["login", "until", "reason", "failures", "failures_since"],
   remote_helpers: ["token_id", "login", "readiness", "until", "reason", "harness", "models", "reserve", "usage", "reported_at", "slots", "busy", "last_error", "helper_version", "login_renews_at", "idle_claim_at", "idle_tiers", "idle_repos", "machine", "interactive_lane", "max_calls"],
@@ -4160,6 +4189,7 @@ export const COLUMNS = {
   remote_no_taker: ["repo", "since"],
   remote_passages: ["id", "call_id", "run_id", "user_login", "repo", "passage_id", "page", "at"],
   remote_runner_cooloffs: ["token_id", "login", "until", "reason", "failures", "failures_since", "drop_cooloffs", "drop_cooloff_at"],
+  remote_steers: ["call_id", "seq", "lease_secret_hash", "text", "sent_by", "created_at", "delivered_at"],
   repo_deps: ["repo", "upstream", "sha", "pins", "read_at"],
   repo_permissions: ["login", "repo", "permission", "checked_at"],
   repo_step_approvals: ["repo", "step", "by", "at"],

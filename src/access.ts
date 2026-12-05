@@ -8,6 +8,7 @@ import type { Db } from "./db/index.ts";
 import { openDb } from "./db/open.ts";
 import { closeLoginWorkspaces } from "./build/agent-workspaces.ts";
 import { audit } from "./dash/audit.ts";
+import { workspacesPermission } from "./dash/mcp/tokens.ts";
 
 export type { AccessRow };
 
@@ -67,8 +68,9 @@ export async function setRole(db: Db, by: string, login: string, role: Role, opt
 }
 
 /**
- * Grants or takes back the login's workspaces permission (the MCP Connector's workspace tools); false when it already was so.
- * Taking it back closes the login's workspaces: their queued calls are refused and their running builds and commands stop.
+ * Grants or turns off the login's workspaces permission (the MCP Connector's workspace tools), which operators and maintainers
+ * have by default until it is turned off; false when it already was so. Turning it off closes the login's workspaces: their
+ * queued calls are refused and their running builds and commands stop.
  */
 export async function setWorkspaces(db: Db, by: string, login: string, on: boolean): Promise<boolean> {
   const r = await refusing(() => access.setWorkspaces(db, by, login, on));
@@ -89,7 +91,9 @@ async function run(args: string[]): Promise<void> {
         const rows = await listAccess(db);
         if (!rows.length) console.log("access list is empty");
         for (const r of rows) {
-          console.log(`${r.login.padEnd(40)} ${r.role.padEnd(10)} added ${r.added_at?.slice(0, 10) ?? "-"} by ${r.added_by ?? "-"}${r.workspaces ? "  workspaces" : ""}${r.note ? `  ${r.note}` : ""}`);
+          const ws = workspacesPermission({ role: r.role as Role, workspaces: r.workspaces, workspaces_off: r.workspaces_off });
+          const wsText = ws === "granted" ? "  workspaces" : ws === "default" ? "  workspaces by default" : ws === "off" ? "  workspaces off" : "";
+          console.log(`${r.login.padEnd(40)} ${r.role.padEnd(10)} added ${r.added_at?.slice(0, 10) ?? "-"} by ${r.added_by ?? "-"}${wsText}${r.note ? `  ${r.note}` : ""}`);
         }
         return;
       }
@@ -123,7 +127,7 @@ async function run(args: string[]): Promise<void> {
         const on = rest[0];
         if (!login || rest.length !== 1 || (on !== "on" && on !== "off")) break;
         const changed = await setWorkspaces(db, "cli", login, on === "on");
-        console.log(`${login} ${changed ? "now" : "already"} ${on === "on" ? "has" : "lacks"} the workspaces permission${on === "off" ? "; their workspaces are closed" : ""}`);
+        console.log(`${login} ${changed ? "now" : "already"} ${on === "on" ? "has" : "lacks"} the workspaces permission${on === "off" ? " (turned off, also for an operator or maintainer, who have it by default); their workspaces are closed" : ""}`);
         return;
       }
     }

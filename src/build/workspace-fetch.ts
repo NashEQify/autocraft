@@ -462,6 +462,9 @@ export async function adoptSeedFetches(db: Db, api: KubeApi, workspaceId: number
   runSeedFetch(db, api, w, take.id, seedFetchDir(take.args)!, o);
 }
 
+/** What a call that needs the dependencies returns when its wait for the seed's fetch ran out (seedFetchWait's `signal`). */
+export const STILL_FETCHING = "not run: the workspace's dependencies are still being fetched; call it again";
+
 /** How long a seed fetch may run before the calls that wait for it go on without it: the deadline its row is given. */
 const SEED_FETCH_LIMIT_MS = DEPENDENCIES_CALL_MS + CALL_GRACE_MS;
 
@@ -471,10 +474,15 @@ const SEED_FETCH_LIMIT_MS = DEPENDENCIES_CALL_MS + CALL_GRACE_MS;
  * run the call. A fetch row that another process runs is read until it ends, or until its deadline has passed; one this process
  * runs is waited for until the same deadline, past which the calls that waited are told and later calls run as the workspace is.
  * `noWait` (a read-only sibling call, src/build/workspace-relay.ts WorkspaceServer): while the fetch runs, the call is not run and
- * is told so at once, with how long the fetch has run, instead of waiting for it.
+ * is told so at once, with how long the fetch has run, instead of waiting for it. When `signal` fires first (the call's own wait
+ * limit), returns STILL_FETCHING; the fetch goes on.
  */
-export async function seedFetchWait(db: Db, workspaceId: number, o: { pollMs?: number; noWait?: boolean; now?: () => number } = {}): Promise<string | null> {
+export async function seedFetchWait(db: Db, workspaceId: number, o: { pollMs?: number; noWait?: boolean; now?: () => number; signal?: AbortSignal } = {}): Promise<string | null> {
   const now = o.now ?? Date.now;
+  const aborted = o.signal ? new Promise<"aborted">((resolve) => {
+    if (o.signal!.aborted) resolve("aborted");
+    else o.signal!.addEventListener("abort", () => resolve("aborted"), { once: true });
+  }) : null;
   const f = seedFetches.get(workspaceId);
   if (f) {
     const waited = !f.settled;
@@ -482,9 +490,12 @@ export async function seedFetchWait(db: Db, workspaceId: number, o: { pollMs?: n
     // Past the deadline a read-only sibling call runs as the workspace is; the workspace's own call is told once (below).
     if (waited && left <= 0 && (f.overdue || o.noWait)) return null;
     if (waited && o.noWait) return stillFetching(now() - f.startedMs);
+    // Not unref'd: a call waiting for the fetch keeps the process alive until it has its answer, even while nothing else (the
+    // fetch's own requests included) holds the event loop.
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const r = await Promise.race([f.done, new Promise<null>((res) => { timer = setTimeout(() => res(null), Math.max(0, left)); timer.unref?.(); })]);
+    const r = await Promise.race([f.done, new Promise<null>((res) => { timer = setTimeout(() => res(null), Math.max(0, left)); }), ...(aborted ? [aborted] : [])]);
     clearTimeout(timer);
+    if (r === "aborted") return STILL_FETCHING;
     if (r === null) {
       f.overdue = true;
       return overdueResult(now() - f.startedMs);
@@ -499,8 +510,12 @@ export async function seedFetchWait(db: Db, workspaceId: number, o: { pollMs?: n
     const row = (await loadRunningSeeds(db, [workspaceId])).find((r) => seedFetchDir(r.args) !== null);
     if (!row || (row.deadline_at !== null && row.deadline_at < new Date(now()).toISOString())) break;
     if (o.noWait) return stillFetching(row.deadline_at === null ? 0 : now() - (Date.parse(row.deadline_at) - SEED_FETCH_LIMIT_MS));
+    if (o.signal?.aborted) return STILL_FETCHING;
     waited = true;
-    await new Promise((r) => setTimeout(r, o.pollMs ?? SEED_POLL_MS));
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([new Promise((r) => { timer = setTimeout(r, o.pollMs ?? SEED_POLL_MS); }), ...(aborted ? [aborted] : [])]);
+    clearTimeout(timer);
+    if (o.signal?.aborted) return STILL_FETCHING;
   }
   if (!waited) return null;
   const w = await getWorkspace(db, workspaceId);

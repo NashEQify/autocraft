@@ -6,6 +6,7 @@ import type { EventKind, Goal, ItemKey, ItemKind, Part, QuestionKind, QuestionOp
 import type { InfraLayer, Outcome, TaskKind, TaskState } from "../../../task/contract.ts";
 import type { Rates } from "../../../../web/src/api/types.ts";
 import type { CarFeedEntry, CarWait } from "../../../merge/car-feed.ts";
+import type { CarLanding, NextCarLanding } from "../../../merge/landing.ts";
 
 /** The state fields every surface shows, copied from `View`. */
 export type StateFields = Pick<View, "label" | "line" | "delayed" | "state" | "goal" | "fullReview" | "weight" | "people" | "queue" | "task">;
@@ -114,6 +115,18 @@ export type ItemResponse = ItemFacts & StateFields & {
    * for other readers). Null when nothing it waits for has a queue, or the item is veiled.
    */
   wait: { text: string; order: string | null } | null;
+  /** Staff only, for an item with a queued model task: for each Task Runner login its route considers, whether it takes the task now and why not. */
+  runners?: ItemRunnerReason[];
+};
+
+/**
+ * One Task Runner login's answer for a queued task of the item (src/runner/core-route.ts runnerReasons): `place` where it stands in
+ * the task's route, `takes` whether routing binds the task to it now, `why` the reason code when not, `text` the whole answer in
+ * one line with the numbers its room comes from.
+ */
+export type ItemRunnerReason = {
+  task: number; kind: TaskKind; since: string; login: string; place: "shared" | "interactive" | "asker" | "approver" | "starter" | "own";
+  takes: boolean; why: string | null; text: string;
 };
 
 /** A duplicate of an item; `main`: the duplicate check keeps it as the main item of the pair. */
@@ -246,6 +259,8 @@ export type QueueCarShape = {
   wait: CarWait; waitText: string;
   /** Its timeline, oldest first. A PR the viewer may not see is left out. */
   feed: CarFeedEntry[];
+  /** When it is expected to land (src/merge/landing.ts); null: it is red and does not land as it is. */
+  lands: CarLanding | null;
 };
 /**
  * A check or status on a car's tip. `state`: pending (not started, or waiting for approval), running, passed, failed (also cancelled
@@ -261,7 +276,7 @@ export type QueueCheckShape = {
  * arrive) or `hold` (the oldest PR's hold limit) until `until`, `pace` (time between car starts) until `until`, `value` (stacking on
  * the running cars does not pay yet), `slots` (every CI run in use).
  */
-export type QueueWaitShape = { kind: "now" | "quiet" | "hold" | "pace" | "value" | "slots" | "repin"; until: string | null };
+export type QueueWaitShape = { kind: "now" | "quiet" | "hold" | "pace" | "value" | "slots" | "repin" | "red"; until: string | null };
 /** A PR ejected from a car in the last day, with the one-line reason. */
 export type QueueEjectedShape = { item: ItemKey; title: string; at: string; reason: string | null };
 /** A car that landed: its integration PR, its members and when the default branch moved to its tip. */
@@ -271,7 +286,12 @@ export type QueueLandedShape = { id: number; pr: number | null; prUrl: string | 
  * ejected in the last day and the last landed cars. A repo with nothing queued comes with every list empty.
  */
 export type QueueResponse = {
-  repos: { repo: string; entries: QueueEntryShape[]; cars: QueueCarShape[]; wait: QueueWaitShape | null; ejected: QueueEjectedShape[]; landed: QueueLandedShape[] }[];
+  repos: {
+    repo: string; entries: QueueEntryShape[]; cars: QueueCarShape[]; wait: QueueWaitShape | null;
+    /** When the next car of the PRs in no car leaves and lands; null when none waits. */
+    next: NextCarLanding | null;
+    ejected: QueueEjectedShape[]; landed: QueueLandedShape[];
+  }[];
 };
 
 // ---- Agents (the Work queue) ---------------------------------------------------------------------------------------------------

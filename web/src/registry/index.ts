@@ -4,6 +4,7 @@ import type { FeatureModule } from "./types";
 import { setListPages } from "../api/scope";
 import { maintainHomeModule } from "../modules/maintain/home";
 import { maintainQueueModule } from "../modules/maintain/queue";
+import { maintainMergeTrainModule } from "../modules/maintain/merge-train";
 import { maintainItemsModule } from "../modules/maintain/items";
 import { maintainItemModule } from "../modules/maintain/item";
 import { helpModule } from "../modules/help";
@@ -25,6 +26,7 @@ export const modules: FeatureModule[] = [
   maintainHomeModule,
   overviewModule,
   maintainQueueModule,
+  maintainMergeTrainModule,
   helpModule,
   runnerModule,
   maintainItemsModule,
