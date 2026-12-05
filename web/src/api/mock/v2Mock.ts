@@ -215,13 +215,14 @@ function queueMock(): QueueResponse {
     return { title, author, url: null, githubState: "open", draft: false, createdAt: iso(-600), updatedAt: iso(-20), item: { repo: "craft-libs", number }, place: i + 1,
       approver: (["ochre-fox", "mira", null, "kiri-n"] as const)[i % 4] ?? null, weight: 5, head: "4c1d2e0", batch: null, redMain: false, line: "In the merge queue", label: "Working", delayed: false, refused: null };
   };
-  const chk = (name: string, state: QueueCheckShape["state"], startMin: number | null, endMin: number | null, role: QueueCheckShape["role"] = "required", url: string | null = `https://github.com/example/craft-libs/actions/runs/${name.length}`): QueueCheckShape =>
+  const chkIn = (repo: string) => (name: string, state: QueueCheckShape["state"], startMin: number | null, endMin: number | null, role: QueueCheckShape["role"] = "required", url: string | null = `https://github.com/example/${repo}/actions/runs/${name.length}`): QueueCheckShape =>
     ({ name, role, state, startedAt: startMin === null ? null : iso(startMin), completedAt: endMin === null ? null : iso(endMin), url });
+  const chk = chkIn("craft-libs"), photoChk = chkIn("photocraft");
   const ev = (min: number, kind: CarFeedEntry["kind"], x: Partial<CarFeedEntry> = {}): CarFeedEntry => ({ at: iso(min), kind, number: null, text: null, from: null, ...x });
   const lands = (fromMin: number, atMin: number, lateMin: number, via: [string, number, string] | null = null): CarLanding =>
     ({ from: iso(fromMin), at: iso(atMin), late: iso(lateMin), last: via?.[2] ?? null, via: via && { name: via[0], at: iso(via[1]) }, cars: 20 });
-  const base = (id: number, index: number, phase: QueueCarShape["phase"], members: number[], openedMin: number, ciMin: number | null) => ({
-    id, index, of: 4, state: phase === "building" ? "checking" : "open", phase, pr: phase === "building" ? null : 4400 + id, prUrl: phase === "building" ? null : `https://github.com/example/craft-libs/pull/${4400 + id}`,
+  const base = (id: number, index: number, phase: QueueCarShape["phase"], members: number[], openedMin: number, ciMin: number | null, repo = "craft-libs") => ({
+    id, index, of: 4, state: phase === "building" ? "checking" : "open", phase, pr: phase === "building" ? null : 4400 + id, prUrl: phase === "building" ? null : `https://github.com/example/${repo}/pull/${4400 + id}`,
     members, minutesLeft: null, ciEndsAt: ciMin === null ? null : iso(ciMin + 24), failedJob: null as string | null, openedAt: iso(openedMin), ciStartedAt: ciMin === null ? null : iso(ciMin),
   });
   const cars: QueueCarShape[] = [
@@ -235,10 +236,10 @@ function queueMock(): QueueResponse {
   ];
   const photo = (number: number, title: string, place: number): QueueEntryShape => ({ ...entry(place), title, item: { repo: "photocraft", number }, place });
   const photoCars: QueueCarShape[] = [
-    { ...base(61, 1, "running", [20076, 19963], -6, -4), of: 2, checks: [chk("Workspace / build", "running", -4, null), chk("Workspace / test", "pending", null, null)],
+    { ...base(61, 1, "running", [20076, 19963], -6, -4, "photocraft"), of: 2, checks: [photoChk("Workspace / build", "running", -4, null), photoChk("Workspace / test", "pending", null, null)],
       wait: { kind: "checks", pending: ["Workspace / build", "Workspace / test"] }, waitText: "waiting for Workspace / build, Workspace / test", feed: [ev(-6, "opened"), ev(-4, "ci-started")],
       lands: lands(-4, 21, 27, ["Workspace / build", 12, "Workspace / test"]) },
-    { ...base(62, 2, "running", [18849, 20074], -5, -3), of: 2, checks: [], wait: { kind: "no-report", until: iso(12) }, waitText: "no check has reported yet", feed: [ev(-5, "opened"), ev(-3, "ci-started")],
+    { ...base(62, 2, "running", [18849, 20074], -5, -3, "photocraft"), of: 2, checks: [], wait: { kind: "no-report", until: iso(12) }, waitText: "no check has reported yet", feed: [ev(-5, "opened"), ev(-3, "ci-started")],
       lands: lands(-3, 24, 31) },
   ];
   return { repos: [
@@ -365,7 +366,7 @@ function mockOverview(staff: boolean): OverviewResponse {
       finished: { reviews: 31, fixups: 12, implementations: 4, link: "/agents" },
     },
     train: [{
-      repo: "photocraft", link: "/queue?repo=photocraft", queued: 6, inCi: 2, minutesLeft: 25,
+      repo: "photocraft", link: "/merge-train?repo=photocraft", queued: 6, inCi: 2, minutesLeft: 25,
       rebuilt: [{ reason: "outside", n: 2 }, { reason: "left", n: 1 }],
       waitingJobs: [{ car: 812, pr: 12090, name: "build (macos-14)", since: ago(34), url: null }],
     }],

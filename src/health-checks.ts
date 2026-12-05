@@ -682,7 +682,7 @@ async function trainChecksCheck({ db, f }: CheckCtx): Promise<Check[]> {
     text: `The merge train in ${repo} waits: the required check${e.checks.size === 1 ? "" : "s"} ${[...e.checks].map((n) => `"${n}"`).join(", ")} never report${e.checks.size === 1 ? "s" : ""} on merge cars; the repository's workflows or rules need to run ${e.checks.size === 1 ? "it" : "them"} on the integration branches`,
     brief: "A merge train waits for a required check",
   }) satisfies Check);
-  return out.length ? out : [ok("train-checks", "/queue", { group: "steps" })];
+  return out.length ? out : [ok("train-checks", "/merge-train", { group: "steps" })];
 }
 
 /** Every check, in the order the lists show them. */

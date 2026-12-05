@@ -12,10 +12,9 @@
 // built on it, does not land as it is. Without history, the repo's CI time stands in for the checks. No car lands before the car below it.
 //
 // The next car leaves when the close rule's wait ends (quiet, hold, pace: their `until`; slots: the first running car landing; now:
-// the next pass) and lands one usual car run later; the value test and a repin have no end time, so neither does that car.
+// the next pass) and lands after its usual build time, car run and a merge pass; the value test and a repin have no end time, so neither does that car.
 import type { Db } from "../db/index.ts";
 import { loadCarChecks, loadLandedCars } from "../data/merge/index.ts";
-import type { CarPhase } from "./queue-view.ts";
 import type { CarCheck, CloseWait } from "./train/types.ts";
 
 /** Landed cars the check times are taken from. */
@@ -31,8 +30,8 @@ const EXPECTED_SHARE = 0.5;
 
 /** A landed car as the history reads it. */
 export type LandedCar = { createdAt: string; prAt: string | null; checks: readonly CarCheck[] };
-/** A car in flight as the plan reads it (a CarLine's fields). */
-export type PlanCar = { id: number; phase: CarPhase; openedAt: string; ciStartedAt: string | null; checks: readonly CarCheck[] };
+/** A car in flight as the plan reads it (a CarLine's fields; its phase is queue-view.ts CarPhase, spelled out so the web project does not reach that file). */
+export type PlanCar = { id: number; phase: "building" | "running" | "green" | "failed" | "culprit" | "fixing"; openedAt: string; ciStartedAt: string | null; checks: readonly CarCheck[] };
 
 /**
  * When a car lands: `at` the estimate (p50), `late` the late case (p90). `from`: its CI start, or when it is expected to start while it
@@ -76,16 +75,21 @@ export function historyOf(landed: readonly LandedCar[], ciMs: number): History {
     const start = ms(car.prAt);
     if (start === null) continue;
     let run = 0;
+    const mine: { name: string; dur: number; end: number }[] = [];
     for (const c of car.checks) {
       const s = ms(c.startedAt), e = ms(c.completedAt);
       if (!counts(c) || !passed(c) || s === null || e === null || e < s) continue;
-      const x = samples.get(c.name) ?? { dur: [], end: [] };
-      x.dur.push(e - s);
-      x.end.push(Math.max(0, e - start));
-      samples.set(c.name, x);
+      mine.push({ name: c.name, dur: e - s, end: Math.max(0, e - start) });
       run = Math.max(run, e - start);
     }
     if (run <= 0) continue;
+    // Samples count only for a car that counts, so a check's share cannot pass 1.
+    for (const m of mine) {
+      const x = samples.get(m.name) ?? { dur: [], end: [] };
+      x.dur.push(m.dur);
+      x.end.push(m.end);
+      samples.set(m.name, x);
+    }
     cars++;
     runs.push(run);
     const made = ms(car.createdAt);
@@ -100,7 +104,7 @@ type Via = { name: string; at: number };
 /** An estimate in epoch ms, before the car below is taken into account. */
 type Est = { from: number; at: number; late: number; last: string | null; via: Via | null };
 
-/** When the counted checks of a car whose CI started at `start` end (before the landing pass); null when every one ended. */
+/** When the counted checks of a car whose CI started at `start` end (before the landing pass); null when every one ended and none is expected. */
 function checksEnd(h: History, start: number, checks: readonly CarCheck[], now: number): Omit<Est, "from"> | null {
   const soonest = now + MIN_LEFT_MS;
   const counted = checks.filter(counts);
@@ -118,15 +122,20 @@ function checksEnd(h: History, start: number, checks: readonly CarCheck[], now: 
     if (!st) bump(c.name, Math.max(start + h.run.p50, soonest), Math.max(start + h.run.p90, soonest), null);
     else bump(c.name, Math.max(start + st.end.p50, began === null ? 0 : began + st.dur.p50, soonest), Math.max(start + st.end.p90, began === null ? 0 : began + st.dur.p90, soonest), null);
   }
-  if (end.last === null) return null;
-  // Checks most landed cars had that did not report yet start after the running ones.
-  const running: Via = { name: end.last, at: end.at };
-  const runningLate = end.late;
+  // Checks most landed cars had that did not report yet start after the running ones; when none is running, after the last that ended.
+  const running: Via | null = end.last === null ? null : { name: end.last, at: end.at };
+  let ref = end.at, refLate = end.late;
+  if (running === null) {
+    ref = counted.reduce((m, c) => Math.max(m, ms(c.completedAt) ?? 0), now);
+    refLate = ref;
+  }
   const seen = new Set(checks.map((c) => c.name));
   for (const [name, st] of h.checks) {
     if (seen.has(name) || st.share < EXPECTED_SHARE) continue;
-    bump(name, Math.max(start + st.end.p50, running.at + st.dur.p50, soonest), Math.max(start + st.end.p90, runningLate + st.dur.p90, soonest), running);
+    bump(name, Math.max(start + st.end.p50, ref + st.dur.p50, soonest), Math.max(start + st.end.p90, refLate + st.dur.p90, soonest), running);
   }
+  // Every counted check ended and none is expected: the next pass decides.
+  if (end.last === null) return null;
   return end;
 }
 

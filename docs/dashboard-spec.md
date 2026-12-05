@@ -110,11 +110,11 @@ One item pane. It reads the item (`GET /api/v2/items/<repo>/<n>`: `view()`'s lab
 
 ### Work queue (`/queue`)
 
-`GET /api/v2/agents`: **Tasks**, the running and queued tasks. Under them one line counts the PRs queued to merge, says when the next car lands and links to the Merge train page. Read only.
+`GET /api/v2/agents` and `GET /api/v2/queue` (for the count line only): **Tasks**, the running and queued tasks. Under them one line counts the PRs queued to merge, says when the next car lands and links to the Merge train page. Read only.
 
 ### Merge train (`/merge-train`)
 
-`GET /api/v2/queue`: when the queued PRs land. Read only.
+`GET /api/v2/queue`: when the queued PRs land. The page reads the queue; its one write is Add, below.
 
 - **Add** (for whoever runs a repo): a button beside the filters that opens an overlay with one large box to paste PR links or `repo#12` refs into, one or many, split on spaces, commas or lines (`#12` alone when the reader runs one repo). It lists the PRs it read and what it could not; one press sends `merge` for all of them through `POST /api/v2/request`, as a typed command: it approves each merge and queues it, and a PR nobody started goes straight to the merge queue. The reply says what ran, or why nothing did.
 - Filters, kept in the URL: All or Mine (PRs the reader queued or wrote), one repo (`?repo=`), and words in the title, the number or a login.

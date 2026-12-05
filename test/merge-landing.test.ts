@@ -2,7 +2,7 @@
 // the car below, and not at all for a red car or one built on it.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { planLandings, type LandedCar, type PlanCar } from "../src/merge/landing.ts";
+import { historyOf, planLandings, type LandedCar, type PlanCar } from "../src/merge/landing.ts";
 import type { CarCheck } from "../src/merge/train/types.ts";
 
 const NOW = new Date("2026-12-04T14:00:00.000Z");
@@ -30,6 +30,27 @@ test("a check the landed cars had that has not reported yet lands the car after 
   assert.ok(ms(l.via!.at) > NOW.getTime(), "the running build ends ahead");
   assert.ok(ms(l.at) > ms(l.via!.at), "the car lands after the build and the test after it");
   assert.ok(ms(l.late) >= ms(l.at));
+});
+
+test("once every reported check has ended, a check the landed cars had still counts: the car does not land on the next pass", () => {
+  const car = running(1, [check("build", -12, -1)], -12);
+  const l = planLandings({ now: NOW, ciMs: CI_MS, landed: HISTORY, cars: [car], wait: null }).cars.get(1)!;
+  assert.equal(l.last, "test");
+  assert.ok(ms(l.at) > NOW.getTime() + 5 * 60_000, "the test still runs for its usual length after the build");
+  assert.ok(ms(l.late) >= ms(l.at));
+  // With nothing expected, the next pass decides.
+  const done = planLandings({ now: NOW, ciMs: CI_MS, landed: HISTORY, cars: [running(2, [check("build", -30, -20), check("test", -20, -5)], -30)], wait: null }).cars.get(2)!;
+  assert.equal(done.last, null);
+  assert.ok(ms(done.at) < ms(l.at));
+});
+
+test("a landed car the history skips adds no check times", () => {
+  const skipped: LandedCar = { createdAt: at(-130), prAt: at(-100), checks: [check("build", -120, -110), check("lint", -120, -111)] };
+  const alone = historyOf([skipped], CI_MS);
+  assert.equal(alone.cars, 0);
+  assert.equal(alone.checks.size, 0);
+  for (const st of historyOf([skipped, ...HISTORY], CI_MS).checks.values()) assert.ok(st.share <= 1);
+  assert.ok(!historyOf([skipped, ...HISTORY], CI_MS).checks.has("lint"));
 });
 
 test("no car lands before the car below it", () => {

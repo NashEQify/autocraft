@@ -9,9 +9,8 @@ import { queueOf } from "./adapter.ts";
 import { mergeDryRun, setMergeDryRun } from "./dry-run.ts";
 import { MERGE_CHECK_NAME, mergeCheckOn } from "./check.ts";
 import { checksSummary, waitText } from "./car-feed.ts";
-import { carLines, closeWaitNow, closeWaitText } from "./queue-view.ts";
+import { carLinesWithCi, closeWaitNow, closeWaitText } from "./queue-view.ts";
 import { landingText, loadLandingHistory, nextCarText, planLandings } from "./landing.ts";
-import { loadMetrics } from "./train/metrics.ts";
 import { loadMergeReport, reportText } from "./report.ts";
 import { mergeSettingsOf, mergeSettingsText, saveMergeSettings, type MergeSettingsPatch } from "./settings.ts";
 
@@ -91,10 +90,10 @@ export const commands = {
 /** The repo's queue in merge order (each PR's car or place and its state line), its cars bottom first, and the close rule's wait. */
 async function queueText(db: Db, repo: string, now: Date): Promise<string> {
   const [queue, train] = await Promise.all([queueOf(db, repo), loadTrain(db, repo)]);
-  const [vs, cars, wait, history, metrics] = await Promise.all([
-    views(db, queue.entries.map((e) => e.item)), carLines(db, train, now), closeWaitNow(db, queue, train, now), loadLandingHistory(db, repo), loadMetrics(db, repo, now),
+  const [vs, { lines: cars, ciMs }, wait, history] = await Promise.all([
+    views(db, queue.entries.map((e) => e.item)), carLinesWithCi(db, train, now, true), closeWaitNow(db, queue, train, now), loadLandingHistory(db, repo),
   ]);
-  const plan = planLandings({ now, ciMs: metrics.ciMs, landed: history, cars, wait });
+  const plan = planLandings({ now, ciMs, landed: history, cars, wait });
   const carOf = new Map(cars.flatMap((c) => c.members.map((n) => [n, c] as const)));
   const lines = [`${repo}: ${queue.entries.length} PR${queue.entries.length === 1 ? "" : "s"} queued, ${cars.length} car${cars.length === 1 ? "" : "s"}; next car: ${closeWaitText(wait)}`];
   queue.entries.forEach((e, i) => {

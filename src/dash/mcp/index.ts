@@ -231,7 +231,7 @@ export const TOOLS = [
   },
   {
     name: "list_merge_queue",
-    description: "The merge queue as on the dashboard's Queue page: each queued PR in merge order per repo, with its place, state and state line (why it does not merge yet), weight, its car in the merge train (car n of m), who approved it (staff only) and the reason a merge was refused, if any; and each repo's cars bottom first, with their integration PR, members, about how many minutes of CI they have left, what each waits on now, its checks (name, state, required or optional, link) and its timeline.",
+    description: "The merge queue as on the dashboard's Merge train page: each queued PR in merge order per repo, with its place, state and state line (why it does not merge yet), weight, its car in the merge train (car n of m), who approved it (staff only) and the reason a merge was refused, if any; and each repo's cars bottom first, with their integration PR, members, about how many minutes of CI they have left, what each waits on now, when each is expected to land (`lands`: the estimate, the late case, the check that ends last and the cars it comes from; null for a red car and the cars built on it), its checks (name, state, required or optional, link) and its timeline; and `nextCars`, for each repo the PRs in no car wait in, when the next car leaves and lands.",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {

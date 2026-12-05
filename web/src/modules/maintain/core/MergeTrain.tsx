@@ -1,4 +1,4 @@
-// The merge trains on the Work queue as one list per repo, grouped by car: the car that lands next first, then the PRs waiting for the
+// The merge trains on the Merge train page as one list per repo, grouped by car: the car that lands next first, then the PRs waiting for the
 // next car. A group's head says when its car lands; each PR row says who queued it. Filters narrow it to the viewer's own PRs, one repo
 // or words in the title; "Add" beside them approves PRs' merges and queues them. A car's head opens its checks and timeline. The last landed cars and the PRs ejected in the last day fold away.
 import { useId, useState, type ReactNode } from "react";
@@ -11,6 +11,8 @@ import { clock, day } from "../../../lib/format";
 import { itemPath } from "../../../lib/links";
 import { useNow } from "../../../lib/useNow";
 import { useUser } from "../../../shell/UserContext";
+import { useScope } from "../../../api/scope";
+import { EmptyState } from "../../../ui/atoms/EmptyState";
 import { ItemIcon } from "../../../ui/atoms/ItemIcon";
 import { Select } from "../../../ui/atoms/Select";
 import { TextLink } from "../../../ui/atoms/TextLink";
@@ -74,12 +76,12 @@ function Bar({ name, l, now }: { name: string; l: CarLanding; now: number }) {
 
 /** "~11:41 · in 3 min", the late estimate in its tip; or why there is no time. */
 function When({ l, now, none }: { l: CarLanding | null; now: number; none: string }) {
-  if (!l) return <span className="shrink-0 text-xs text-ink/55">{none}</span>;
+  if (!l) return <span className="shrink-0 text-xs text-ink/60">{none}</span>;
   const late = clock(l.late) !== clock(l.at) ? t("late estimate {time}", { time: clock(l.late) }) : undefined;
   return (
     <span className="num shrink-0 text-xs" title={late}>
       <span className="font-medium text-ink">~{clock(l.at)}</span>
-      <span className="text-ink/55"> · {inText(l.at, now)}</span>
+      <span className="text-ink/60"> · {inText(l.at, now)}</span>
       {late && <span className="sr-only">, {late}</span>}
     </span>
   );
@@ -105,23 +107,29 @@ function nextLine(w: QueueWaitShape | null, leaves: string | null, running: numb
   return [leaves ? t("Leaves ~{time}", { time: clock(leaves) }) : null, why].filter(Boolean).join(", ");
 }
 
-/** One PR: its number and title, who queued it. */
+/** One PR: its number and title, who queued it, and why the merge was refused or that main is red. */
 function PrRow({ e, number, repo }: { e: QueueEntryShape | undefined; number: number; repo: string }) {
-  const by = e ? (e.approver ?? t("the merge rule")) : null;
+  // A veiled entry has no head (queue.ts): its approver is hidden, not absent.
+  const by = e ? (e.approver ?? (e.head === "" ? null : t("the merge rule"))) : null;
   return (
-    <li className="flex min-h-9 items-center gap-2.5 px-3 py-1.5 pl-[38px] text-sm hover:bg-ink/[0.025]">
+    <li className="flex min-h-9 flex-wrap items-center gap-x-2.5 gap-y-0.5 px-3 py-1.5 pl-[38px] text-sm hover:bg-ink/[0.025]">
       <ItemIcon kind="pr" state={e ? stateOf(e.githubState) : "open"} draft={e?.draft} />
       <Link to={itemPath(repo, number)} className="flex min-w-0 flex-1 items-baseline gap-2 outline-none hover:underline focus-visible:underline">
-        <span className="num shrink-0 text-xs text-ink/50">#{number}</span>
+        <span className="num shrink-0 text-xs text-ink/60">#{number}</span>
         <span className="truncate">{e?.title ?? ""}</span>
       </Link>
-      {(e?.redMain || e?.refused) && <span className="shrink-0 text-2xs text-warn" title={e.refused ?? undefined}>{e.refused ? t("refused") : t("red main")}</span>}
-      {by && <span className="hidden shrink-0 text-xs text-ink/55 sm:inline">{t("queued by {who}", { who: by })}</span>}
+      {e?.redMain && <span className="shrink-0 text-2xs text-warn">{t("red main")}</span>}
+      {e?.refused && <span className="shrink-0 text-2xs text-warn">{t("refused")}</span>}
+      {by && <span className="max-w-[45%] shrink-0 truncate text-xs text-ink/70">{t("queued by {who}", { who: by })}</span>}
+      {e?.refused && <p className="basis-full pl-[26px] text-xs text-warn">{e.refused}</p>}
     </li>
   );
 }
 
-/** A group: its head (a button that opens `detail` when given) and its PRs. */
+/**
+ * A group: its head (a button that opens `detail` when given) and its PRs. `when` sits beside the button, not inside it: the
+ * children of a button are presentational, so a progressbar in it would not be exposed. A press on the head's row opens it too.
+ */
 function Group({ icon, name, line, when, detail, children }: { icon: ReactNode; name: string; line: string; when: ReactNode; detail?: ReactNode; children: ReactNode }) {
   const [open, setOpen] = useState(false);
   const id = useId();
@@ -130,19 +138,22 @@ function Group({ icon, name, line, when, detail, children }: { icon: ReactNode; 
       {icon}
       <span className="shrink-0 text-sm font-medium">{name}</span>
       <span className="min-w-0 flex-1 truncate text-xs text-ink/60">{line}</span>
-      {when}
     </>
   );
   return (
     <li>
       {detail ? (
-        <button type="button" aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)}
-          className="flex min-h-10 w-full items-center gap-2.5 bg-ink/[0.025] px-3 text-left outline-none hover:bg-ink/[0.045] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/60">
-          {head}
+        // The row's click is for the mouse; the button inside is the keyboard's way in (its click bubbles up to the row).
+        <div onClick={() => setOpen(!open)} className="flex min-h-10 cursor-pointer items-center gap-2.5 bg-ink/[0.025] px-3 hover:bg-ink/[0.045]">
+          <button type="button" aria-expanded={open} aria-controls={id}
+            className="flex min-h-10 min-w-0 flex-1 items-center gap-2.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/60">
+            {head}
+          </button>
+          {when}
           <CaretRightIcon aria-hidden className={cn("size-3.5 shrink-0 text-ink/45 transition-transform", open && "rotate-90")} />
-        </button>
+        </div>
       ) : (
-        <div className="flex min-h-10 items-center gap-2.5 bg-ink/[0.025] px-3">{head}<span aria-hidden className="w-3.5 shrink-0" /></div>
+        <div className="flex min-h-10 items-center gap-2.5 bg-ink/[0.025] px-3">{head}{when}<span aria-hidden className="w-3.5 shrink-0" /></div>
       )}
       {open && detail && <div id={id} className="border-y border-line bg-raised px-4 py-3 pl-[38px]">{detail}</div>}
       <ul>{children}</ul>
@@ -173,14 +184,14 @@ function RepoTrain({ r, keep, filtering, now, showName }: { r: Repo; keep: (e: Q
     <section aria-label={t("Merge train of {repo}", { repo: r.repo })} className="flex flex-col gap-2">
       <h2 className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
         {showName && <span className="text-sm font-semibold">{r.repo}</span>}
-        <span className="num text-xs text-ink/55">{summary}{red > 0 && <span className="text-bad"> · {red === 1 ? t("1 car red") : t("{n} cars red", { n: red })}</span>}</span>
+        <span className="num text-xs text-ink/60">{summary}{red > 0 && <span className="text-bad"> · {red === 1 ? t("1 car red") : t("{n} cars red", { n: red })}</span>}</span>
       </h2>
       <ol aria-label={t("Cars of {repo}, the next to land first", { repo: r.repo })} className="divide-y divide-line overflow-hidden rounded border border-line bg-panel">
         {cars.map(({ c, members }) => {
           const name = t("Car {n}", { n: c.index });
           return (
             <Group key={c.id} icon={<PhaseIcon phase={c.phase} />} name={name} line={carLine(c)} detail={<CarDetail c={c} now={now} />}
-              when={<>{c.lands && <Bar name={name} l={c.lands} now={now} />}<When l={c.lands} now={now} none={RED.has(c.phase) ? t("does not land") : t("no time yet")} /></>}>
+              when={<>{c.lands && <Bar name={name} l={c.lands} now={now} />}<When l={c.lands} now={now} none={t("does not land")} /></>}>
               {members.map((m) => <PrRow key={m} e={byNumber.get(m)} number={m} repo={r.repo} />)}
             </Group>
           );
@@ -204,14 +215,14 @@ function RepoTrain({ r, keep, filtering, now, showName }: { r: Repo; keep: (e: Q
                   {c.pr !== null && c.prUrl && <TextLink href={c.prUrl} className="code" aria-label={t("Integration PR #{n} on GitHub", { n: c.pr })}>#{c.pr}</TextLink>}
                 </p>
                 <ul className="mt-1 flex flex-col gap-0.5 pl-6">{c.members.map((m) => (
-                  <li key={m.item.number} className="flex items-baseline gap-2 text-sm"><span className="num text-xs text-ink/50">#{m.item.number}</span><Link to={itemPath(m.item.repo, m.item.number)} className="truncate hover:underline">{m.title}</Link></li>
+                  <li key={m.item.number} className="flex items-baseline gap-2 text-sm"><span className="num text-xs text-ink/60">#{m.item.number}</span><Link to={itemPath(m.item.repo, m.item.number)} className="truncate hover:underline">{m.title}</Link></li>
                 ))}</ul>
                 {c.feed.length > 0 && <div className="mt-1.5 pl-6"><Feed feed={c.feed} label={t("Timeline of the landed car")} /></div>}
               </li>
             ))}
             {r.ejected.map((x) => (
               <li key={`e${x.item.number}`} className="px-4 py-2">
-                <p className="flex items-baseline gap-2"><XCircleIcon aria-hidden weight="bold" className="size-4 shrink-0 self-center text-bad" /><span className="num text-xs text-ink/50">#{x.item.number}</span><Link to={itemPath(x.item.repo, x.item.number)} className="truncate hover:underline">{x.title}</Link></p>
+                <p className="flex items-baseline gap-2"><XCircleIcon aria-hidden weight="bold" className="size-4 shrink-0 self-center text-bad" /><span className="num text-xs text-ink/60">#{x.item.number}</span><Link to={itemPath(x.item.repo, x.item.number)} className="truncate hover:underline">{x.title}</Link></p>
                 <p className="pl-6 text-xs text-ink/60"><span className="num">{t("Ejected {time}", { time: at(x.at, now) })}</span> · {x.reason ?? t("Its car failed")}</p>
               </li>
             ))}
@@ -222,10 +233,15 @@ function RepoTrain({ r, keep, filtering, now, showName }: { r: Repo; keep: (e: Q
   );
 }
 
-/** The trains of every repo with something queued, with the filters above them. Filters live in the URL so a link keeps them. */
+/**
+ * The trains of every repo with something queued, with the filters above them. Filters live in the URL so a link keeps them. With
+ * nothing queued it shows that and Add: the toolbar keeps one shape, so Add is the same element before and after a PR is queued
+ * (its reply and the overlay's return focus survive the reload).
+ */
 export function MergeTrains({ repos, onAdded }: { repos: Repo[]; onAdded: () => void }) {
   const now = useNow(60_000);
   const { login } = useUser();
+  const pick = useScope();
   const [params, setParams] = useSearchParams();
   const show: Show = params.get("show") === "mine" ? "mine" : "all";
   const repo = params.get("repo") ?? "";
@@ -237,24 +253,30 @@ export function MergeTrains({ repos, onAdded }: { repos: Repo[]; onAdded: () => 
   const filtering = show === "mine" || q !== "";
   // The repos that show a row: with a filter on, those with a queued PR it keeps (car members stay queued until they land).
   const list = queued.filter((r) => (!repo || r.repo === repo) && (!filtering || r.entries.some(keep)));
+  const any = queued.length > 0;
+  // The page's project pick puts `repo` back in the URL, so "All repos" can clear only a `repo` the URL names alone.
+  const picker = queued.length > 1 || (repo !== "" && !pick);
   return (
     <div className="flex flex-col gap-6">
       <div className="flex flex-wrap items-center gap-2">
-        <Segmented<Show> label={t("Whose PRs")} value={show} onChange={(v) => set("show", v === "all" ? "" : v)}
-          options={[{ value: "all", label: t("All") }, { value: "mine", label: t("Mine"), count: mineCount, tip: t("PRs you queued or wrote") }]} />
-        {/* A picked repo keeps the picker, so "All repos" stays reachable when that repo's queue drains. */}
-        {(queued.length > 1 || repo !== "") && (
+        {!any && <EmptyState className="flex-1 px-0 py-0 text-ink/60">{t("Nothing is queued to merge.")}</EmptyState>}
+        {any && (
+          <Segmented<Show> label={t("Whose PRs")} value={show} onChange={(v) => set("show", v === "all" ? "" : v)}
+            options={[{ value: "all", label: t("All") }, { value: "mine", label: t("Mine"), count: mineCount, tip: t("PRs you queued or wrote") }]} />
+        )}
+        {/* A repo the URL names keeps the picker, so "All repos" stays reachable when that repo's queue drains (not under a project pick, which names it again). */}
+        {any && picker && (
           <Select size="sm" aria-label={t("Repo")} value={repo} onChange={(e) => set("repo", e.target.value)}>
-            <option value="">{t("All repos")}</option>
+            {!pick && <option value="">{t("All repos")}</option>}
             {queued.map((r) => <option key={r.repo} value={r.repo}>{r.repo}</option>)}
             {repo && !queued.some((r) => r.repo === repo) && <option value={repo}>{repo}</option>}
           </Select>
         )}
-        <div className="min-w-[12rem] flex-1"><SearchField label={t("Find a PR")} placeholder={t("Title, number or login")} value={q} onChange={(v) => set("q", v)} /></div>
-        <AddPr repos={repos.map((r) => r.repo)} onAdded={onAdded} />
+        {any && <div className="min-w-[12rem] flex-1"><SearchField label={t("Find a PR")} placeholder={t("Title, number or login")} value={q} onChange={(v) => set("q", v)} /></div>}
+        <AddPr onAdded={onAdded} />
       </div>
       {list.map((r) => <RepoTrain key={r.repo} r={r} keep={keep} filtering={filtering} now={now} showName={!repo} />)}
-      {list.length === 0 && (
+      {any && list.length === 0 && (
         <p className="text-sm text-ink/60">
           {filtering ? (show === "mine" && !q ? t("None of your PRs is queued to merge.") : t("No queued PR matches.")) : t("Nothing queued in {repo}", { repo })}
         </p>

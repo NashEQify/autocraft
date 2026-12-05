@@ -7,9 +7,8 @@ import { views } from "../../../item/view.ts";
 import { queueOf } from "../../../merge/adapter.ts";
 import { loadEjections, loadLandedCars, loadTrain } from "../../../data/merge/index.ts";
 import { carFeeds, checksSummary, waitText } from "../../../merge/car-feed.ts";
-import { carLines, closeWaitNow } from "../../../merge/queue-view.ts";
+import { carLinesWithCi, closeWaitNow } from "../../../merge/queue-view.ts";
 import { loadLandingHistory, planLandings } from "../../../merge/landing.ts";
-import { loadMetrics } from "../../../merge/train/metrics.ts";
 import type { CarCheck } from "../../../merge/train/types.ts";
 import type { Req } from "../../types.ts";
 import { visibleRepos } from "../visible.ts";
@@ -67,8 +66,8 @@ export async function get(db: Db, req: Req): Promise<QueueResponse> {
     });
     // As in its entry, a veiled PR's car is not shown: it is left out of the cars' members, and out of the ejected and landed lists.
     const quiet = new Set(queue.entries.filter((e) => veiled(r, e.item)).map((e) => e.item.number));
-    const [lines, closeWait, history, metrics] = await Promise.all([carLines(db, train, now), closeWaitNow(db, queue, train, now), loadLandingHistory(db, repo), loadMetrics(db, repo, now)]);
-    const plan = planLandings({ now, ciMs: metrics.ciMs, landed: history, cars: lines, wait: closeWait });
+    const [{ lines, ciMs }, closeWait, history] = await Promise.all([carLinesWithCi(db, train, now, true), closeWaitNow(db, queue, train, now), loadLandingHistory(db, repo)]);
+    const plan = planLandings({ now, ciMs, landed: history, cars: lines, wait: closeWait });
     const cars = lines.map((c) => ({
       id: c.id, index: c.index, of: c.of, state: c.state, phase: c.phase, pr: c.pr, prUrl: c.prUrl, members: c.members.filter((n) => !quiet.has(n)),
       minutesLeft: c.minutesLeft, ciEndsAt: c.ciEndsAt, failedJob: c.failedJob, openedAt: c.openedAt, ciStartedAt: c.ciStartedAt,
