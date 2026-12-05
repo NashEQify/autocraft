@@ -252,8 +252,8 @@ export function trainMerge(state: SimState, gh: SimGithub, o: { pass?: TrainPass
     const del = a.includes("DELETE") ? a.map((x) => /^repos\/[^/]+\/([^/]+)\/git\/refs\/heads\/(.+)$/.exec(x)).find((m) => m) : null;
     if (del) { branches.delete(`${del[1]}:${del[2]}`); return ok(); }
     if (a[0] === "pr" && a[1] === "list") return ok("");
-    // The check runs of a commit (redmain.ts passedOnRoot): one per job of its latest run, named as the car's log names it.
-    const runsOf = a[0] === "api" ? a.find((x) => x.includes("/check-runs")) : undefined;
+    // The check runs of a commit as redmain.ts passedOnRoot reads them (a `--jq` line per run; any other read of the endpoint is an unknown call): one per job of its latest run, named as the car's log names it.
+    const runsOf = a[0] === "api" && a.includes("--jq") ? a.find((x) => x.includes("/check-runs")) : undefined;
     if (runsOf) return ok(checkRunsAt(runsOf.split("/commits/")[1]?.split("/")[0] ?? ""));
     return miss(`gh ${a.slice(0, 2).join(" ")}`);
   };

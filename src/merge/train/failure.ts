@@ -446,6 +446,34 @@ const fixWaitNote = (what: string, until: string): string => `${CAR_FIX_NOTE}; i
 const NO_CAR_FIX = "it is handled as a red car with no CI fix of the car";
 const isLive = (t: Task): boolean => t.state === "queued" || t.state === "running";
 
+/** Why a car is rebuilt after its triage made a fix: with it, or, when it could not be recorded onto the moved car, without it. */
+const fixRebuildNote = (task: Task, missing: string | null): string => (missing
+  ? `${CAR_FIX_NOTE}; AutoCraft's CI fix from task #${task.id} could not be recorded onto the moved car (${missing}), so the car is rebuilt without it`
+  : `${CAR_FIX_NOTE}; AutoCraft's CI fix from task #${task.id} is in, and the car is rebuilt with it`);
+
+/**
+ * The moved car (moveRed) that waited to start its CI for its triage, started in a rebuild with the triage's fix once the triage made
+ * one and its PR is back in the merge queue at its head (outside.ts startPending): the car's CI would otherwise run without the fix.
+ * The train after, or null when there is nothing to rebuild (no fix, the PR not back yet, or the fix could not be recorded onto the
+ * car: it starts as it is).
+ */
+export async function rebuildWithTriageFix(ctx: PassCtx, train: Train, idx: number, car: Car, rebuild: RebuildOptions): Promise<Train | null> {
+  const last = car.members[car.members.length - 1];
+  if (ctx.dryRun || !car.moved || car.fixTask === null || !last || !queuedAt(ctx, last)) return null;
+  const task = await loadTask(ctx.db, car.fixTask);
+  if (!task || task.state !== "done" || task.outcome !== "pushed") return null;
+  const missing = await fixOntoMoved(ctx, car, task);
+  if (missing) {
+    ctx.log(`  ${car.branch}: AutoCraft's CI fix from task #${task.id} could not be recorded onto the moved car (${missing}); the car starts without it`);
+    return null;
+  }
+  const reason = fixRebuildNote(task, null);
+  ctx.log(`  ${car.branch}: ${reason}`);
+  const after = await rebuildFrom(ctx, train, idx, car.base, { text: `Closing: ${reason}.`, cause: "ejected" }, rebuild);
+  await updateCars(ctx.db, ctx.repo, [{ id: car.id, at: ctx.now.toISOString(), set: { fixTask: task.id, summary: reason } }]);
+  return after;
+}
+
 /**
  * Case 5 for a car whose triage was asked: it waits while the session runs, with the cars above it paused (or it moves to the top of
  * the train, when it may: moveRed), and once a fix is made and the fixed PR is back in the merge queue at its head, the car and every
@@ -499,9 +527,9 @@ async function carFixed(ctx: PassCtx, train: Train, car: Car, o: FailureOptions)
   if (ctx.dryRun) return null;
   // The rebuild keeps only PRs queued at their car head: the fixed PR comes back to the queue once the core read the task's end.
   if (!ctx.queue.some((w) => w.item.number === last.number && w.head === last.head)) return await wait(`#${last.number} to be back in the merge queue with the fix from task #${task.id}`);
-  const reason = `${CAR_FIX_NOTE}; AutoCraft's CI fix from task #${task.id} is in, and the car is rebuilt with it`;
+  const missing = car.moved ? await fixOntoMoved(ctx, car, task) : null;
+  const reason = fixRebuildNote(task, missing);
   ctx.log(`  ${car.branch}: ${reason}`);
-  if (car.moved) await fixOntoMoved(ctx, car, task);
   const after = await rebuildFrom(ctx, train, stackOf(train).findIndex((c) => c.id === car.id), car.base, { text: `Closing: ${reason}.`, cause: "ejected" }, o.rebuild ?? {});
   await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { fixTask: task.id, summary: reason } }]);
   return after;
@@ -509,8 +537,9 @@ async function carFixed(ctx: PassCtx, train: Train, car: Car, o: FailureOptions)
 
 /**
  * Case 5: asks the core for the car's triage on its last PR (`needs-car-fix`, applied as it is emitted), records the ask on the car
- * and pauses the cars above it. A car that may move (movable) moves to the top of the train first, while its PRs are all in the merge
- * queue (the triage takes its last PR out of it until the session ended, and a car's CI starts only with every PR queued): the ask is
+ * and pauses the cars above it. A car that may move (movable) moves to the top of the train first, while its last PR is in the merge
+ * queue at its head (the triage takes it out until the session ended, and a car's CI starts only with every PR queued; a member that
+ * left the queue meanwhile is sent out of the car by the rebuild): the ask is
  * recorded on the moved car, for the failure of this car's tip. The train after once the core started the task, or null when it did
  * not (the PR is held): the ask ends (`car-fix-ended`), and the car is handled as one with no triage; a moved car is handled so once it
  * fails again.
@@ -557,13 +586,15 @@ const queuedAt = (ctx: PassCtx, m: CarMember): boolean => ctx.queue.some((w) => 
 /**
  * Whether red car `car` moves to the top of the train while its failure is diagnosed (moveRed): a car of two or more PRs the train
  * built, not moved before, outside a dry run, with PRs to run under it: PRs of the cars above it still queued at their car heads, or
- * PRs that wait in no car.
+ * PRs that wait in no car, and a free run for them besides the moved car's.
  */
 function movable(ctx: PassCtx, train: Train, car: Car): boolean {
   if (ctx.dryRun || car.moved || car.burstId === null || car.members.length < 2) return false;
   const stack = stackOf(train);
   const idx = stack.findIndex((c) => c.id === car.id);
   if (idx < 0) return false;
+  // The moved car runs too, and the cars started never exceed the runs allowed: a slot is left for the PRs packed under it.
+  if (ctx.params.runs - stack.slice(0, idx).filter((c) => c.prAt !== null).length < 2) return false;
   const upTo = new Set(stack.slice(0, idx + 1).flatMap((c) => c.members.map((m) => m.number)));
   const above = new Map(stack.slice(idx + 1).flatMap((c) => c.members.map((m) => [m.number, m.head] as const)));
   return ctx.queue.some((w) => !upTo.has(w.item.number) && !ctx.gone?.has(`${w.item.number}@${w.head}`) && (above.get(w.item.number) ?? w.head) === w.head);
@@ -574,8 +605,8 @@ function movable(ctx: PassCtx, train: Train, car: Car): boolean {
  * for the car below), so the other PRs do not wait for the diagnosis: the car and every car above it end, and the PRs of the cars
  * above with the PRs that wait in no car are packed on its base and start at once (outside.ts rebuildFrom, as after an ejection).
  * Its own PRs, those still queued at their car heads and the one its running triage took out of the queue, are built as one car on
- * top of them, with this car as its parent. That car is `moved` and carries the triage, the culprit call, the reruns and the first
- * failed job, so the verdict is read and carried out on it; its PRs do not leave the train, so the triage goes on. The train after
+ * top of them, with this car as its parent. That car is `moved` and carries the triage, the culprit call, the reruns and the wait
+ * note, so the verdict is read and carried out on it; its PRs do not leave the train, so the triage goes on. The train after
  * and the moved car (null when its PRs could not be built on top: a repin below holds them out, or none is left in the queue), or
  * null when the car is not in the stack and nothing moved.
  */
@@ -586,10 +617,9 @@ async function moveRed(ctx: PassCtx, train: Train, car: Car, o: FailureOptions):
   const task = row.fixTask !== null ? await loadTask(ctx.db, row.fixTask) : null;
   const triaged = (m: CarMember): boolean => !!task && isLive(task) && task.item.number === m.number && task.headAtStart === m.head;
   const members = row.members.filter((m) => queuedAt(ctx, m) || triaged(m));
-  const carry = {
-    moved: true, fixAt: row.fixAt, fixTask: row.fixTask, culpritCall: row.culpritCall, ciReruns: row.ciReruns, ciRerunAt: row.ciRerunAt,
-    firstFailedAt: row.firstFailedAt, failedJob: row.failedJob,
-  };
+  // The wait note on the red car (applyVerdict, carFixed) goes with it. Not its first failed job: the moved car runs fresh CI, and a
+  // car with a first failed job reads as failed; the hold counts from the red car's (redSince).
+  const carry = { moved: true, fixAt: row.fixAt, fixTask: row.fixTask, culpritCall: row.culpritCall, ciReruns: row.ciReruns, ciRerunAt: row.ciRerunAt, summary: row.summary };
   const reason = `its CI failed, and its PRs move to the top of the train while the failure is diagnosed; the other PRs are rebuilt on its base`;
   ctx.log(`  ${car.branch}: ${reason}`);
   const after = await rebuildFrom(ctx, train, idx, car.base, { text: `Closing: ${reason}.`, cause: "below" }, { ...o.rebuild, pack: true, onTop: { members, car: carry } });
@@ -600,17 +630,21 @@ async function moveRed(ctx: PassCtx, train: Train, car: Car, o: FailureOptions):
 /**
  * Before moved car `car` is rebuilt with the fix of its triage `task`: the fix is recorded again onto the commit before its last PR's
  * merge in this car. The triage made it on the tip of the red car the car moved from, whose commit before that merge the rebuild on
- * this car's base does not have, so the car builder would not find it (resolve.ts carFixLookup).
+ * this car's base does not have, so the car builder would not find it (resolve.ts carFixLookup). Null when it is recorded there; else
+ * why it could not be, and the rebuild would not find the fix.
  */
-async function fixOntoMoved(ctx: PassCtx, car: Car, task: Task): Promise<void> {
+async function fixOntoMoved(ctx: PassCtx, car: Car, task: Task): Promise<string | null> {
   const last = car.members[car.members.length - 1];
   const commit = task.result?.carFix?.commit;
-  if (!last || !commit) return;
+  if (!last || !commit) return "the triage's result names no fix commit";
   const fix = (await carFixesAt(ctx.db, { repo: ctx.repo, number: last.number }, last.head)).find((f) => f.commit === commit);
+  if (!fix) return `no car fix of #${last.number} is recorded for commit ${commit.slice(0, 7)}`;
   const parent = await ctx.git.git(["rev-parse", "--verify", "--quiet", `${car.tip}^1`]);
   const base = parent.code === 0 ? parent.stdout.trim() : "";
-  if (!fix || !base || fix.base === base) return;
+  if (!base) return `the car's tip ${car.tip.slice(0, 7)} is not in the cache`;
+  if (fix.base === base) return null;
   await addCarFix(ctx.db, ctx.repo, { number: fix.number, head: fix.head, base, tip: car.tip, commit: fix.commit, jobs: fix.jobs, remote: fix.remote, branch: fix.branch, car: car.id, at: ctx.now.toISOString(), taskId: null });
+  return null;
 }
 
 const isPaused = (c: Car): boolean => c.summary?.startsWith(PAUSED_NOTE) === true;
@@ -819,7 +853,7 @@ export async function handleFailures(ctx: PassCtx, train: Train, readings: Reado
   const resumed = await resumePaused(ctx, after.train, readings, o);
   const out = resumed ?? after.train;
   const known = after.red ?? await movedInTriage(ctx, out, readings);
-  const red = known && out.cars.some((c) => c.id === known.id) && redHolds(ctx, known) ? known : null;
+  const red = known && out.cars.some((c) => c.id === known.id) && await redHolds(ctx, known) ? known : null;
   return { train: out, red };
 }
 
@@ -838,15 +872,18 @@ async function movedInTriage(ctx: PassCtx, train: Train, readings: ReadonlyMap<n
 
 /**
  * Whether moved car `car` waits to start its CI, which needs every PR in the merge queue: its `gone` PRs are the one its triage took
- * out of the queue while the session runs (moveRed of a car whose triage already ran), and the wait for the triage has not ended. Once
- * it ended, a session still running is cancelled (`car-fix-ended`); the PR comes back to the queue, and the car starts.
+ * out of the queue while the session runs (moveRed of a car whose triage already ran), and the wait for the triage has not ended: the
+ * session runs, or has ended and the PR is not back in the queue yet. Once the wait ended, a session still running is cancelled
+ * (`car-fix-ended`); the PR comes back to the queue, and the car starts.
  */
 export async function waitsForTriage(ctx: PassCtx, car: Car, gone: readonly CarMember[]): Promise<boolean> {
   if (!car.moved || car.fixTask === null || car.fixAt === null || gone.length !== 1) return false;
   const task = await loadTask(ctx.db, car.fixTask);
   const m = gone[0]!;
-  if (!task || !isLive(task) || task.item.number !== m.number || task.headAtStart !== m.head) return false;
+  if (!task || task.item.number !== m.number || task.headAtStart !== m.head) return false;
   const until = fixUntil(ctx, car.fixAt);
+  // An ended session's PR comes back to the queue once the core read its end (as carFixed waits for it), within the wait.
+  if (!isLive(task)) return ctx.now.toISOString() < until;
   if (ctx.now.toISOString() >= until && !ctx.dryRun) {
     await ctx.emit({ kind: "car-fix-ended", item: { repo: ctx.repo, number: m.number }, head: m.head, car: task.trigger.carFix?.car ?? car.id, reason: `the car's wait for it ended at ${until.slice(11, 16)} UTC` });
   }
@@ -855,9 +892,21 @@ export async function waitsForTriage(ctx: PassCtx, car: Car, gone: readonly CarM
 
 /** How long a red car keeps new cars off it, from its first failed job: whatever it waits for, cars stack on it again after that. */
 export const redHoldMs = (ciMs: number): number => Math.max(RED_HOLD_MIN_MS, 2 * ciMs);
-// A car failed through its build stores no firstFailedAt; its last update stands in, so every hold ends.
-const redHolds = (ctx: PassCtx, car: Car): boolean =>
-  ctx.now.getTime() < Date.parse(car.firstFailedAt ?? car.updatedAt) + redHoldMs(ctx.params.ciMs);
+/**
+ * When the hold of red car `car` started: its first failed job. A car failed through its build stores no firstFailedAt; its last update
+ * stands in, so every hold ends. A moved car's hold counts from the red car it moved from: it carries no first failed job of its own
+ * until its fresh CI fails.
+ */
+async function redSince(ctx: PassCtx, car: Car): Promise<string> {
+  let from = car;
+  for (let steps = 0; from.moved && from.parentId !== null && steps < 64; steps++) {
+    const up = (await loadCars(ctx.db, [from.parentId])).get(from.parentId);
+    if (!up) break;
+    from = up;
+  }
+  return from.firstFailedAt ?? from.updatedAt;
+}
+const redHolds = async (ctx: PassCtx, car: Car): Promise<boolean> => ctx.now.getTime() < Date.parse(await redSince(ctx, car)) + redHoldMs(ctx.params.ciMs);
 
 /**
  * The train after handleFailures, and the car known not to land as it is (`red`): its new failures stay while it waits for its

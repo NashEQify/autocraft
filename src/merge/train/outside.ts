@@ -3,6 +3,7 @@
 // from any car of the stack upward (land.ts uses it when a member left the queue).
 import { ACTIVE_BATCH, type RebuildReason } from "../../data/merge/types.ts";
 import { openBurst, saveMainMark, updateCars } from "../../data/merge/index.ts";
+import { loadTask } from "../../data/task/index.ts";
 import { branchOf } from "../../github/fork.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import { ownerOf } from "../../owners.ts";
@@ -95,7 +96,7 @@ export type RebuildOptions = {
 };
 
 /** What a car built on top by a rebuild carries over from the red car it moved (RebuildOptions.onTop). */
-export type CarCarry = Pick<NewCar, "moved" | "fixAt" | "fixTask" | "culpritCall" | "ciReruns" | "ciRerunAt" | "firstFailedAt" | "failedJob">;
+export type CarCarry = Pick<NewCar, "moved" | "fixAt" | "fixTask" | "culpritCall" | "ciReruns" | "ciRerunAt" | "summary">;
 
 /**
  * Ends the stack's cars from index `from` up (their integration PRs closed with `why.text`, which cancels their runs, and the rows
@@ -126,12 +127,22 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
   const queued = new Map(ctx.queue.map((w) => [w.item.number, w]));
   const layers: { parent: Car; members: CarMember[]; carry?: CarCarry }[] = [];
   const onTop = new Set(o.onTop?.members.map((m) => m.number) ?? []);
+  // A PR leaves its car. A moved car's running triage was asked for the red car it moved from, which `left-car` of this car does not
+  // name: the triage ends with that car, so no session runs on for a car that is gone.
+  const leave = async (m: CarMember, c: Car, why: string): Promise<void> => {
+    await ctx.emit({ kind: "left-car", item: { repo, number: m.number }, car: c.id, reason: why });
+    const task = c.moved && c.fixTask !== null ? await loadTask(ctx.db, c.fixTask) : null;
+    const asked = task?.trigger.carFix?.car;
+    if (task && (task.state === "queued" || task.state === "running") && task.item.number === m.number && task.headAtStart === m.head && asked !== undefined && asked !== c.id) {
+      await ctx.emit({ kind: "car-fix-ended", item: { repo, number: m.number }, head: m.head, car: asked, reason: `its car left the train: ${why}` });
+    }
+  };
   for (const [i, c] of old.entries()) {
     const members: CarMember[] = [];
     for (const m of c.members) {
       if (i === 0 && onTop.has(m.number)) continue;
       if (!o.drop?.has(m.number) && queued.get(m.number)?.head === m.head) { members.push(m); continue; }
-      await ctx.emit({ kind: "left-car", item: { repo, number: m.number }, car: c.id, reason: o.drop?.has(m.number) ? reason : "it left the merge queue" });
+      await leave(m, c, o.drop?.has(m.number) ? reason : "it left the merge queue");
     }
     if (members.length) layers.push({ parent: c, members });
   }
@@ -142,10 +153,12 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     const fresh = ctx.queue.filter((w) => !ctx.gone?.has(`${w.item.number}@${w.head}`)
       && (rest.has(w.item.number) || (!inCar.has(w.item.number) && !oldNumbers.has(w.item.number) && !o.drop?.has(w.item.number))));
     const running = kept.filter((c) => c.prAt !== null).length;
-    const packed = fresh.length ? orderLayers(fresh, { on: "quiet", layer: ctx.params.layer, freeSlots: ctx.params.runs - running }) : [];
+    // The car on top (onTop) runs too: it takes one of the free slots, so the cars started never exceed the runs allowed.
+    const free = ctx.params.runs - running - (o.onTop?.members.length ? 1 : 0);
+    const packed = fresh.length && (free >= 1 || !o.onTop?.members.length) ? orderLayers(fresh, { on: "quiet", layer: ctx.params.layer, freeSlots: free }) : [];
     const inPack = new Set(packed.flat().map((w) => w.item.number));
     for (const l of layers) {
-      for (const m of l.members) if (!inPack.has(m.number)) await ctx.emit({ kind: "left-car", item: { repo, number: m.number }, car: l.parent.id, reason: "the rebuild's cars had no room for it; it waits for the next car" });
+      for (const m of l.members) if (!inPack.has(m.number)) await leave(m, l.parent, "the rebuild's cars had no room for it; it waits for the next car");
     }
     layers.length = 0;
     for (const l of packed) layers.push({ parent: old[0]!, members: l.map((w) => ({ number: w.item.number, head: w.head, resolved: false })) });
@@ -187,7 +200,12 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
   const opened = await openBurst(ctx.db, cars, at, `train:${repo}:${at}`);
   const live = [...kept, ...opened].map((c) => c.id);
   for (const c of opened) await ctx.git.keepCar(c.id, c.tip, live);
-  const all = [...kept, ...await startCars(ctx, opened.filter((c) => !heldTips.has(c.tip))), ...opened.filter((c) => heldTips.has(c.tip))];
+  // A car with a member out of the merge queue cannot start (a car's start needs every member queued at its head): the moved car
+  // whose running triage took its last PR out (failure.ts moveRed). It stays `checking`, with the summary it carries, and the
+  // pass's start step (startPending) starts it once the PR is back.
+  const notQueued = (c: Car): boolean => c.members.some((m) => queued.get(m.number)?.head !== m.head);
+  const waits = (c: Car): boolean => heldTips.has(c.tip) || notQueued(c);
+  const all = [...kept, ...await startCars(ctx, opened.filter((c) => !waits(c))), ...opened.filter(waits)];
   for (const [i, c] of all.entries()) {
     if (i < kept.length) continue;
     for (const m of c.members) {
@@ -198,15 +216,18 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
   return { ...train, cars: [...all, ...others] };
 }
 
-/** Starts each car's CI (its branch and integration PR); a car whose start failed stays `checking` with the error as its summary. */
+/**
+ * Starts each car's CI (its branch and integration PR); a car whose start failed stays `checking` with the error as its summary. The
+ * summary a car carries (RebuildOptions.onTop) stays when it starts.
+ */
 async function startCars(ctx: PassCtx, cars: readonly Car[]): Promise<Car[]> {
   const out: Car[] = [];
   for (const c of cars) {
     const at = ctx.now.toISOString();
     const r = await ctx.ci.start(c);
     if (r.ok) {
-      await updateCars(ctx.db, ctx.repo, [{ id: c.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at, summary: null }, onlyIf: ACTIVE_BATCH }]);
-      out.push({ ...c, state: "open", pr: r.pr, fork: r.fork, prAt: r.at, summary: null });
+      await updateCars(ctx.db, ctx.repo, [{ id: c.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at, summary: c.summary }, onlyIf: ACTIVE_BATCH }]);
+      out.push({ ...c, state: "open", pr: r.pr, fork: r.fork, prAt: r.at });
     } else {
       const summary = `CI not started: ${r.error}`.slice(0, 400);
       ctx.log(`  ${c.branch}: ${summary}`);
