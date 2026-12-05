@@ -252,6 +252,9 @@ export function trainMerge(state: SimState, gh: SimGithub, o: { pass?: TrainPass
     const del = a.includes("DELETE") ? a.map((x) => /^repos\/[^/]+\/([^/]+)\/git\/refs\/heads\/(.+)$/.exec(x)).find((m) => m) : null;
     if (del) { branches.delete(`${del[1]}:${del[2]}`); return ok(); }
     if (a[0] === "pr" && a[1] === "list") return ok("");
+    // The check runs of a commit (redmain.ts passedOnRoot): one per job of its latest run, named as the car's log names it.
+    const runsOf = a[0] === "api" ? a.find((x) => x.includes("/check-runs")) : undefined;
+    if (runsOf) return ok(checkRunsAt(runsOf.split("/commits/")[1]?.split("/")[0] ?? ""));
     return miss(`gh ${a.slice(0, 2).join(" ")}`);
   };
   const exec = (repo: string): Exec => async (cmd, args) => {
@@ -286,6 +289,17 @@ export function trainMerge(state: SimState, gh: SimGithub, o: { pass?: TrainPass
     if (bad) return { state: "failed", first: { runId: bad.run.id, job: bad.job.name, at: iso(bad.at) } };
     return runs.some((run) => run.jobs.some((j) => gh.jobState(run, j) === "running")) ? { state: "pending", first: null } : { state: "green", first: null };
   };
+  /** One check run of a job in state `st`, as a line of that read. */
+  const checkRunLine = (job: string, st: string): string => {
+    const ended = st !== "running";
+    const row: Record<string, string | null> = {};
+    row.name = `ci / ${job}`;
+    row.status = ended ? "completed" : "queued";
+    row.conclusion = ended ? st : null;
+    return JSON.stringify(row);
+  };
+  /** The check runs of commit `at` as the REST read lists them, one line each (a job still going has no conclusion yet). */
+  const checkRunsAt = (at: string): string => latest(at).flatMap((run) => run.jobs.map((job) => checkRunLine(job.name, gh.jobState(run, job)))).join("\n");
   const failingOf = (at: string): FailingTest[] => badJobs(at).flatMap((b) => (b.state === "cancelled" ? [{ id: `check:ci / ${b.job.name}`, check: `ci / ${b.job.name}` }] : b.job.failing));
 
   const carCi = (db: Db, repo: string): CarCi => {
