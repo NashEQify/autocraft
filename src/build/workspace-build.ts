@@ -86,6 +86,23 @@ const failed = (text: string, infra = true): BuildFailure => ({ text: `failed: $
 const errText = (e: unknown): string => cleanOutput(Buffer.from(e instanceof Error ? e.message : String(e))).slice(0, 300);
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const live = (p: KPod): boolean => !p.metadata.deletionTimestamp && p.status?.phase !== "Succeeded" && p.status?.phase !== "Failed";
+/** A `--since` past any log's end: a status call that returns only the header. */
+export const NO_OUTPUT = "999999999999";
+
+/**
+ * Of calls `ns`, each with a build pod that has not ended, those whose files on the volume do not show their end. A pod whose
+ * command has ended stays Running until the kubelet sees its container exit, a few seconds after the session read the end;
+ * it has nothing left to run, so it does not hold the next command back. A status that cannot be read counts as running.
+ */
+async function callsRunning(io: BuildIo, ns: number[]): Promise<number[]> {
+  const out: number[] = [];
+  for (const n of ns) {
+    const st = n > 0 ? await execHelper(io.db, io.api, io.workspaceId, ["status", String(n), "--since", NO_OUTPUT], { maxOut: 64 * 1024, timeoutMs: 30_000 }).catch(() => null) : null;
+    if (st?.header?.kind === "status" && st.header.state !== "running") continue;
+    out.push(n);
+  }
+  return out;
+}
 
 /** The namespace of workspace `id`'s environment, its row, and the build pod of call `n`, or null. */
 async function where(io: BuildIo) {
@@ -234,7 +251,7 @@ export async function startBuildPod(io: BuildIo, c: BuildCommand, onWait: OnWait
           if ((buildReseeds.get(w.id) ?? 0) !== reseed) return { text: "not run: the workspace was set to a new commit before the command's build pod was made", isError: true };
           if (pods.some((p) => (p.metadata.name === name || p.metadata.labels?.[BUILD_CALL_LABEL] === String(c.n)) && !p.metadata.deletionTimestamp)) return made();
           const held = quotaHeld.get(w.id);
-          const others = pods.filter((p) => live(p) && p.metadata.name !== name).map((p) => Number(p.metadata.labels?.[BUILD_CALL_LABEL]));
+          const others = await callsRunning(io, pods.filter((p) => live(p) && p.metadata.name !== name).map((p) => Number(p.metadata.labels?.[BUILD_CALL_LABEL])));
           if (held !== undefined && held !== c.n) others.push(held);
           if (others.length) {
             // Still in line (or holding a granted slot until the other pod ends): the row's last ask moves on.

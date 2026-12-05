@@ -116,7 +116,8 @@ class BuildKube implements Partial<KubeApi> {
     // The pod's own display stays out of the test: it would start on this machine.
     const argv = (c.command as string[]).map((a, i) => (i === 2 ? a.replace(/if command -v Xvfb[\s\S]*?\nfi\n/, "") : localIn(at)(a)));
     assert.ok(!argv[2]!.includes("Xvfb"));
-    void run(argv, undefined, at).then(() => { p.status = { phase: "Succeeded" }; });
+    // As on a node, the pod reads Running for a moment after its command's end is on the volume, until the kubelet sees the exit.
+    void run(argv, undefined, at).then(() => setTimeout(() => { p.status = { phase: "Succeeded" }; }, 1500));
   }
   async exec(_ns: string, pod: string, container: string, argv: string[], o: ExecOptions): Promise<ExecResult> {
     assert.ok(argv[0] === WS_POD_PATH || (argv[0] === "sh" && argv[1] === "-c"), argv.join(" "));

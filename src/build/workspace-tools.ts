@@ -19,7 +19,7 @@ import { adoptSeedFetches, DEPENDENCIES_CALL_MS, fetchDependencies, latestSeedFe
 import { READY_LIMIT_MS } from "./workspace-launch.ts";
 import { isHeavyCommand, workspaceCpu, workspaceCpuIo } from "./workspace-cpu.ts";
 import { BUILD_CONTAINER } from "./workspace-pods.ts";
-import { awaitBuildStart, buildCallWait, buildEnd, buildPodOf, buildPodsOn, keepMoving, markKilled, resumeMoved, runsInBuildPod, startBuildPod, stopBuildCall, workspaceHelperBuilds, type BuildCommand } from "./workspace-build.ts";
+import { awaitBuildStart, buildCallWait, buildEnd, buildPodOf, buildPodsOn, keepMoving, markKilled, NO_OUTPUT, resumeMoved, runsInBuildPod, startBuildPod, stopBuildCall, workspaceHelperBuilds, type BuildCommand } from "./workspace-build.ts";
 import { releaseAgentBuildSlot } from "./agent-build-slots.ts";
 import type { InfraLayer } from "../task/contract.ts";
 import { CALL_GRACE_MS, cleanOutput, execHelper, isWorkspaceInfra, resumeWorkspace, takeCallNumber, type WsHeader, type WsRaw } from "./workspaces.ts";
@@ -53,8 +53,6 @@ const SMALL_OUT = 64 * 1024;
 const RUN_OUT = 256 * 1024;
 /** Bytes of lines `ws read` returns at most (READ_CAP in the helper). */
 const READ_BYTES = 128 * 1024;
-/** A `--since` past any log's end: a status call that returns only the header. */
-const NO_OUTPUT = "999999999999";
 
 /** The call that clones a workspace's upstream repositories (src/task/upstreams.ts). */
 export const UPSTREAM_CLONE_TOOL = "upstream-clone";
