@@ -7,8 +7,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { GateInput, GateResult, SessionReport } from "./contract.ts";
 
+/** What every gate stage's name starts with. */
+export const GATE_STAGE_PREFIX = "gate:";
 /** The gate stage of the report call `callId` returned. */
-export const gateStage = (callId: string): string => `gate:${callId}`;
+export const gateStage = (callId: string): string => `${GATE_STAGE_PREFIX}${callId}`;
 
 /** What a gate stage began with: the call that returned the report, the turn it was, the try's counts then, the report and the change. */
 export type GateStageData = {

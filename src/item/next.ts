@@ -815,6 +815,18 @@ export function mergeHold(facts: PrFacts): Wait {
 
 // ---- question causes (6.2) -----------------------------------------------------------------------------------------------
 
+/**
+ * Whether an infra-repeats question ends without an answer: new code was released after it was asked, or the layer the task
+ * failed on flipped back to a passing check after it. The task then gets one more try, and the same end asks again (the
+ * same-error streak carries on, Tries.sameInfra). A check that merely passes again does not count: checks pass every few minutes
+ * while anything waits on the layer, which would re-run the task as often. Layers without a check never recover this way.
+ */
+function infraRepeatsCleared(c: Extract<Cause, { kind: "cannot" }>, askedAt: string, f: Facts): boolean {
+  if (f.released !== undefined && f.released > askedAt) return true;
+  const check = c.layer ? f.layerChecks?.[c.layer] : undefined;
+  return check?.healthy === true && check.since !== undefined && check.since > askedAt;
+}
+
 /** Whether an open question's cause still holds at these facts (check 3); a question whose cause is gone is withdrawn. */
 export function causeHolds(question: Question, facts: Facts): boolean {
   if (question.state !== "open") return false;
@@ -870,7 +882,7 @@ export function causeHolds(question: Question, facts: Facts): boolean {
     }
     case "cannot":
       if (f.kind === "issue") return c.rule === "protected-file" || (c.rule === "package-sources" && f.github.defaultHead === c.head)
-        || (c.rule === "infra-repeats" && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt));
+        || (c.rule === "infra-repeats" && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt) && !infraRepeatsCleared(c, question.askedAt, f));
       switch (c.rule) {
         case "approver-access": return runsAs(f.row) !== null && !f.merge.approverCanWrite;
         case "base-not-default": return f.github.base !== f.github.defaultBranch;
@@ -891,8 +903,10 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "ci-unrun": return f.github.head === c.head && !!f.ci.ownCiUnrun && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
         // Until a check reports at the head (or AutoCraft's own build takes its place), or the head moves.
         case "ci-silent": return f.github.head === c.head && f.ci.total === 0 && !f.ci.build && (f.ci.state === "pending" || f.ci.state === "unreported");
-        // Until the head moves, or an answer reset the tries after it was asked (the read or the task is tried again).
-        case "diff-unread": case "infra-repeats": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
+        // Until the head moves, or an answer reset the tries after it was asked (the read is tried again).
+        case "diff-unread": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
+        // As diff-unread, and until new code or the layer's recovery gives the task one more try (infraRepeatsCleared).
+        case "infra-repeats": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt) && !infraRepeatsCleared(c, question.askedAt, f);
         // A rule no longer asked: every change is reviewed whatever its size, so the review runs again.
         case "too-large": return false;
       }
