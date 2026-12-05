@@ -1393,8 +1393,18 @@ export type View = {
   label: ViewLabel;
   /** The one state sentence, translated: the task and who runs it, the wait and what ends it, the question's recommendation. */
   line: string;
-  /** The state sentence's first clause as a sentence, without the runner, counts in parentheses or what ends the wait (line.ts Said). */
+  /**
+   * The state sentence's first clause as a sentence, without the runner, counts in parentheses or what ends the wait (line.ts Said).
+   * No surface reads it now: public ones show `public`, private ones `line`.
+   */
   headline: string;
+  /**
+   * The state as public surfaces (Discord, the GitHub status comment and merge check) show it, as a sentence: no internal login (a
+   * Task Runner owner's or a sign-in wait's), Task Runner, slot, quota, login-refresh, offline, pod, volume, workspace environment
+   * or infrastructure detail (line.ts Said `pub`). A wait on the item's author or a reviewer names that public GitHub login on
+   * purpose.
+   */
+  public: string;
   /** The wait is past its bound (WAIT_TABLE). */
   delayed: boolean;
   goal: Goal | null;
@@ -1416,8 +1426,8 @@ export type View = {
   queue: { place: number; of: number; batch: number | null; car?: { index: number; of: number; minutesLeft: number | null; pr?: { number: number; url: string } } } | null;
   /**
    * The waiting task's place in the queue of the resource it waits for (src/sched/wait-line.ts), read only when views() is asked
-   * (ViewOptions.waits), else null: `text` for every reader, `order` the dispatcher's order key for staff. Never part of `line` or
-   * `headline`, which the status comment shows: it would be edited at every move of the queue.
+   * (ViewOptions.waits), else null: `text` for every reader, `order` the dispatcher's order key for staff. Never part of `line`,
+   * `headline` or `public`, which the status comment shows: it would be edited at every move of the queue.
    */
   wait: { resource: "runner" | "call" | "build" | "workspace" | "github"; text: string; order: string } | null;
   /** An issue's implementation PR; a PR's issue. */

@@ -314,7 +314,7 @@ export type TaskBundle = {
   resume?: { parentCallId: number };
   /**
    * The lease can be steered (protocol 6): the helper runs `claude` with `--input-format stream-json`, writes `stdin` as the first
-   * user message and each steer message of the heartbeat replies as a further one, and closes stdin at the result.
+   * user message and each steer message of the heartbeat replies as a further one, and closes stdin at the end of the main session's turn or at the result.
    */
   steer?: true;
   /** Exact arguments for adapters that can use them; an adapter without hints builds its own from the fields above. */

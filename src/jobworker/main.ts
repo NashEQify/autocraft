@@ -5,6 +5,8 @@
 // (reclaimExpired), both of which any worker may do at any time. Then, while the setting job_host is `workers`, the pipeline does not
 // drain and its event-loop delay and memory are under WORKER_LAG_MAX_MS and workerMaxMb, it claims up to its room
 // (AUTOCRAFT_JOB_WORKER_JOBS) with claimReady, whose block rules in the database keep exclusive steps one at a time across workers.
+// It claims only the jobs the runner dispatched (src/data/jobs/queue.ts dispatchJobs), in the runner's order; a woken or resumed
+// job keeps its dispatch. On single-process installs `runner serve` runs one inside the runner's process (src/runner/index.ts).
 // Its jobs run in this process (src/runner/job-host.ts, mode `inproc`); a step flagged `isolate` runs in a process of its own.
 // It hosts workspace tool calls as a pool worker does (src/build/workspace-host.ts) while job_host is `workers`.
 //
@@ -71,6 +73,8 @@ export type JobWorkerOptions = {
   killAfterMs?: number;
   /** How long an ended job's leftover work may run on before the worker drains (default SETTLE_MS). */
   settleMs?: number;
+  /** Jobs another host of this process runs under the same holder (the runner's, in-process mode): the take-back of expired leases leaves them alone. */
+  alsoMine?: (id: number) => boolean;
   log?: (line: string) => void;
 };
 
@@ -87,9 +91,12 @@ export class JobWorker {
   jobHost: "runner" | "workers" = "runner";
   private readonly log: (line: string) => void;
   private readonly pollMs: number;
+  private readonly alsoMine: (id: number) => boolean;
   private readonly lag = monitorEventLoopDelay({ resolution: 20 });
   private lagMs = 0;
   private rssMb = 0;
+  /** Since when its event-loop delay or memory has been at or over its limit, as its beats saw them; null while under both. */
+  private overSince: string | null = null;
   private readonly startedAt = new Date().toISOString();
   private toolHost: WorkspaceHost | null = null;
   private readonly hostStop = new AbortController();
@@ -107,6 +114,7 @@ export class JobWorker {
     this.log = o.log ?? ((l) => console.log(`jobworker: ${l}`));
     this.room = o.room ?? jobWorkerRoom();
     this.pollMs = o.pollMs ?? POLL_MS;
+    this.alsoMine = o.alsoMine ?? (() => false);
     mkdirSync(o.logs, { recursive: true });
     this.host = new JobHost({
       db: o.db, dbTarget: o.dbTarget, logs: o.logs, killAfterMs: o.killAfterMs ?? 10_000, log: this.log,
@@ -145,15 +153,17 @@ export class JobWorker {
     return !this.draining && !this.stuck && !this.host.stopping && this.lagMs < WORKER_LAG_MAX_MS && this.rssMb < workerMaxMb();
   }
 
-  /** Reads its event-loop delay (p99 since the last beat) and memory, and writes its row. */
+  /** Reads its event-loop delay (p99 since the last beat) and memory, and writes its row (with since when either is over its limit). */
   async beat(): Promise<void> {
     if (this.rowGone) return;
     this.lagMs = Math.round(this.lag.percentile(99) / 1e6);
     this.lag.reset();
     this.rssMb = Math.round(process.memoryUsage().rss / 2 ** 20);
+    const at = new Date().toISOString();
+    this.overSince = this.lagMs >= WORKER_LAG_MAX_MS || this.rssMb >= workerMaxMb() ? this.overSince ?? at : null;
     await beatJobWorker(this.db, {
-      id: this.holder, version: codeVersion(), saved_version: SAVED_STATE_VERSION, started_at: this.startedAt, beat_at: new Date().toISOString(),
-      active: this.host.running.size, room: this.room, rss_mb: this.rssMb, lag_ms: this.lagMs, draining: this.draining || this.stuck,
+      id: this.holder, version: codeVersion(), saved_version: SAVED_STATE_VERSION, started_at: this.startedAt, beat_at: at,
+      active: this.host.running.size, room: this.room, rss_mb: this.rssMb, lag_ms: this.lagMs, draining: this.draining || this.stuck, over_since: this.overSince,
     });
   }
 
@@ -175,7 +185,7 @@ export class JobWorker {
       await host.copyRunningLogs();
     });
     await this.part("wake parked jobs", () => wakeDueJobs(db));
-    await this.part("expired job leases", () => reclaimExpired(db, { skip: (id) => host.mine(id), stop: (r) => host.stopLeft(r), log: this.log }));
+    await this.part("expired job leases", () => reclaimExpired(db, { skip: (id) => host.mine(id) || this.alsoMine(id), stop: (r) => host.stopLeft(r), log: this.log }));
     const cfg = await freshConfig(db, [SETTINGS.jobHost.name, SETTINGS.pipelineEnabled.name, SETTINGS.stepParallel.name, SETTINGS.sessionCapMinutes.name]);
     this.jobHost = cfg.jobHost;
     // While the pipeline drains nothing new starts; automatic jobs wait while it is off (as the runner's start pass).
@@ -284,11 +294,11 @@ export class JobWorker {
     return this.stopped;
   }
 
-  /** The metrics in Prometheus text: the queued runs waiting for a worker, and this worker's running jobs. */
+  /** The metrics in Prometheus text: the dispatched runs waiting for a worker, and this worker's running jobs. */
   async metrics(): Promise<string> {
     const waiting = await countQueuedRuns(this.db);
     return [
-      "# HELP autocraft_job_runs_waiting Job runs in state queued: all of them, including those no job worker takes (automatic jobs while the pipeline is off, unknown steps) and those the runner claims.",
+      "# HELP autocraft_job_runs_waiting Job runs the runner dispatched to the job workers that no worker has claimed yet.",
       "# TYPE autocraft_job_runs_waiting gauge",
       `autocraft_job_runs_waiting ${waiting}`,
       "# HELP autocraft_job_runs_active Job runs this worker runs now.",

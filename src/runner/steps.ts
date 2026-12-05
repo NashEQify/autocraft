@@ -499,6 +499,26 @@ export const STEPS: StepDef[] = [
       return line;
     },
   },
+  {
+    name: "groom",
+    title: "Groom AutoCraft's own issues",
+    description: "Finds the open issues AutoCraft filed itself that a pull request merged into the default branch names, or (on the daily sweep) a commit on the default branch refers to, and has Sonnet check with a checkout of the default branch whether everything the issue asks for is done. Done closes the issue as completed with a comment naming the change; partly comments what is still missing, once per new reference; not done writes nothing. Never touches issues people opened.",
+    stage: runStage("groom"),
+    requires: "operator",
+    models: ["sonnet"],
+    params: [
+      { name: "repo", label: "Repo", kind: "repo", required: true },
+      { name: "sweep", label: "Sweep", kind: "enum", options: ["no", "yes"], default: "no", help: "also read the issues' timelines for commits on the default branch (the daily sweep)" },
+    ],
+    run: async (ctx) => {
+      const { runGroom } = await import("../groom/index.ts");
+      const r = await runGroom(ctx.db, { repo: String(ctx.params.repo), sweep: ctx.params.sweep === "yes", by: byOfJob(ctx.job.requestedBy), onHandled: ctx.handled, stopping: ctx.stopping }, ctx.log);
+      if (r.note) throw new Error(r.note);
+      ctx.usageRun(r.runId);
+      ctx.acted(r.newRefs + r.closed + r.commented + (r.swept ? 1 : 0));
+      return `${r.issues} own open issues, ${r.candidates} with references (${r.newRefs} new); ${r.checked} checked: ${r.done} done, ${r.partly} partly, ${r.notDone} not done, ${r.noAnswer} without an answer, ${r.waiting} waiting; ${r.closed} closed, ${r.commented} commented${r.failed ? `, ${r.failed} writes failed` : ""}`;
+    },
+  },
   // The item core (core v2). Each step does nothing while the core_v2 setting is off; src/runner/core-schedule.ts queues them.
   {
     name: "item",
@@ -579,7 +599,7 @@ export const STEPS: StepDef[] = [
   {
     name: "sweep",
     title: "Sweep the item core",
-    description: "Every 10 minutes runs the item core's reducer for every item that is working, waiting or asking, and checks its invariants. A state the sweep changes is a missed event and is logged with its wait kind. A sweep that a runner restart interrupted goes on where it stopped. Calls no model and writes nothing to GitHub.",
+    description: "Every 10 minutes runs the item core's reducer for every item that is working, waiting or asking, and checks its invariants. A state the sweep changes is a missed event and is logged with its wait kind. A sweep that uses its time slice stops after the item it is on, and the next sweep goes on where it stopped; so does one that a runner restart interrupted. Calls no model and writes nothing to GitHub.",
     stage: CORE_STAGE,
     requires: "operator",
     priority: 1,
@@ -587,7 +607,7 @@ export const STEPS: StepDef[] = [
     params: [],
     run: async (ctx) => {
       const { sweepStep } = await import("./core-steps.ts");
-      const r = await sweepStep(ctx.db, new Date().toISOString(), undefined, { job: { id: ctx.job.id, resumes: ctx.job.resumes }, log: ctx.log });
+      const r = await sweepStep(ctx.db, new Date().toISOString(), undefined, { job: { id: ctx.job.id, resumes: ctx.job.resumes }, log: ctx.log, timeUp: ctx.timeUp });
       ctx.acted(r.did);
       return r.note ?? `${r.did} items corrected`;
     },

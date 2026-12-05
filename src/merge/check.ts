@@ -109,9 +109,10 @@ export async function reopenMergeCheck(db: Db, w: Writer, g: Guarded<"merge"> | 
 export type WantedCheck = { head: string; status: MergeCheckStatus; text: string; final: boolean };
 
 /** The one line of an item in the queue: its car with the CI minutes left, its place, its batch, or its current step. */
-export function queueText(v: Pick<View, "headline" | "label"> & { queue: View["queue"] }): string {
+export function queueText(v: Pick<View, "public" | "label"> & { queue: View["queue"] }): string {
   const q = v.queue;
-  if (!q) return clip(v.headline || v.label);
+  // The check run is public on GitHub: the state's public form, never its runner or infrastructure detail.
+  if (!q) return clip(v.public || v.label);
   if (q.car) {
     const car = t("Car {index} in the merge train", { index: q.car.index + (q.car.pr ? ` (#${q.car.pr.number})` : "") });
     if (q.car.minutesLeft === null) return t("{car}: CI starts", { car });
@@ -125,7 +126,7 @@ export function queueText(v: Pick<View, "headline" | "label"> & { queue: View["q
  * completed when it leaves the queue: success once merged, neutral with the reason otherwise. An item with no check posted yet
  * gets one only while it is in the queue of a repo whose check is on.
  */
-export function wantedCheck(o: { on: boolean; view: (Pick<View, "state" | "label" | "headline" | "goal" | "people"> & { queue: View["queue"] }) | null; head: string; row: MergeCheckRow | null }): WantedCheck | null {
+export function wantedCheck(o: { on: boolean; view: (Pick<View, "state" | "label" | "public" | "goal" | "people"> & { queue: View["queue"] }) | null; head: string; row: MergeCheckRow | null }): WantedCheck | null {
   const { view: v, row } = o;
   if (!v) return null;
   const open = row && !row.final ? row : null;
