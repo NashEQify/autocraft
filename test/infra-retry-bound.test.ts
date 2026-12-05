@@ -43,8 +43,9 @@ test("a task whose runs keep ending on the same infrastructure error at one head
   const t = await testDatabase();
   const db = await t.open({ app: true });
   const fix = await insertTask(db, { item, kind: "fix", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, NOW);
-  // Each build task has its own id, so the errors differ only in their numbers.
-  const error = (n: number) => `build task ${4300 + n} failed before any step ran: source failed: source download failed: HTTP 404`;
+  // Each build task has its own id, so the errors differ only in their numbers. The path is a host's own, from the commit's tree.
+  const path = "/srv/build-host/someone/checkout/node_modules";
+  const error = (n: number) => `build task ${4300 + n} failed before any step ran: source failed: symlink to an absolute path: ${path}`;
 
   const first = lost(fix, 0, error(0), (await triesAt(db, item, HEAD, null)).fix!);
   const requeued = first.moves.find((m) => m.id === fix.id)?.patch;
@@ -61,7 +62,8 @@ test("a task whose runs keep ending on the same infrastructure error at one head
   await t.close();
   assert.ok(asked, `the task still retried after ${runs} identical infra ends`);
   const ask = asked.asks[0];
-  assert.ok(ask?.kind === "cannot" && ask.cause.kind === "cannot" && ask.cause.rule === "infra-repeats" && ask.text.includes("HTTP 404"), "a person is asked, with the error named");
+  assert.ok(ask?.kind === "cannot" && ask.cause.kind === "cannot" && ask.cause.rule === "infra-repeats" && ask.text.includes("symlink to an absolute path"), "a person is asked, with the error named");
+  assert.ok(!ask.text.includes(path) && !ask.text.includes("build-host"), "the question does not quote the absolute path");
   assert.equal(asked.moves.find((m) => m.id === fix.id)?.patch.state, "done", "the task ends");
   assert.ok(runs < INFRA_GIVE_UP_MAX, "the same error ends it before the overall cap");
 });

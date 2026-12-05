@@ -6,6 +6,7 @@
 // on the infra series and its third failure at one head asks cannot. A session stopped at its progress limits
 // goes on once per task from its workspace; the task's next stop is a work failure. T1.7.
 import type { Tries } from "../item/contract.ts";
+import { scrub } from "../runner/scrub.ts";
 import { DIFF_UNREAD_MAX, GIVEN_BACK, INFRA_BACKOFF_MS, REPORT_LOST, INFRA_FAILURES_MAX, INFRA_GIVE_UP_MAX, INFRA_SAME_MAX, infraErrorKey, STOPS_CONTINUED_MAX, WORK_TRIES_MAX, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type StoppedEnd, type UnreadEnd } from "./contract.ts";
 
 /**
@@ -41,9 +42,18 @@ export function retryRule(tries: Tries, end: FailedEnd | InfraEnd | StoppedEnd |
   return { type: "retry-now", try: n + 1, note: `Try ${n} failed: ${why}` };
 }
 
-/** What an end past the infra bound says in its `cannot` question: how many runs ended so, and the newest one's layer and error. */
+/**
+ * What an end past the infra bound says in its `cannot` question: how many runs ended so, and the newest one's layer and error.
+ * The question is posted where everyone reads it, and an error can quote a path from the commit or a host's own paths, which
+ * scrub keeps (it hides credentials and only this process's home directory): absolute paths show as `<path>`.
+ */
 function infraRepeatsText(end: InfraEnd, n: number, same: boolean): string {
-  return `${n} runs at this head ended on the ${end.layer} layer${same ? " with the same error" : ""}, the last with: ${end.error.slice(0, 300)}`;
+  return `${n} runs at this head ended on the ${end.layer} layer${same ? " with the same error" : ""}, the last with: ${publicError(end.error)}`;
+}
+
+/** An infra error as public text: one line, credentials hidden, absolute paths replaced. */
+export function publicError(error: string): string {
+  return scrub(error.replace(/\s+/g, " ").trim()).replace(/(?<![\w:/.~-])\/[\w.@+-]+(?:\/[\w.@+-]*)*/g, "<path>").slice(0, 300);
 }
 
 /** What a diff that could not be read at `head` says, in the item's wait and its `cannot` question. */
