@@ -4,7 +4,7 @@
 // rest listed and filed as follow-ups at the merge); a delta
 // review says whether the new commits are accepted; a full or issue review ends with one recommendation; a named question of
 // scope, policy or architecture is a decision. The review's text is posted on the item in the post format.
-import { REVIEW_SCOPES, type FailedEnd, type Finding, type FindingClass, type KindModule, type Placement, type ReviewScope, type RunEnd, type SessionInput, type SessionReport, type StatementConflict, type Task, type TaskResult } from "../contract.ts";
+import { isIssueReview, REVIEW_SCOPES, type FailedEnd, type Finding, type FindingClass, type KindModule, type Placement, type ReviewScope, type RunEnd, type SessionInput, type SessionReport, type StatementConflict, type Task, type TaskResult } from "../contract.ts";
 import type { Command } from "../../commands/contract.ts";
 import { parse } from "../../commands/parse.ts";
 import { commandsOf } from "../../commands/request.ts";
@@ -19,6 +19,7 @@ import { lintReview, stripReview } from "../review/lint.ts";
 import { classifyPostMerge } from "../review/classify.ts";
 import { findingClassOf } from "../review/blocking-ask.ts";
 import { runTask } from "../session.ts";
+import { steerTracker } from "../review/steer.ts";
 import { reviewPasses } from "../review/variant.ts";
 import { investigationOf, investigationRecommendation } from "../investigate.ts";
 
@@ -245,7 +246,9 @@ export function reviewPost(task: Task, r: TaskResult): string {
   const clean = (s: string, max?: number): string => cleanLine(stripLinks(s.replace(/\s+/g, " "), owner), max);
   const head = verdictLine(scope, task, r);
   const summary = clean(r.summary);
-  const foot = task.headAtStart ? t("Reviewed at {head}.", { head: short(task.headAtStart) }) : "";
+  const foot = !task.headAtStart ? ""
+    : r.steeredTo ? t("Reviewed at {head}, with the commits pushed up to {to}.", { head: short(task.headAtStart), to: short(r.steeredTo) })
+    : t("Reviewed at {head}.", { head: short(task.headAtStart) });
   const rec = closingLine(scope, r, clean);
   const line = (f: Finding): string => `- ${clean(`${f.class ? `[${classWord(f.class)}] ` : ""}${f.title}${f.file ? ` (${f.file}${f.line ? `:${f.line}` : ""})` : ""}${f.detail ? `: ${f.detail}` : ""}`, 500)}`;
   const findings = r.findings ?? [];
@@ -337,6 +340,19 @@ export const reviewKind: KindModule & { context: typeof reviewContext } = {
   strip: stripReview,
   // A full review under a variant other than the baseline (setting review_variant) runs its passes first.
   passes: async (db, c) => await reviewPasses(db, c, reviewKind),
-  // A post-merge review's blocking findings without a class are classed before the reducer reads them.
-  run: async (db, task, run, deps) => await classifyPostMerge(db, task, await runTask(db, task, run, reviewKind, deps.session)),
+  // A post-merge review's blocking findings without a class are classed before the reducer reads them. A review of a pull request
+  // that someone else's push kept running is steered to the new head (src/task/review/steer.ts): its result says when it covers it.
+  run: async (db, task, run, deps) => {
+    if (task.scope === "post-merge" || isIssueReview(task)) return await classifyPostMerge(db, task, await runTask(db, task, run, reviewKind, deps.session));
+    const steer = steerTracker(db, task, run.id);
+    return steeredEnd(task, await runTask(db, task, run, reviewKind, { ...deps.session, turn: steer.wrap(deps.session.turn) }), await steer.steeredTo().catch(() => null));
+  },
 };
+
+/** A review's end with the newer head its steered calls took (TaskResult.steeredTo), its posted text saying so. */
+export function steeredEnd(task: Task, end: RunEnd, to: string | null): RunEnd {
+  if (to === null || end.end !== "outcome" || end.outcome === "failed" || end.outcome === "pushed") return end;
+  const result: TaskResult = { ...end.result, steeredTo: to };
+  if (end.result.reply) result.reply = reviewPost(task, result);
+  return { ...end, result };
+}

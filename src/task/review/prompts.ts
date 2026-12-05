@@ -12,6 +12,11 @@ import { diffIndex, MAX_DIFF_CHARS, overReadLimit, type IndexEntry } from "./dif
 
 /** Where the delta of a delta review is placed: what the PR's own diff gained and lost since the accepted head. */
 export const DELTA_PATH = `${INPUT_DIR}/delta.diff`;
+/**
+ * Where a review kept through someone else's push finds the commits after its head (src/task/review/steer.ts): what the PR's own
+ * diff gained and lost from the reviewed head to the new one. Apart from DELTA_PATH, so a steered delta review keeps its own.
+ */
+export const NEW_COMMITS_PATH = `${INPUT_DIR}/new-commits.diff`;
 /** A post-merge review's diff of AutoCraft's CI fix of the merge car that landed the PR (src/task/review/context.ts). */
 export const CAR_FIX_PATH = `${INPUT_DIR}/car-fix.diff`;
 

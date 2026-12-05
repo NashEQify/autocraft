@@ -353,6 +353,11 @@ export type TaskResult = {
    * (`nothing-to-do`, at the start head) or the pushed merge commit holds (`pushed`).
    */
   mergedDefault?: string;
+  /**
+   * Review kept through someone else's push (src/task/review/steer.ts): the newer head its calls were steered to and took, so the
+   * review covers that head in place of its start head and no delta review of the commits between them follows.
+   */
+  steeredTo?: string;
 };
 
 /**
@@ -748,6 +753,14 @@ export type PassPlan = { prompt: string; kind: KindModule; as?: TurnAs; onTurn?(
  * (`restored`), and found changed.
  */
 export type PassRecord = { plan: unknown; calls: Record<string, { call: string; login?: string; model?: string }>; restored?: true; treeChanged?: true };
+
+/**
+ * How a review run kept through someone else's push was steered to the new head (task_runs.steer_record, src/task/review/steer.ts):
+ * the reviewed head `from`, the new head `to`, when (`at`, epoch ms), each live call that took the message with its seq, and the
+ * live calls that could not take it (`missed`). `done`: every live call was tried. `unchanged`: the new commits leave the pull
+ * request's own diff as it was, so the review covers `to` with no message.
+ */
+export type ReviewSteer = { from: string; to: string; at: number; calls: { id: number; seq: number }[]; missed: number[]; done?: true; unchanged?: true };
 
 /** The report a session returns (design 3.1). */
 /** A car triage session's verdict (TaskResult.carTriage). */

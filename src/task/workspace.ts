@@ -259,7 +259,7 @@ export const REPO_DOC_NAMES = ["AGENTS.txt", "ROADMAP.md"] as const;
  * Writes the inputs into the pod: the files `files` names (CI logs, the PR diff), below INPUT_DIR. A transport failure is infra
  * (layer pod); a refused write is infra too (layer workspace): the session cannot work without its inputs.
  */
-export async function placeInputs(db: Db, ws: WorkspaceRef, input: SessionInput, files: InputFile[] = [], api?: KubeApi): Promise<void> {
+export async function placeInputs(db: Db, ws: WorkspaceRef, input: Pick<SessionInput, "task">, files: InputFile[] = [], api?: KubeApi): Promise<void> {
   if (!files.length) return;
   const a = api ?? clusterApi(db);
   await usable(db, a, Number(ws.id));

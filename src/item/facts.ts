@@ -400,14 +400,14 @@ export function unseenBase(row: ItemRow, head: string, edges: readonly OwnEdge[]
     ...tasks.filter((t) => person(t.requestedBy)).map((t) => t.createdAt),
   );
   const deltas = tasks.filter((t) => t.kind === "review" && t.scope === "delta" && t.state === "done" && t.result?.accepted === true
-    && t.headAtStart !== null && (seenAt === null || (t.endedAt ?? t.createdAt) > seenAt));
+    && coveredHead(t) !== null && (seenAt === null || (t.endedAt ?? t.createdAt) > seenAt));
   const reached = new Set([head]);
   const froms = new Set<string>();
   let unnamed = false;
   for (const h of reached) {
     for (const e of edges) if (e.to === h && e.from !== h) reached.add(e.from);
     for (const t of deltas) {
-      if (t.headAtStart !== h) continue;
+      if (coveredHead(t) !== h) continue;
       const from = t.trigger.from;
       if (!from) { unnamed = true; continue; }
       froms.add(from);
@@ -427,7 +427,7 @@ function reachedByOwnOrDelta(edges: readonly OwnEdge[], deltas: readonly Task[],
   for (const h of reached) {
     if (h === base) return true;
     for (const e of edges) if (e.to === h && e.from !== h) reached.add(e.from);
-    for (const t of deltas) if (t.headAtStart === h && t.trigger.from) reached.add(t.trigger.from);
+    for (const t of deltas) if (coveredHead(t) === h && t.trigger.from) reached.add(t.trigger.from);
   }
   return false;
 }
@@ -451,6 +451,12 @@ export function workflowDiffChanged(before: string, after: string): boolean {
 
 // ---- pure: review cover -----------------------------------------------------------------------------------------------------
 
+/**
+ * The head a review read up to: the newer head its calls were steered to when it was kept through someone else's push
+ * (TaskResult.steeredTo), else its start head.
+ */
+export const coveredHead = (t: Pick<Task, "headAtStart" | "result">): string | null => t.result?.steeredTo ?? t.headAtStart;
+
 /** A review task that ended with a reading of the code (not failed, not cancelled). */
 const readCode = (t: Task): boolean => t.kind === "review" && t.state === "done" && (t.outcome === "replied" || t.outcome === "needs-decision" || t.outcome === "nothing-to-do");
 
@@ -466,14 +472,14 @@ export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], 
   const since = row.started?.at ?? null;
   const reviews = tasks.filter((t) => readCode(t) && (since === null || t.createdAt >= since)).sort((a, b) => b.id - a.id);
   const full = reviews.filter((t) => t.scope === "full");
-  const covers = (t: Task) => t.headAtStart !== null && reachedByOwn(edges, t.headAtStart, head);
+  const covers = (t: Task) => { const h = coveredHead(t); return h !== null && reachedByOwn(edges, h, head); };
   const final = reviews.filter((t) => (t.scope === "final" || t.scope === "full" || (t.scope === "delta" && t.result?.accepted === true)) && covers(t));
   return {
     headAccepted: acceptedBy(edges, row.acceptedHead, head, readAt),
     aheadOfMirror: aheadOfMirror(edges, row.acceptedHead, head, readAt),
     ownPushUndone: ownPushUndone(edges, row.acceptedHead, head, readAt),
     fullCovered: full.length > 0,
-    fullHeads: full.flatMap((t) => (t.headAtStart ? [t.headAtStart] : [])),
+    fullHeads: full.flatMap((t) => { const h = coveredHead(t); return h ? [h] : []; }),
     finalCovered: final.length > 0,
     reviewDone: row.goal === "review" && full.some((t) => t.outcome === "replied"),
     lastReviewTaskId: reviews[0]?.id ?? null,
