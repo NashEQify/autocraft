@@ -42,7 +42,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.16.0";
+export const HELPER_VERSION = "1.16.1";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -254,10 +254,11 @@ const HEARTBEAT_MS = scaled(HEARTBEAT_S * 1000), PREPARE_MAX_MS = scaled(PREPARE
  * @property {SteerInput} [steer]  the harness takes further user messages while it runs (TaskBundle.steer); without it the runner's claims never steer
  */
 /**
- * How a harness takes input while it runs: the stdin line of a user message, whether an output line ends the run (stdin closes there),
- * and whether an output line is the one that shows the harness started (a start that fails its MCP servers is killed after it, so steer
- * messages wait for it).
- * @typedef {{ message: (text: string) => string, ends: (line: string) => boolean, started: (line: string) => boolean }} SteerInput
+ * How a harness takes input while it runs: the stdin line of a user message, whether an output line ends the run (stdin closes there,
+ * and the harness is stopped STEER_EXIT_GRACE_MS later if it has not exited), whether an output line is the one that shows the harness
+ * started (a start that fails its MCP servers is killed after it, so steer messages wait for it), and whether an output line ends the
+ * main session's turn (stdin closes there once no tool call is open, for a harness that writes its result only after stdin ends).
+ * @typedef {{ message: (text: string) => string, ends: (line: string) => boolean, started: (line: string) => boolean, turnEnded: (line: string) => boolean }} SteerInput
  */
 
 /** @typedef {{ opened: { id: string, limitMs: number }[], closed: string[], text: string | null }} Activity  `limitMs`: the tool call's own limit (toolLimitMs) */
@@ -634,6 +635,11 @@ export const TOOL_DEFAULT_MS = 10 * 60_000;
  * within 5 minutes (src/build/workspace-relay.ts QUEUED_LIMIT_MS), and a call can wait that long for the workspace's turn.
  */
 export const TOOL_GRACE_MS = 5 * 60_000;
+/**
+ * How long a steering run may go on after its result line (stdin closed by then) before it is stopped: a harness that has
+ * answered but does not exit is stopped without a limit, so its parsed result is submitted.
+ */
+export const STEER_EXIT_GRACE_MS = 5000;
 
 /**
  * How long a run has shown no progress at `now`: since its last output line, or since the latest point an open tool call
@@ -928,6 +934,11 @@ export const claudeSteer = {
   started: (line) => {
     if (!line.startsWith("{")) return false;
     try { const e = JSON.parse(line); return e?.type === "system" && e.subtype === "init"; } catch { return false; }
+  },
+  // The main session's assistant message that ends its turn; a subagent's (a string parent_tool_use_id) does not end the run.
+  turnEnded: (line) => {
+    if (!line.startsWith("{") || !line.includes('"end_turn"')) return false;
+    try { const e = JSON.parse(line); return e?.type === "assistant" && typeof e.parent_tool_use_id !== "string" && e.message?.stop_reason === "end_turn"; } catch { return false; }
   },
 };
 
@@ -3880,7 +3891,9 @@ function liveSender(lease) {
  * `mcpDown`) sets `unexpected` and stops the run.
  * A steerable bundle (`steer`, with an adapter that takes input while it runs) gets its prompt as the first user message and keeps
  * stdin open: each steer message of the heartbeats is written as a further user message, recorded in the transcript as a user line
- * with its sender, and acknowledged; stdin closes at the first result line, and messages after it are never acknowledged. With MCP servers the messages wait for the init line, so a start killed for a missing server takes none with it; a message the harness's stdin did not take is neither recorded nor acknowledged.
+ * with its sender, and acknowledged; stdin closes at the end of the main session's turn (no tool call open) or at the first result
+ * line, whichever comes first, and messages after it are never acknowledged. A harness still running STEER_EXIT_GRACE_MS after its
+ * result line is stopped without a limit, so its result goes on as an answer. With MCP servers the messages wait for the init line, so a start killed for a missing server takes none with it; a message the harness's stdin did not take is neither recorded nor acknowledged.
  * @param {{ cmd: string, args: string[], env: Record<string, string>, cwd?: string }} c @param {TaskBundle} b @param {Pick<ReturnType<typeof heartbeats>, "gone" | "running" | "progress" | "onSteer" | "ack"> | null} beat @param {AbortSignal | undefined} signal @param {Adapter} adapter @param {string} root @param {ReturnType<typeof liveSender> | null} [live] @param {number} [capMs]
  */
 export function harness(c, b, beat, signal, adapter, root, live = null, capMs = capOf(b) * 1000) {
@@ -3935,6 +3948,18 @@ export function harness(c, b, beat, signal, adapter, root, live = null, capMs = 
       inputOpen = false;
       p.stdin.end();
     };
+    // A steering run's result line: the answer is in, so neither limit applies any more, and a harness that does not exit by
+    // itself is stopped after a short grace, without timedOut or limit, so the result is submitted.
+    let resultSeen = false;
+    /** @type {NodeJS.Timeout | undefined} */
+    let exitGrace;
+    const resultIn = () => {
+      closeInput();
+      if (resultSeen) return;
+      resultSeen = true;
+      exitGrace = setTimeout(() => { if (!settled) kill(); }, STEER_EXIT_GRACE_MS);
+      exitGrace.unref();
+    };
     /** @param {string} l @param {string} at */
     const keep = (l, at) => {
       if ((b.transcriptAfter || live) && l.startsWith("{") && l.trimEnd().endsWith("}")) {
@@ -3954,13 +3979,15 @@ export function harness(c, b, beat, signal, adapter, root, live = null, capMs = 
       if (lines.length) lastActive = Date.now();
       for (const l of lines) {
         keep(l, at);
-        if (steering && inputOpen && adapter.steer?.ends(l)) closeInput();
         const act = adapter.activity?.(l);
         if (act) {
           for (const o of act.opened) open.set(o.id, Date.now() + o.limitMs + TOOL_GRACE_MS);
           for (const id of act.closed) open.delete(id);
           if (act.text) lastText = act.text.slice(-LAST_TEXT_CAP);
         }
+        // After the activity of the same line, so a tool call it opens keeps stdin open.
+        if (steering && adapter.steer?.ends(l)) resultIn();
+        else if (steering && inputOpen && open.size === 0 && adapter.steer?.turnEnded(l)) closeInput();
         const x = adapter.progress(root ? l.split(root).join("") : l);
         if (x) beat?.progress(x);
         if (unexpected) continue;
@@ -3998,10 +4025,10 @@ export function harness(c, b, beat, signal, adapter, root, live = null, capMs = 
       inputOpen = false;
       p.stdin.end(b.stdin);
     }
-    const timer = setTimeout(() => { timedOut = true; limit = "cap"; kill(); }, Math.max(1, capMs));
+    const timer = setTimeout(() => { if (!resultSeen) { timedOut = true; limit = "cap"; } kill(); }, Math.max(1, capMs));
     const idleMs = b.idleSeconds && adapter.activity ? b.idleSeconds * 1000 : 0;
     const idleTimer = idleMs ? setInterval(() => {
-      if (!limit && idleFor(Date.now(), lastActive, open.values()) >= idleMs) { timedOut = true; limit = "idle"; kill(); }
+      if (!limit && !resultSeen && idleFor(Date.now(), lastActive, open.values()) >= idleMs) { timedOut = true; limit = "idle"; kill(); }
     }, Math.min(30_000, Math.max(1000, Math.floor(idleMs / 4)))) : undefined;
     const onAbort = () => { stopped = true; kill(); };
     const onGone = () => { gone = true; kill(); };
@@ -4011,7 +4038,7 @@ export function harness(c, b, beat, signal, adapter, root, live = null, capMs = 
     const done = (code) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer); clearInterval(idleTimer); signal?.removeEventListener("abort", onAbort); beat?.gone.removeEventListener("abort", onGone);
+      clearTimeout(timer); clearTimeout(exitGrace); clearInterval(idleTimer); signal?.removeEventListener("abort", onAbort); beat?.gone.removeEventListener("abort", onGone);
       closeInput();
       if (group) rmSync(groupFile, { force: true });
       if (partial) keep(partial, new Date().toISOString());

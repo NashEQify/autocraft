@@ -611,6 +611,44 @@ test("a steerable run takes the prompt as its first user message and a steer mes
   assert.ok(steered >= 0 && steered < result, "the transcript shows the steer message, with its sender, before the result");
 });
 
+const steerBundle = (): H.TaskBundle => ({ callId: 1, promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 60, idleSeconds: 1, maxTurns: 10, stdin: "review the PR", system: null, mounts: [], mcpServers: [], keepSession: false, steer: true,
+  hints: { claude: { args: ["-p", "--model", "opus", "--output-format", "stream-json", "--verbose"] } } });
+const quietBeat = () => ({ gone: new AbortController().signal, running() {}, progress() {}, onSteer() { return () => {}; }, ack() {} });
+
+test("a steering run that answers and does not exit is stopped without a limit, and its answer stands", async () => {
+  const b = steerBundle();
+  assert.ok(b.idleSeconds! * 1000 < helper.STEER_EXIT_GRACE_MS, "the progress limit would end the run first");
+  const cap = 30_000, began = Date.now();
+  const args = [FAKE_CLAUDE, ...helper.withStreamInput(b.hints.claude!.args)];
+  const r = await helper.harness({ cmd: process.execPath, args, env: { ...process.env, FAKE_CLAUDE_LINGER: "1" } as Record<string, string> }, b, quietBeat(), undefined, helper.claudeAdapter, "", null, cap);
+  assert.ok(Date.now() - began < cap, "it ended before the cap");
+  assert.equal(r.timedOut, false, r.stderr);
+  assert.equal(r.limit, undefined);
+  const reply = helper.claudeAdapter.parse(r.stdout, "opus");
+  assert.ok(reply.ok, reply.error ?? "no reply");
+  assert.equal((JSON.parse(reply.text) as { promptChars: number }).promptChars, b.stdin.length);
+});
+
+test("a steering run whose harness writes its result only once stdin ends gets stdin closed at the end of its turn", async () => {
+  const b = { ...steerBundle(), idleSeconds: 20 };
+  const cap = 30_000, began = Date.now();
+  const args = [FAKE_CLAUDE, ...helper.withStreamInput(b.hints.claude!.args)];
+  const r = await helper.harness({ cmd: process.execPath, args, env: { ...process.env, FAKE_CLAUDE_RESULT_AT_EOF: "1" } as Record<string, string> }, b, quietBeat(), undefined, helper.claudeAdapter, "", null, cap);
+  assert.ok(Date.now() - began < b.idleSeconds * 1000, "it ended well before the progress limit");
+  assert.equal(r.timedOut, false, r.stderr);
+  assert.equal(r.limit, undefined);
+  assert.equal(r.code, 0, "the harness exited by itself once stdin closed");
+  const reply = helper.claudeAdapter.parse(r.stdout, "opus");
+  assert.ok(reply.ok, reply.error ?? "no reply");
+});
+
+test("only the main session's end_turn ends a steering run's turn", () => {
+  const line = (o: Record<string, unknown>, stop: string) => JSON.stringify({ type: "assistant", ...o, message: { role: "assistant", content: [{ type: "text", text: "x" }], stop_reason: stop } });
+  assert.ok(helper.claudeSteer.turnEnded(line({ parent_tool_use_id: null }, "end_turn")));
+  assert.ok(!helper.claudeSteer.turnEnded(line({ parent_tool_use_id: "toolu_1" }, "end_turn")), "a subagent's turn");
+  assert.ok(!helper.claudeSteer.turnEnded(line({ parent_tool_use_id: null }, "tool_use")), "a turn that waits on a tool");
+});
+
 test("a steer message the harness's stdin did not take is neither acknowledged nor recorded, and stays with the heartbeats", async () => {
   const b: H.TaskBundle = { callId: 1, promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 60, maxTurns: 10, stdin: "review the PR", system: null, mounts: [], mcpServers: [], keepSession: false, transcriptAfter: true, steer: true,
     hints: { claude: { args: ["-p", "--model", "opus", "--output-format", "stream-json", "--verbose"] } } };

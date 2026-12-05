@@ -5,6 +5,9 @@
 // With `--input-format stream-json` it reads user messages as JSON lines on stdin, the prompt first. FAKE_CLAUDE_STEER_WAIT set: it
 // prints one assistant event, then waits for one more user message (or the end of stdin) before its result, whose `steered`
 // lists the texts of the user messages after the prompt. It exits once stdin ends, as claude does in that mode.
+// FAKE_CLAUDE_LINGER set: after its result it never exits, not even once stdin ends, until a signal stops it.
+// FAKE_CLAUDE_RESULT_AT_EOF set: it prints an assistant event that ends its turn (stop_reason "end_turn") and holds its result
+// until stdin ends.
 import { readdirSync, readFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
@@ -59,5 +62,10 @@ if (streamed && process.env.FAKE_CLAUDE_STEER_WAIT) {
   const t = await next();
   report.steered = [...(t === null ? [] : [t]), ...inbox.splice(0)];
 }
+if (streamed && process.env.FAKE_CLAUDE_RESULT_AT_EOF) {
+  say({ type: "assistant", session_id: session, parent_tool_use_id: null, message: { id: "msg_1", role: "assistant", content: [{ type: "text", text: "Done." }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } } });
+  while ((await next()) !== null) { /* the result comes once stdin ends */ }
+}
 say({ type: "result", subtype: "success", is_error: false, result: JSON.stringify(report, null, 1), session_id: session, num_turns: 1, total_cost_usd: 0, usage: { input_tokens: stdin.length, output_tokens: 1 } });
 if (streamed) while ((await next()) !== null) { /* claude reads on until stdin ends */ }
+if (process.env.FAKE_CLAUDE_LINGER) setInterval(() => {}, 60_000);
