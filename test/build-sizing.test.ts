@@ -214,6 +214,11 @@ test("a parallel run reserves the sum of its steps, and a reservation short of i
     return (pod.spec.containers as { resources: { requests: { cpu: string } } }[]).map((c) => Math.round(quantity(c.resources.requests.cpu) * 1000));
   };
   assert.deepEqual(requests(together.cpuM), run.map((x) => stepCpu(s, cpu, x)), "with the run's reservation each step gets its own request");
+  const shrunk = shrunkCpu(s, cpu, plan, 1, together.cpuM)!;
+  const after = requests(shrunk);
+  assert.ok(shrunk < together.cpuM && after.reduce((n, m) => n + m, 0) <= shrunk, "a shrink makes the run smaller");
+  assert.ok(after[2] === stepCpu(s, cpu, run[2]!) && after[0]! < stepCpu(s, cpu, run[0]!), "its test step keeps its size; the others share the rest");
+  assert.equal(shrunkCpu(s, cpu, plan, 1, after.reduce((n, m) => n + m, 0), shrunk), null, "and it is not shrunk below that again");
   const short = requests(Math.floor(sum / 2));
   assert.ok(short.reduce((n, m) => n + m, 0) <= sum / 2 && short.every((m, i) => m > 0 && m < stepCpu(s, cpu, run[i]!)), "a short reservation is shared, each step getting less");
 });

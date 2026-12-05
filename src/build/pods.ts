@@ -327,9 +327,14 @@ export function parsePrepared(message: string | undefined): { ok: true; prepared
  * steps typically use (stepCpu). `node`: the node the run is placed on. A later stage's pod may run only there (its volume is
  * bound there); the task pod prefers it (nodeAffinity). `cpuCap`: millicores no step container requests more than, and that
  * the containers of a parallel run share (runCpu): the run's reservation, or less after a pod shrank its request because its
- * node had no room for more.
+ * node had no room for more. `runCap`: what the containers of a parallel run share beside CPU (shareRun).
  */
-export type PodCtx = { s: KubeSettings; envId: string; taskId: number; stage: number; name: string; pvc: string; deadlineSec: number; memory?: StepMemory | null; cpu?: StepCpu; node?: string | null; cpuCap?: number; lane?: BuildLane };
+export type PodCtx = { s: KubeSettings; envId: string; taskId: number; stage: number; name: string; pvc: string; deadlineSec: number; memory?: StepMemory | null; cpu?: StepCpu; node?: string | null; cpuCap?: number; runCap?: RunCap; lane?: BuildLane };
+/**
+ * The most the containers of a parallel run and their sidecar may add up to, per resource beside CPU requests: the memory the
+ * run reserved, and the namespace quota's hard totals of what else it counts. A resource left out is not capped.
+ */
+export type RunCap = { memBytes?: number; limCpuM?: number; limMemBytes?: number; ephRequest?: number; ephLimit?: number };
 
 /** The PriorityClasses of build pods (buildPriorityClass). Workspaces and their session build pods have their own (workspace-pods.ts). */
 export const BUILD_CLASSES = { continue: "craft-build-continue", merge: "craft-merge", build: "craft-build" } as const;
@@ -479,11 +484,12 @@ export function mirrorParts(s: KubeSettings, appImage: string, tmpVolume: string
 }
 /** What a `postgres` step gets: libpq's variables and DATABASE_URL for the sidecar's superuser, which may create databases. */
 export const POSTGRES_ENV = { DATABASE_URL: "postgres://postgres@127.0.0.1:5432/postgres", PGHOST: "127.0.0.1", PGPORT: "5432", PGUSER: "postgres", PGDATABASE: "postgres" };
-/** The sidecar's room, held beside every step after it in its pod (taskRequest, taskLimits and runCpu add it). */
+/** The sidecar's room, held beside every step after it in its pod (taskRequest, taskLimits, runCpu and shareRun add it). */
 const POSTGRES_RESOURCES: Resources = {
   requests: { cpu: "500m", memory: "1Gi", "ephemeral-storage": "1Gi" },
   limits: { cpu: "4", memory: "4Gi", "ephemeral-storage": "8Gi" },
 };
+const postgresCpuM = (): number => Math.ceil(quantity(POSTGRES_RESOURCES.requests.cpu!) * 1000);
 // The data is thrown away with the pod, so nothing is written for a crash, a replica or a vacuum (as scripts/pg-test.sh runs it).
 const POSTGRES_ARGS = [
   "listen_addresses=127.0.0.1", "fsync=off", "synchronous_commit=off", "full_page_writes=off", "wal_level=minimal", "max_wal_senders=0",
@@ -605,16 +611,22 @@ export const SHRINK_MIN_CPU_M = 1000;
 /**
  * The CPU request (millicores) of a pinned step pod of group `index` that its node had no room for, which requested `oldM`: half
  * of it, at least SHRINK_MIN_CPU_M and at least what the `cpuFromRequest` steps of this and every later group request (stepCpu),
- * since the run's reservation drops to it and caps every later stage's steps; null when that is not below `oldM`.
+ * since the run's reservation drops to it and caps every later stage's steps; null when that is not below `oldM`. A parallel run
+ * with such steps needs what they keep their size in (runCpu): their sum, its other steps' least and its Postgres sidecar. When
+ * `reservedM`, the run's reservation, is already below that (capped to what a node holds), only its largest such step counts.
  */
-export function shrunkCpu(s: KubeSettings, cpu: StepCpu | null | undefined, plan: TaskStep[], index: number, oldM: number): number | null {
-  const first = groupsOf(plan)[index]?.steps[0];
+export function shrunkCpu(s: KubeSettings, cpu: StepCpu | null | undefined, plan: TaskStep[], index: number, oldM: number, reservedM = oldM): number | null {
+  const groups = groupsOf(plan);
+  const first = groups[index]?.steps[0];
   if (first === undefined) return null;
-  // The `cpuFromRequest` steps of a parallel run share the request, so they need their sum.
   const runs = parallelRuns(plan);
   const need = (i: number): number => {
     const run = runs.find((r) => r.includes(i));
-    return (run ?? [i]).filter((j) => plan[j]!.cpuFromRequest).reduce((n, j) => n + stepCpu(s, cpu, plan[j]!), 0);
+    if (!run) return stepCpu(s, cpu, plan[i]!);
+    const pg = groups.find((g) => g.steps.includes(i))!.steps.some((j) => plan[j]!.postgres) ? postgresCpuM() : 0;
+    const kept = run.map((j) => runKeepM(plan[j]!, stepCpu(s, cpu, plan[j]!)));
+    const all = kept.reduce((n, m) => n + m, pg);
+    return all <= reservedM ? all : pg + Math.max(...kept.filter((_, k) => plan[run[k]!]!.cpuFromRequest));
   };
   const sized = plan.map((x, i) => i).filter((i) => i >= first && plan[i]!.cpuFromRequest);
   const request = Math.max(SHRINK_MIN_CPU_M, Math.floor(oldM / 2), ...sized.map((i) => Math.min(oldM, need(i))));
@@ -628,17 +640,26 @@ export const planCpu = (s: KubeSettings, cpu: StepCpu | null | undefined, plan: 
   Math.max(stepCpu(s, null, ""), ...plan.map((p) => stepCpu(s, cpu, p)), ...parallelRuns(keyed(plan)).map((r) => r.reduce((n, i) => n + stepCpu(s, cpu, plan[i]!), 0)));
 /** The least CPU request (millicores) a step of a parallel run gets when the run's reservation is short (runCpu). */
 export const RUN_MIN_CPU_M = 100;
+/** What a step of a parallel run that asks for `wantM` keeps in a shorter reservation: all of it for a `cpuFromRequest` step. */
+const runKeepM = (step: CpuStep, wantM: number): number => (fromRequest(step) ? wantM : Math.min(wantM, SHRINK_MIN_CPU_M));
 /**
  * The CPU requests (millicores) of the steps of a parallel run, which run at the same time beside a Postgres sidecar of `pgM`
- * millicores: each step's own (stepCpu), scaled down in proportion, to at least RUN_MIN_CPU_M, when with the sidecar they come
- * to more than `capM` (the run's reservation, cpuCap).
+ * millicores: each step's own (stepCpu) while with the sidecar they come to at most `capM` (the run's reservation, cpuCap). In
+ * a shorter one the `cpuFromRequest` steps keep theirs and the others, each at least SHRINK_MIN_CPU_M, share the rest; when
+ * even that does not fit, every step is scaled down in proportion, to at least RUN_MIN_CPU_M.
  */
 export function runCpu(s: KubeSettings, cpu: StepCpu | null | undefined, steps: readonly CpuStep[], capM: number | undefined, pgM = 0): number[] {
   const want = steps.map((x) => stepCpu(s, cpu, x));
   const total = want.reduce((n, m) => n + m, 0);
   if (capM === undefined || total + pgM <= capM) return want;
-  const scale = Math.max(0, capM - pgM) / total;
-  return want.map((m) => Math.max(RUN_MIN_CPU_M, Math.floor(m * scale)));
+  const room = Math.max(0, capM - pgM);
+  const kept = want.map((m, i) => runKeepM(steps[i]!, m));
+  const keptSum = kept.reduce((n, m) => n + m, 0);
+  if (keptSum <= room) {
+    const share = (room - keptSum) / (total - keptSum);
+    return want.map((m, i) => kept[i]! + Math.floor((m - kept[i]!) * share));
+  }
+  return want.map((m) => Math.max(RUN_MIN_CPU_M, Math.floor(m * (room / total))));
 }
 /**
  * What the parallel runs of a plan hold at once in their pods: the most steps of one run, and the largest sum of one run's
@@ -746,6 +767,39 @@ export function taskLimits(s: KubeSettings, memory?: StepMemory | null, extra = 
     memBytes: Math.ceil(Math.max(quantity(APP_MEMORY_LIMIT), n * (quantity(stepMemory(s, memory).limit) + extra) + pg("limits", "memory"))),
     ephRequest: Math.ceil(n * quantity(s.ephemeralRequest) + pg("requests", "ephemeral-storage")), ephLimit: Math.ceil(n * quantity(s.ephemeralLimit) + pg("limits", "ephemeral-storage")),
   };
+}
+
+/**
+ * The room (bytes) a run that reserved `reservedBytes` has for one memory-backed warm copy in a pod whose `concurrent` step
+ * containers run at the same time, each requesting `stepBytes`. Each of them adds the copy to its own request, so the steps of
+ * a parallel run (with a Postgres sidecar when `postgres`) share what is left.
+ */
+export function copyRoom(reservedBytes: number, stepBytes: number, concurrent = 1, postgres = false): number {
+  const pg = postgres && concurrent > 1 ? quantity(POSTGRES_RESOURCES.requests.memory!) : 0;
+  return Math.max(0, Math.floor((reservedBytes - pg - concurrent * stepBytes) / concurrent));
+}
+
+/**
+ * Scales the requests and limits of the containers of a parallel run down in proportion where, with the sidecar's (`postgres`),
+ * they add up to more than `cap` holds. A request never stays above its limit.
+ */
+function shareRun(containers: readonly Resources[], cap: RunCap, postgres: boolean): void {
+  const share = (side: keyof Resources, key: string, max: number | undefined, unit: "m" | "") => {
+    if (max === undefined || !Number.isFinite(max)) return;
+    const of = (q: string) => quantity(q) * (unit === "m" ? 1000 : 1);
+    const sum = containers.reduce((n, r) => n + of(r[side][key]!), 0);
+    const room = max - (postgres ? of(POSTGRES_RESOURCES[side][key]!) : 0);
+    if (sum <= room) return;
+    for (const r of containers) r[side][key] = `${Math.max(1, Math.floor(of(r[side][key]!) * (room / sum)))}${unit}`;
+  };
+  share("limits", "cpu", cap.limCpuM, "m");
+  share("limits", "memory", cap.limMemBytes, "");
+  share("limits", "ephemeral-storage", cap.ephLimit, "");
+  share("requests", "memory", cap.memBytes, "");
+  share("requests", "ephemeral-storage", cap.ephRequest, "");
+  for (const r of containers) {
+    for (const key of Object.keys(r.requests)) if (quantity(r.requests[key]!) > quantity(r.limits[key]!)) r.requests[key] = r.limits[key]!;
+  }
 }
 
 function container(name: string, image: string, resources: Resources, extra: Record<string, unknown>) {
@@ -985,7 +1039,7 @@ export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskSt
   const pgFirst = group.steps.findIndex((i) => plan[i]!.postgres);
   const pg = pgFirst >= 0 && c.s.postgresImage ? postgresParts(c.s.postgresImage, c.s) : null;
   // The steps of a parallel run share the run's reservation, beside the sidecar.
-  const parCpu = par ? runCpu(c.s, c.cpu, par.map((i) => plan[i]!), c.cpuCap, pg ? Math.ceil(quantity(POSTGRES_RESOURCES.requests.cpu!) * 1000) : 0) : [];
+  const parCpu = par ? runCpu(c.s, c.cpu, par.map((i) => plan[i]!), c.cpuCap, pg ? postgresCpuM() : 0) : [];
   const steps = group.steps.map((i) => {
     const step = plan[i]!;
     const ci = atCi(step);
@@ -1022,6 +1076,7 @@ export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskSt
       volumeMounts: mounts,
     });
   });
+  if (par && c.runCap) shareRun(par.map((i) => steps[group.steps.indexOf(i)]!.resources), c.runCap, !!pg);
   const disk = container(DISK_CONTAINER, appImage, appResources(c.s), {
     args: ["worker", "pod", "disk"],
     env: envList({ HOME: "/tmp", AUTOCRAFT_POD_DISK_LIMIT: String(Math.floor(quantity(c.s.storage))) }),

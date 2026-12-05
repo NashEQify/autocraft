@@ -255,12 +255,12 @@ test("the steps of a parallel run are one pod's concurrent containers; the next 
   for (const c of [a!, b!]) assert.equal(Number(envOf(c).CARGO_BUILD_JOBS), Math.ceil(quantity(c.resources.requests.cpu)), "and job count from it");
   assert.ok(pod.spec.activeDeadlineSeconds < plan[1]!.timeoutSec + plan[2]!.timeoutSec, "the deadline counts the run's longest step, not their sum");
 
-  kube.end(pod, { "step-2": { exitCode: 1 } });
+  kube.end(pod, { "step-1": { exitCode: 1 } });
   await pass();
   const failed = (await getTask(db, failing))!;
   assert.equal(failed.state, "failed");
-  assert.match(failed.summary ?? "", /b failed \(exit 1\)/);
-  assert.deepEqual(failed.results.map((r) => [r.step, r.exitCode]), [["fetch deps", 0], ["a", 0], ["b", 1]], "every step of the run keeps its result");
+  assert.match(failed.summary ?? "", /a failed \(exit 1\)/);
+  assert.deepEqual(failed.results.map((r) => [r.step, r.exitCode]), [["fetch deps", 0], ["a", 1], ["b", 0]], "a step after the failed one in the run keeps its result");
   assert.equal(kube.pods.size, 0, "the step after the run never starts");
 
   const passing = await createTask(db, { ...task, plan });
@@ -273,6 +273,45 @@ test("the steps of a parallel run are one pod's concurrent containers; the next 
   const done = (await getTask(db, passing))!;
   assert.equal(done.state, "done");
   assert.deepEqual(done.results.map((r) => r.step), ["fetch deps", "a", "b", "after"]);
+
+  /** Ends the run's pod evicted with `message`, both of its steps killed. */
+  const evict = async (message: string) => {
+    const id = await createTask(db, { ...task, plan });
+    const pod = await toRun(id);
+    const at = { startedAt: "2026-01-01T00:00:00Z", finishedAt: "2026-01-01T00:00:03Z" };
+    pod.status = { phase: "Failed", reason: "Evicted", message, containerStatuses: ["step-1", "step-2"].map((name) => ({ name, state: { terminated: { ...at, exitCode: 137, reason: "Error" } } })) };
+    await pass();
+    const t = (await getTask(db, id))!;
+    assert.equal(t.state, "failed");
+    return { summary: t.summary ?? "", exits: t.results.slice(1).map((r) => r.exitCode) };
+  };
+  const one = await evict("Usage of EmptyDir volume \"tmp-2\" exceeds the limit \"2Gi\".");
+  assert.match(one.summary, /^b failed: .*tmp-2/, "the step whose volume the kubelet names is blamed, not the first in plan order");
+  assert.deepEqual(one.exits, [null, 137], "the other was only stopped");
+  const none = await evict("Pod ephemeral local storage usage exceeds the total limit of containers 32Gi.");
+  assert.match(none.summary, /^the build pod was evicted: /, "no step is blamed for the pod's own limit");
+  assert.deepEqual(none.exits, [null, null]);
+});
+
+test("under cluster capacity, a parallel run larger than a node runs capped to it, its steps sharing the room", async () => {
+  const cpu = 6, memory = 6;
+  kube.nodes = [{ ...node("node-a", String(cpu)), status: { conditions: [{ type: "Ready", status: "True" }], allocatable: { cpu: String(cpu), memory: `${memory}Gi` } } }];
+  const step = (name: string) => ({ name, cmd: ["true"], network: "none" as const, timeoutSec: 600, parallel: "x" });
+  const id = await createTask(db, { step: "verify", repo: "open-app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [step("a"), step("b"), step("c")] });
+  await capacityPass();
+  assert.equal((await queued(id)).state, "running", "its steps fit one at a time, so it is not too large");
+  kube.end(kube.only(id));
+  await capacityPass();
+  kube.end(kube.only(id), { source: { exitCode: 0, message: SOURCE_OK } });
+  await capacityPass();
+  const steps = kube.only(id).spec.containers as { resources: { requests: { cpu: string; memory: string } } }[];
+  assert.equal(steps.length, 3);
+  const sum = (key: "cpu" | "memory") => steps.reduce((n, c) => n + quantity(c.resources.requests[key]), 0);
+  assert.ok(sum("cpu") <= cpu && sum("memory") <= quantity(`${memory}Gi`), "together they fit the node");
+  await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", id));
+  await capacityPass();
+  assert.equal(kube.pods.size, 0);
+  kube.nodes = [];
 });
 
 test("a task whose pod disappears is requeued once, then failed", async () => {
@@ -599,6 +638,31 @@ test("a step pod short of CPU on its volume's node, with no restarts left, runs 
   assert.ok(await reserved() <= cpuOf(again) + 1);
   const log = (await db.all(db.k.selectFrom("build_task_logs").select("chunk").where("task_id", "=", id))).map((r) => String(r.chunk)).join("");
   assert.match(log, /smaller CPU request/);
+});
+
+test("a pod whose sidecar or overhead keeps it above a shrunk request is not made again and again", async () => {
+  const id = await simple();
+  await pass();
+  kube.end(kube.only(id));
+  await pass();
+  kube.end(kube.only(id), { source: { exitCode: 0, message: SOURCE_OK } });
+  await pass();
+  await db.run(db.k.updateTable("build_pod_runs").set({ restarts: MAX_RESTARTS }).where("task_id", "=", id));
+  /** The step pod after a wait for CPU, with an overhead as a RuntimeClass would add. */
+  const stuck = async () => {
+    const p = kube.only(id);
+    p.spec.overhead = { cpu: "1" };
+    p.status = structuredClone(UNSCHEDULABLE);
+    clock += 6 * 60_000;
+    await pass();
+    return { before: p.metadata.name, after: kube.only(id).metadata.name };
+  };
+  let seen = await stuck();
+  // Each shrink lowers the reservation, so after a few of them the pod stays and waits.
+  for (let i = 0; i < 5 && seen.after !== seen.before; i++) seen = await stuck();
+  assert.equal(seen.after, seen.before);
+  await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", id));
+  await pass();
 });
 
 test("a pinned step pod's wait for room does not use the task's deadline; a wait as long as the deadline ends the task", async () => {
