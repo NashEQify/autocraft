@@ -7,7 +7,7 @@
 //
 //   pnpm loadtest:scale [--smoke] [--dir D] [--tasks N] [--repos N] [--runners N] [--slots N] [--runner-jobs N]
 //                       [--time-scale S] [--max-minutes M] [--no-faults] [--domains LIST] [--write-mode lock|serializable] [--pool STEPS] [--tool-host job|pool] [--park] [--admission jobs|inflight] [--admission-limit N] [--db-latency-ms N]
-//                       [--tools-per-min N] [--tool-ms MIN-MAX] [--profile]
+//                       [--tools-per-min N] [--tool-ms MIN-MAX] [--profile] [--job-workers N]
 //
 // --domains seeds the setting `writer_lock_domains` (a comma list of classes, src/db/domains.ts) before the processes start.
 // --write-mode seeds `pg_write_mode` (src/db/write-mode.ts): `serializable` runs writes SERIALIZABLE, run again on a conflict.
@@ -18,10 +18,15 @@
 // --tools-per-min: workspace tool calls (shell, read, grep, edit) each model session makes per minute of real time (default 6;
 // production's sessions made about 5); --tool-ms: how long a shell command runs in the pod, real ms (default 500-5000).
 // --profile: the runners run with --cpu-prof (profiles in <dir>/profiles, written when a runner stops: the rolling restarts and the end).
+// --job-workers N: seeds `job_host` workers (src/jobworker/main.ts) and starts N `jobworker serve` processes; it turns on --tool-host
+// pool and --park, which `runner job-host workers` needs. Its faults: the rolling runner restart, the runner leader SIGKILL, one job
+// worker SIGKILL and one rolling SIGTERM restart of the job workers; it adds the checks that no call, tool call, task run or job
+// failed, that a job whose lease a worker fault took is claimed again within JOB_HOLD_MS and a worker poll, and that no task run
+// changed jobs.
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createWriteStream, mkdirSync, readdirSync, readFileSync, writeFileSync, chmodSync, existsSync, symlinkSync } from "node:fs";
 import { createServer } from "node:http";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { startCluster } from "./cluster.mjs";
@@ -37,9 +42,14 @@ const { values: a } = parseArgs({
     domains: { type: "string" }, "write-mode": { type: "string" }, pool: { type: "string" }, "tool-host": { type: "string" }, park: { type: "boolean", default: false },
     admission: { type: "string" }, "admission-limit": { type: "string" },
     "db-latency-ms": { type: "string" }, "tools-per-min": { type: "string" }, "tool-ms": { type: "string" }, profile: { type: "boolean", default: false },
+    "job-workers": { type: "string" },
   },
 });
 const smoke = a.smoke;
+/** Job worker processes (--job-workers); 0 runs the jobs in the runner, as without the option. */
+const jobWorkers = a["job-workers"] === undefined ? 0 : Number(a["job-workers"]);
+if (!Number.isInteger(jobWorkers) || (a["job-workers"] !== undefined && jobWorkers < 1)) throw new Error("--job-workers is a whole number of at least 1");
+if (jobWorkers > 0 && a["tool-host"] === "job") throw new Error("--job-workers needs --tool-host pool: job workers serve workspace tool calls as the pool does");
 const cfg = {
   tasks: Number(a.tasks ?? (smoke ? 30 : 400)),
   repos: Number(a.repos ?? (smoke ? 8 : 40)),
@@ -52,8 +62,10 @@ const cfg = {
   domains: a.domains ?? null,
   writeMode: a["write-mode"] ?? null,
   pool: a.pool ?? null,
-  toolHost: a["tool-host"] ?? null,
-  park: a.park,
+  // Job workers need the pool's tool host and parking (`runner job-host workers` refuses them otherwise): the option turns both on.
+  toolHost: a["tool-host"] ?? (jobWorkers > 0 ? "pool" : null),
+  park: a.park || jobWorkers > 0,
+  jobWorkers,
   admission: a.admission ?? null,
   admissionLimit: a["admission-limit"] ?? null,
   /** Round-trip time added to every database request of the processes the test starts (production's p50 is 23 ms). */
@@ -205,7 +217,7 @@ async function main(): Promise<number> {
   const { saveUserSettings } = await import("../../src/data/runners/user-settings.ts");
   const { saveRunnerMaxCalls } = await import("../../src/data/runners/helpers.ts");
   const now = () => new Date().toISOString();
-  await saveSettings(db, [{ key: "core_v2", value: "1" }, { key: "github_identity", value: "box" }, ...(cfg.domains ? [{ key: "writer_lock_domains", value: cfg.domains }] : []), ...(cfg.writeMode ? [{ key: "pg_write_mode", value: cfg.writeMode }] : []), ...(cfg.pool ? [{ key: "runner_pool_steps", value: cfg.pool }] : []), ...(cfg.toolHost ? [{ key: "workspace_tool_host", value: cfg.toolHost }] : []), ...(cfg.park ? [{ key: "runner_park", value: "1" }] : []), ...(cfg.admission ? [{ key: "task_admission", value: cfg.admission }] : []), ...(cfg.admissionLimit ? [{ key: "task_admission_limit", value: cfg.admissionLimit }] : [])], "loadtest");
+  await saveSettings(db, [{ key: "core_v2", value: "1" }, { key: "github_identity", value: "box" }, ...(cfg.domains ? [{ key: "writer_lock_domains", value: cfg.domains }] : []), ...(cfg.writeMode ? [{ key: "pg_write_mode", value: cfg.writeMode }] : []), ...(cfg.pool ? [{ key: "runner_pool_steps", value: cfg.pool }] : []), ...(cfg.toolHost ? [{ key: "workspace_tool_host", value: cfg.toolHost }] : []), ...(cfg.park ? [{ key: "runner_park", value: "1" }] : []), ...(cfg.jobWorkers ? [{ key: "job_host", value: "workers" }] : []), ...(cfg.admission ? [{ key: "task_admission", value: cfg.admission }] : []), ...(cfg.admissionLimit ? [{ key: "task_admission_limit", value: cfg.admissionLimit }] : [])], "loadtest");
   await q.run(q.k.insertInto("main.build_envs").values({ id: "lt-k8s", label: "load test cluster", kind: "kubernetes", enabled: 1, slots: cfg.tasks + 20, key_hash: "none", created_at: now(),
     settings: JSON.stringify({ image: "loadtest/autocraft:fake", toolchainImages: { "rust-stable": "loadtest/toolchain:fake" }, workspaceSlots: cfg.tasks + 20, workspaceCpuRequest: "100m", workspaceMemoryRequest: "256Mi", cpuRequest: "100m", memoryRequest: "256Mi" }) }));
   for (const repo of repos) {
@@ -282,6 +294,29 @@ async function main(): Promise<number> {
   await sleep(3000);
   runnerProc(++runnerGen);
   spawnProc("periodic", ["src/cli.ts", "periodic", process.execPath, "-e", "setInterval(() => {}, 1 << 30)"]);
+  // Job workers (--job-workers): each a process of its own, numbered by generation as the runners are, whose holder (the lease holder
+  // and its `job_workers` row) is `<host>:<pid>`. Their jobs' logs go to <dir>/jobs (AUTOCRAFT_RUNNER_LOGS), their own to logs/.
+  type JobWorkerProc = { name: string; p: ChildProcess; holder: string };
+  const liveWorkers: JobWorkerProc[] = [];
+  let jobWorkerGen = 0;
+  const startJobWorker = (): JobWorkerProc => {
+    const name = `jobworker-${++jobWorkerGen}`;
+    const p = spawnProc(name, ["src/cli.ts", "jobworker", "serve"], { AUTOCRAFT_LOCK_DIR: mk(join(dir, `lock-${name}`)), AUTOCRAFT_STOP_TIMEOUT: "20" });
+    const w = { name, p, holder: `${hostname()}:${p.pid}` };
+    liveWorkers.push(w);
+    return w;
+  };
+  /** Waits until each of `holders` has its row in `job_workers` (its first beat); throws after `ms`. */
+  const waitJobWorkers = async (holders: string[], ms = 90_000): Promise<void> => {
+    const end = Date.now() + ms;
+    for (;;) {
+      const rows = await q.all(q.k.selectFrom("job_workers").select("id").where("id", "in", holders)).catch(() => []);
+      if (rows.length >= holders.length) return;
+      if (Date.now() > end) throw new Error(`job workers ${holders.filter((h) => !rows.some((r) => r.id === h)).join(", ")} did not beat in ${ms / 1000} s; see ${logs}`);
+      await sleep(500);
+    }
+  };
+  for (let i = 0; i < cfg.jobWorkers; i++) startJobWorker();
 
   // Task Runners: real worker/autocraft.mjs, each its own login and process group, at nice 10 (on people's machines in production).
   const scaleHarness = readFileSync(join(HERE, "fake-harness.mjs"), "utf8").replace("const SCALE = null;", `const SCALE = ${JSON.stringify({
@@ -319,11 +354,19 @@ async function main(): Promise<number> {
     throw new Error(`no Task Runner became ready: ${JSON.stringify(r)}; see ${logs}`);
   }
   const permTimer = setInterval(() => void refreshPermissions().catch(() => {}), 30_000);
+  if (cfg.jobWorkers) {
+    await waitJobWorkers(liveWorkers.map((w) => w.holder));
+    note(`${cfg.jobWorkers} job workers beat (${liveWorkers.map((w) => w.holder).join(", ")})`);
+  }
 
   // ---- sampling --------------------------------------------------------------------------------------------------------------
   const { sampleLocks } = await import("../../src/db/lock-sample.ts");
   const { scaleOf } = await import("../../src/runner/scale.ts");
-  type Sample = { t: number; waiters: number; oldestWaitMs: number | null; connections: number; byApp: Record<string, number>; running: number; queued: number; done: number; slots: number; runningJobs: number; taskJobs: number; heldWaiting: number; parked: number; inFlight: number };
+  const { INFRA_ERROR, JOB_HOLD_MS, JOB_WORKER_FRESH_MS, RUNNER_STOPPED } = await import("../../src/data/jobs/index.ts");
+  const { POLL_MS: WORKER_POLL_MS } = await import("../../src/jobworker/main.ts");
+  type Sample = { t: number; waiters: number; oldestWaitMs: number | null; connections: number; byApp: Record<string, number>; running: number; queued: number; done: number; slots: number; runningJobs: number; taskJobs: number; heldWaiting: number; parked: number; inFlight: number;
+    /** Job workers that beat within JOB_WORKER_FRESH_MS, and the worst event-loop delay (ms) and largest memory (MB) their rows report. */
+    jobWorkers: number; workerLag: number; workerRss: number };
   const samples: Sample[] = [];
   const marks = new Map<string, ReturnType<typeof scaleOf>>();
   const heldSince = new Map<number, number>();
@@ -332,7 +375,7 @@ async function main(): Promise<number> {
   let workerLagMs = 0;
   const sample = async () => {
     const t = Date.now();
-    const [lock, counts, held, mark, capacity] = await Promise.all([
+    const [lock, counts, held, mark, capacity, workers] = await Promise.all([
       sampleLocks(db).catch(() => null),
       raw<{ running: unknown; queued: unknown; done: unknown; slots: unknown; jobs: unknown; taskjobs: unknown; parked: unknown; inflight: unknown }>(`SELECT
         (SELECT count(*) FROM task_runs WHERE ended_at IS NULL) AS running,
@@ -351,6 +394,8 @@ async function main(): Promise<number> {
       raw<{ value: string }>("SELECT value FROM lane_state WHERE kind = 'mark' AND step = 'scale' LIMIT 1").catch(() => []),
       // The worker pool's reading in the job capacity mark: its workers' worst event-loop delay (p99 over each beat).
       raw<{ value: string }>("SELECT value FROM lane_state WHERE kind = 'mark' AND step = 'job_capacity' LIMIT 1").catch(() => []),
+      // The job workers' rows: a killed worker's row stays until JOB_WORKER_GONE_MS, so only those that beat lately count.
+      cfg.jobWorkers ? raw<{ n: unknown; lag: unknown; rss: unknown }>(`SELECT count(*) AS n, max(lag_ms) AS lag, max(rss_mb) AS rss FROM job_workers WHERE beat_at >= '${new Date(t - JOB_WORKER_FRESH_MS).toISOString()}'`).catch(() => []) : [],
     ]);
     const ids = new Set(held.map((h) => Number(h.id)));
     for (const id of heldSince.keys()) if (!ids.has(id)) heldSince.delete(id);
@@ -360,6 +405,7 @@ async function main(): Promise<number> {
       t, waiters: lock?.waiters ?? 0, oldestWaitMs: lock?.oldestWaitMs ?? null, connections: lock?.connections ?? 0,
       byApp: Object.fromEntries(Object.entries(lock?.byApp ?? {}).map(([k, v]) => [k.replace(/^autocraft-/, ""), v.n])),
       running: Number(c.running), queued: Number(c.queued), done: Number(c.done), slots: Number(c.slots), runningJobs: Number(c.jobs), taskJobs: Number(c.taskjobs), heldWaiting: ids.size, parked: Number(c.parked), inFlight: Number(c.inflight),
+      jobWorkers: Number(workers[0]?.n ?? 0), workerLag: Number(workers[0]?.lag ?? 0), workerRss: Number(workers[0]?.rss ?? 0),
     });
     try { workerLagMs = Math.max(workerLagMs, Number((JSON.parse(capacity[0]?.value ?? "{}") as { pool?: { lagMs?: number } }).pool?.lagMs ?? 0)); } catch { /* no reading yet */ }
     const m = scaleOf(mark[0]?.value);
@@ -423,7 +469,88 @@ async function main(): Promise<number> {
   const timers: NodeJS.Timeout[] = [];
   const at = (ms: number, f: () => Promise<void> | void) => timers.push(setTimeout(() => void Promise.resolve(f()).catch((e: Error) => note(`fault failed: ${e.message}`)), ms));
   const span = cfg.maxMinutes * 60_000;
-  if (cfg.faults) {
+  // Job worker faults (--job-workers). At each one the jobs running under the worker's lease are noted with their claim number
+  // (`hold_epoch`); the watcher reads them every WATCH_MS until each is claimed again (running under a higher claim number), or
+  // parks or ends (dropped: the worker's own stop parked or ended it). Its lease's loss is the kill time for a SIGKILL, and for a
+  // SIGTERM the first reading that sees the job given back. The gap counts from that loss, or from when another worker ran if none
+  // did at the loss (one worker, until its replacement beat).
+  type WorkerFault = { at: number; signal: "SIGKILL" | "SIGTERM"; target: string; holder: string; jobs: number; othersFrom: number | null };
+  type LostJob = { id: number; fault: WorkerFault; epoch: number; lostAt: number | null; claimedAt: number | null; dropped: string | null };
+  const workerFaults: WorkerFault[] = [];
+  const lostJobs: LostJob[] = [];
+  const WATCH_MS = 500;
+  const exited = (p: ChildProcess) => new Promise((r) => (p.exitCode !== null || p.signalCode !== null ? r(null) : p.once("exit", r)));
+  const workerFault = async (w: JobWorkerProc, signal: WorkerFault["signal"]): Promise<WorkerFault> => {
+    const t = Date.now();
+    const held = await q.all(q.k.selectFrom("jobs").select(["id", "hold_epoch"]).where("state", "=", "running").where("held_by", "=", w.holder));
+    const f: WorkerFault = { at: t, signal, target: w.name, holder: w.holder, jobs: held.length, othersFrom: null };
+    workerFaults.push(f);
+    for (const r of held) lostJobs.push({ id: Number(r.id), fault: f, epoch: Number(r.hold_epoch), lostAt: signal === "SIGKILL" ? t : null, claimedAt: null, dropped: null });
+    fault(`job worker ${w.name} (${w.holder}) ${signal} with ${held.length} running jobs`);
+    return f;
+  };
+  /** Stops worker `w` with `signal`, waits for its exit (a SIGTERM gets its stop timeout and a margin, then SIGKILL) and drops it from the live ones. */
+  const stopJobWorker = async (w: JobWorkerProc, signal: WorkerFault["signal"]): Promise<WorkerFault> => {
+    const f = await workerFault(w, signal);
+    if (signal === "SIGKILL") killTree(w.p.pid!);
+    else { try { process.kill(w.p.pid!, "SIGTERM"); } catch { /* gone */ } }
+    if (await Promise.race([exited(w.p).then(() => true), sleep(40_000).then(() => false)]) === false) {
+      note(`job worker ${w.name} did not stop in 40 s; SIGKILL`);
+      killTree(w.p.pid!);
+      await exited(w.p);
+    }
+    procs.delete(w.name);
+    liveWorkers.splice(liveWorkers.indexOf(w), 1);
+    if (liveWorkers.length) f.othersFrom = f.at;
+    return f;
+  };
+  /** Starts a worker in place of the one fault `f` stopped and waits for its first beat. */
+  const replaceJobWorker = async (f: WorkerFault) => {
+    const r = startJobWorker();
+    await waitJobWorkers([r.holder]);
+    f.othersFrom ??= Date.now();
+    note(`job worker ${r.name} (${r.holder}) beats in place of ${f.target}`);
+  };
+  // One SIGKILL (a lost pod: the worker and its isolated job processes) of the worker that runs the most jobs, replaced a scaled minute later.
+  const killWorker = async () => {
+    const counts = new Map((await q.all(q.k.selectFrom("jobs").select(["held_by", (eb) => eb.fn.countAll<number>().as("n")]).where("state", "=", "running").groupBy("held_by"))).map((r) => [r.held_by, Number(r.n)]));
+    const w = [...liveWorkers].sort((x, y) => (counts.get(y.holder) ?? 0) - (counts.get(x.holder) ?? 0))[0];
+    if (!w) { fault("job worker SIGKILL: no live job worker"); return; }
+    const f = await stopJobWorker(w, "SIGKILL");
+    await sleep(sc(60_000));
+    await replaceJobWorker(f);
+  };
+  // A rolling SIGTERM restart (a deploy): one worker at a time, each replaced and beating before the next stops.
+  const rollWorkers = async () => {
+    for (const w of [...liveWorkers]) await replaceJobWorker(await stopJobWorker(w, "SIGTERM"));
+  };
+  /** Worker faults run one after the other, so a rolling restart does not start while a killed worker's replacement is still to come. */
+  let workerOps: Promise<void> = Promise.resolve();
+  const serialWorker = (f: () => Promise<void>) => () => (workerOps = workerOps.then(f, f));
+  const watchLost = async () => {
+    const open = lostJobs.filter((j) => j.claimedAt === null && j.dropped === null);
+    if (!open.length) return;
+    const t = Date.now();
+    const rows = new Map((await q.all(q.k.selectFrom("jobs").select(["id", "state", "held_by", "hold_epoch"]).where("id", "in", [...new Set(open.map((j) => j.id))]))).map((r) => [Number(r.id), r]));
+    for (const j of open) {
+      const r = rows.get(j.id);
+      if (r && Number(r.hold_epoch) > j.epoch) { j.lostAt ??= t; j.claimedAt = t; }
+      else if (r?.state === "running" && r.held_by === j.fault.holder) continue;
+      else if (r?.state === "queued" || r?.state === "running") j.lostAt ??= t;
+      else j.dropped = r?.state ?? "gone";
+    }
+  };
+  const watchTimer = cfg.jobWorkers ? setInterval(() => void watchLost().catch((e: Error) => note(`lease watch: ${e.message}`)), WATCH_MS) : null;
+  if (cfg.faults && cfg.jobWorkers) {
+    // Rolling runner restart every 10 scaled minutes; one leader SIGKILL; one job worker SIGKILL; one rolling job worker restart.
+    // Neither the dashboards nor the Task Runners are hit: every call and tool call must end done. All inside a window that leaves
+    // the work a fault interrupts time to finish: a pod start and the longest call, and a margin.
+    const window = Math.max(sc(10 * 60_000), span - (POD_START_MS + CALL_MS[1] + 20_000));
+    for (let ms = sc(10 * 60_000); ms <= window; ms += sc(10 * 60_000)) at(ms, () => restartRunner("SIGTERM"));
+    at(Math.round(window * 0.35), () => restartRunner("SIGKILL"));
+    at(Math.round(window * 0.55), serialWorker(killWorker));
+    at(Math.round(window * 0.8), serialWorker(rollWorkers));
+  } else if (cfg.faults) {
     // Rolling runner restart every 10 scaled minutes; one leader SIGKILL; one dashboard restart; one Task Runner SIGKILL. All
     // inside a window that leaves the work a fault interrupts time to finish: a pod start and the longest call, and a margin.
     const window = Math.max(sc(10 * 60_000), span - (POD_START_MS + CALL_MS[1] + 20_000));
@@ -459,6 +586,8 @@ async function main(): Promise<number> {
   }
   for (const t of timers) clearTimeout(t);
   clearInterval(sampleTimer); clearInterval(permTimer);
+  if (watchTimer) { clearInterval(watchTimer); await watchLost().catch(() => {}); }
+  const watchEnd = Date.now();
   if (a.profile) {
     // A runner writes its profile when it stops: SIGTERM, and wait for it (its stop timeout is 20 s).
     const rs = [...procs].filter(([n, { p }]) => n.startsWith("runner-") && p.exitCode === null).map(([, { p }]) => p);
@@ -476,6 +605,11 @@ async function main(): Promise<number> {
   const toolCalls = await raw<{ state: string; n: unknown }>(`SELECT state, count(*) AS n FROM workspace_calls WHERE tool IN ('shell', 'read', 'grep', 'edit') GROUP BY state ORDER BY 2 DESC`).catch(() => []);
   const toolFailed = await raw<{ error: string | null; n: unknown }>(`SELECT left(coalesce(result, ''), 110) AS error, count(*) AS n FROM workspace_calls WHERE tool IN ('shell', 'read', 'grep', 'edit') AND state <> 'done' GROUP BY 1 ORDER BY 2 DESC LIMIT 3`).catch(() => []);
   const runErrors = await raw<{ error: string | null; n: unknown }>("SELECT left(coalesce(error, ''), 110) AS error, count(*) AS n FROM task_runs WHERE end_kind = 'infra' GROUP BY 1 ORDER BY 2 DESC LIMIT 5");
+  // With job workers: task runs with a fault or an infra end, jobs that failed as a stopped runner or an infra error leaves them,
+  // and task runs another job took over (`job_ends`: a job that resumes keeps its run and does not count).
+  const runFaults = cfg.jobWorkers ? await raw<{ error: string | null; n: unknown }>("SELECT left(coalesce(fault, error, ''), 110) AS error, count(*) AS n FROM task_runs WHERE fault IS NOT NULL OR end_kind = 'infra' GROUP BY 1 ORDER BY 2 DESC") : [];
+  const failedJobs = cfg.jobWorkers ? (await raw<{ id: unknown; step: string; error: string | null }>("SELECT id, step, error FROM jobs WHERE state = 'failed'")).filter((r) => r.error === RUNNER_STOPPED || INFRA_ERROR.test(r.error ?? "")) : [];
+  const runsTakenOver = cfg.jobWorkers ? Number((await raw<{ n: unknown }>("SELECT count(*) AS n FROM task_runs WHERE job_ends > 0"))[0]?.n ?? 0) : 0;
   await db.close?.();
   ledgerServer.close();
   await cluster.close();
@@ -487,10 +621,15 @@ async function main(): Promise<number> {
   const workerStalls = (() => {
     try { return readdirSync(join(dir, "jobs")).filter((f) => /^worker-\d+\.log$/.test(f)).flatMap((f) => [...readFileSync(join(dir, "jobs", f), "utf8").matchAll(/event loop stalled (\d+) ms/g)].map((m) => Number(m[1]))); } catch { return []; }
   })();
-  // Which worker took each workspace, and how often the runner started another worker because every one lagged.
-  const hosted = (() => {
-    try { return readdirSync(join(dir, "jobs")).filter((f) => /^worker-\d+\.log$/.test(f)).map((f) => `${f.slice(0, -4)} ${(readFileSync(join(dir, "jobs", f), "utf8").match(/workspace host: serves workspace/g) ?? []).length}`); } catch { return []; }
-  })();
+  // Which worker took each workspace (the pool's workers log to the job logs, the job workers to logs/), and how often the runner
+  // started another worker because every one lagged.
+  const hostedOf = (text: string) => (text.match(/workspace host: serves workspace/g) ?? []).length;
+  const hosted = [
+    ...(() => {
+      try { return readdirSync(join(dir, "jobs")).filter((f) => /^worker-\d+\.log$/.test(f)).map((f) => `${f.slice(0, -4)} ${hostedOf(readFileSync(join(dir, "jobs", f), "utf8"))}`); } catch { return []; }
+    })(),
+    ...Object.entries(logText).filter(([n]) => n.startsWith("jobworker-")).map(([n, t]) => `${n} ${hostedOf(t)}`),
+  ];
   const lagSpawns = Object.values(logText).reduce((t, x) => t + (x.match(/every worker lags/g) ?? []).length, 0);
   const workerRestarts = Object.entries(logText).flatMap(([n, t]) => (t.match(/.*worker \d+ \(pid \d+\) restarts.*/g) ?? []).map((l) => `${n}: ${l.slice(0, 200)}`));
   const timeouts = Object.entries(logText).flatMap(([n, t]) => (t.match(/.*(lock timeout|canceling statement due to (lock|statement) timeout|timeout exceeded when trying to connect|Connection terminated due to connection timeout|too many clients).*/gi) ?? []).map((l) => `${n}: ${l.slice(0, 200)}`));
@@ -558,6 +697,16 @@ async function main(): Promise<number> {
   const n = (rows: { n: unknown }[]) => rows.map((r) => `${Object.entries(r).filter(([k, v]) => k !== "n" && v !== null).map(([, v]) => v).join("/") || "-"} ${Number(r.n)}`).join(", ");
   const fmt = (v: number | null) => (v === null ? "-" : v >= 1000 ? `${(v / 1000).toFixed(1)} s` : `${Math.round(v)} ms`);
   const pctOf = (part: number, all: number): string => (all > 0 ? `${((100 * part) / all).toFixed(2)}%` : "-");
+  // Each job a worker fault took the lease of and that neither parked nor ended: the time from its lease's loss (or from when
+  // another worker ran) to its next claim, or to the end of the run when nothing claimed it again.
+  const GAP_MAX_MS = JOB_HOLD_MS + WORKER_POLL_MS + WATCH_MS;
+  const gaps = lostJobs.filter((j) => j.dropped === null).map((j) => {
+    const from = Math.max(j.lostAt ?? j.fault.at, j.fault.othersFrom ?? 0);
+    return { id: j.id, target: j.fault.target, signal: j.fault.signal, claimed: j.claimedAt !== null, ms: Math.max(0, (j.claimedAt ?? watchEnd) - from) };
+  });
+  const longestGap = Math.max(0, ...gaps.map((g) => g.ms));
+  const notDoneCalls = calls.filter((r) => r.state !== "done");
+  const runFaultCount = runFaults.reduce((t, r) => t + Number(r.n), 0);
   const checks: [string, boolean, string][] = [
     ["no lock or connect timeout", timeouts.length === 0 && jobLogTimeouts === 0, `${timeouts.length} lines in process logs, ${jobLogTimeouts} job logs${timeouts[0] ? `; first: ${timeouts[0]}` : ""}`],
     ["writer wait p99 < 2 s", (pct(waitsMs, 99) ?? 0) < 2000 && (pct(markWaitP99, 99) ?? 0) < 2000, `sampled p99 ${fmt(pct(waitsMs, 99))}; runner's p99 of p99 ${fmt(pct(markWaitP99, 99))}`],
@@ -577,6 +726,15 @@ async function main(): Promise<number> {
       ["pool worker event-loop delay p99 <= 500 ms", workerLagMs <= 500, `worst ${fmt(workerLagMs)}; ${workerStalls.length} stalls over 1 s logged${workerStalls.length ? ` (longest ${fmt(Math.max(...workerStalls))})` : ""}`] as [string, boolean, string],
       ["no pool worker restarted", workerRestarts.length === 0, `${workerRestarts.length}${workerRestarts[0] ? `; first: ${workerRestarts[0]}` : ""}`] as [string, boolean, string],
     ] : []),
+    ...(cfg.jobWorkers ? [
+      ["every model call and workspace tool call done", notDoneCalls.length === 0 && ledger.answered === ledger.started && ledger.toolErrors === 0 && toolsDone === toolsAll,
+        `calls not done: ${n(notDoneCalls as never) || "none"}; harness started ${ledger.started}, answered ${ledger.answered}, ${ledger.toolErrors} of ${ledger.tools} tool calls failed; ${toolsAll - toolsDone} of ${toolsAll} tool call rows not done`],
+      ["no task run with a fault or an infra end", runFaultCount === 0, `${runFaultCount}${runFaults.length ? `: ${runFaults.slice(0, 3).map((r) => `${Number(r.n)}x ${r.error || "-"}`).join(" | ")}` : ""}`],
+      ["no job failed 'runner stopped' or with an infra error", failedJobs.length === 0, `${failedJobs.length}${failedJobs.length ? `: ${failedJobs.slice(0, 3).map((r) => `job ${Number(r.id)} (${r.step}) ${(r.error ?? "").slice(0, 90)}`).join(" | ")}` : ""}`],
+      [`every job whose lease a worker fault took claimed again within JOB_HOLD_MS + a worker poll (${fmt(GAP_MAX_MS)})`, gaps.every((g) => g.claimed && g.ms <= GAP_MAX_MS),
+        `${gaps.length} jobs over ${workerFaults.length} worker stops, longest ${fmt(longestGap)}; ${gaps.filter((g) => !g.claimed).length} not claimed again; ${lostJobs.length - gaps.length} parked or ended at their worker's stop`],
+      ["no task run taken over by another job (job_ends)", runsTakenOver === 0, `${runsTakenOver}`],
+    ] as [string, boolean, string][] : []),
     ["RSS per running task <= 30 MB", Math.max(0, ...rssPerTask) <= 30, `max ${Math.round(Math.max(0, ...rssPerTask))} MB over ${rssPerTask.length} marks`],
     ["every review asked", refused === 0, `${refused} of ${items.length} refused`],
     ["every task ended", (final.find((r) => r.state === "queued" || r.state === "running") === undefined), n(final as never)],
@@ -593,6 +751,7 @@ async function main(): Promise<number> {
   console.log(`  workspace tool calls ${n(toolCalls as never)}${toolFailed.length ? `; not done: ${toolFailed.map((r) => `${Number(r.n)}x ${r.error || "-"}`).join(" | ")}` : ""}; runner event-loop delay p99 ${fmt(pct(runnerLagP99, 50))} median, ${fmt(Math.max(0, ...runnerLagP99))} worst`);
   if (ledger.toolErrorKinds.size) console.log(`  tool calls the harness saw fail: ${[...ledger.toolErrorKinds].sort((x, y) => y[1] - x[1]).map(([k, v]) => `${v}x ${k}`).join(" | ")}`);
   if (cfg.toolHost === "pool") console.log(`  workspaces taken per worker: ${hosted.join(", ") || "none"}; workers started because every worker lagged: ${lagSpawns}`);
+  if (cfg.jobWorkers) console.log(`  job workers: ${cfg.jobWorkers} started, ${jobWorkerGen} in all; beating peak ${Math.max(0, ...samples.map((s) => s.jobWorkers))}; event-loop delay p99 worst ${fmt(Math.max(0, ...samples.map((s) => s.workerLag)))}; memory peak ${Math.max(0, ...samples.map((s) => s.workerRss))} MB; longest from lease loss to claim ${fmt(longestGap)} over ${gaps.length} jobs`);
   console.log(`  idle while work waits (scale marks): ${idleOf.filter((x) => x.peak > 0).map((x) => `${x.k} peak ${x.peak} waiting, longest ${fmt(x.longest)}${x.rules.length ? ` (${x.rules.join("; ")})` : ""}`).join(" | ") || "none"}; held idle peak: ${heldPeak.join(", ") || "none"}${lastIdle ? `; last reading: ${idleText(lastIdle)}` : ""}`);
   console.log(`  RSS per running task: p50 ${Math.round(pct(rssPerTask, 50) ?? 0)} MB, max ${Math.round(Math.max(0, ...rssPerTask))} MB; pods created ${cluster.counts().podCreates}, execs ${cluster.counts().execs}`);
   console.log(`  faults: ${faults.join("; ") || "none"}`);
@@ -600,7 +759,7 @@ async function main(): Promise<number> {
   for (const l of util) console.log(`    ${l}`);
   console.log("");
   for (const [name, ok, detail] of checks) console.log(`  ${ok ? "pass" : "FAIL"}  ${name}: ${detail}`);
-  writeFileSync(join(dir, "samples.json"), JSON.stringify({ cfg, samples, marks: markList, faults, checks }, null, 1));
+  writeFileSync(join(dir, "samples.json"), JSON.stringify({ cfg, samples, marks: markList, faults, workerFaults, leaseGaps: gaps, checks }, null, 1));
   note("stopping processes and Postgres");
   return checks.every(([, ok]) => ok) ? 0 : 1;
 }
