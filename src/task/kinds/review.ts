@@ -7,6 +7,7 @@
 import { isIssueReview, REVIEW_SCOPES, type FailedEnd, type Finding, type FindingClass, type KindModule, type Placement, type ReviewScope, type RunEnd, type SessionInput, type SessionReport, type StatementConflict, type Task, type TaskResult } from "../contract.ts";
 import type { Command } from "../../commands/contract.ts";
 import { parse } from "../../commands/parse.ts";
+import { COMMAND_TEXT_MAX } from "../../commands/parsed.ts";
 import { commandsOf } from "../../commands/request.ts";
 import { issueDecision } from "../../commands/apply.ts";
 import { RECOMMENDED } from "./report.ts";
@@ -129,12 +130,14 @@ export function conflictsOf(v: unknown, statements: readonly string[]): Statemen
 
 /**
  * The commands a report names, written as a maintainer would write them ("fix 3, then merge"); a list of such texts is read as
- * one. Null when the text is not plain commands, or is only a yes.
+ * one. Null when the text is not plain commands, or is only a yes. The text is read up to the parser's own limit, the one a
+ * maintainer's commands have, so an `implement:` or `plan:` with long instructions reaches the next task whole; shortening is
+ * only for where the recommendation is shown (closingLine).
  */
 export function commandsFrom(v: unknown, repo: string): Command[] | null {
   const s = Array.isArray(v) && v.every((x) => typeof x === "string") ? v.join(", ") : typeof v === "string" ? v : null;
   if (!s?.trim()) return null;
-  const p = parse(s.slice(0, 500), { repo, titles: true });
+  const p = parse(s.slice(0, COMMAND_TEXT_MAX), { repo, titles: true });
   if (p.kind === "ambiguous") return null;
   const c = commandsOf(p, { repo, parts: null });
   return c.length && !c.some((x) => x.word === "yes") ? c : null;

@@ -8,6 +8,9 @@ import type { ItemEvent, ItemKey, ItemRow } from "../src/item/contract.ts";
 import type { RunEnd, SessionInput, SessionReport, Task } from "../src/task/contract.ts";
 import { applyIntent } from "../src/item/reduce.ts";
 import { reviewKind } from "../src/task/kinds/review.ts";
+import { planPrompt } from "../src/task/kinds/plan.ts";
+import { implementPrompt } from "../src/task/kinds/implement.ts";
+import { withInstructions } from "../src/commands/apply.ts";
 import { DELTA_PATH } from "../src/task/review/prompts.ts";
 import type { Db } from "../src/db/index.ts";
 import { codeBody } from "../src/prompts/index.ts";
@@ -127,4 +130,32 @@ test("an issue review whose recommendation does not read fails the try instead o
   // A pull request's full review without a recommendation still replies (it closes on the merge line).
   const full = reviewKind.end({ ...task, scope: "full", trigger: {} }, report());
   assert.ok(full.end === "outcome" && full.outcome === "replied");
+});
+
+test("an issue review's implement instructions longer than the display limits reach the plan and implement prompts whole", () => {
+  const issueTask: Task = { ...task, scope: "issue", trigger: {}, headAtStart: null };
+  const steps = Array.from({ length: 30 }, (_, i) => `(${i + 1}) in src/store/lease${i + 1}.ts read the lease row and store its cut in the new column`);
+  const long = `${steps.join(", ")}. Last of all, name the lease table in the operations guide.`;
+  assert.ok(long.length > 2000);
+  const words = `Implement the lease store. ${"Each step keeps the row it reads. ".repeat(25)}`;
+  assert.ok(words.length > 600);
+  const report = JSON.parse(JSON.stringify({ outcome: "replied", summary: "The bug is real.", recommendation: { text: words, commands: `implement: ${long}` } })) as SessionReport;
+  const end = reviewKind.end(issueTask, report);
+  assert.ok(end.end === "outcome" && end.outcome === "replied");
+  const implement = end.result.recommendation?.commands.find((c) => c.word === "implement");
+  assert.equal(implement?.word === "implement" ? implement.instructions : undefined, long, "the instructions are not cut");
+
+  const parts = withInstructions([], long);
+  assert.equal(parts.filter((p) => p.state === "planned").length, 1);
+  const input = (kind: Task["kind"]): SessionInput => ({
+    task: { ...issueTask, id: 2, kind, scope: null }, item: { title: "Store the lease", body: "", comments: [] }, diff: null, ciLogs: [], instruction: "",
+    parts, ownerStatements: [], earlier: null, context: null,
+  });
+  for (const prompt of [planPrompt(input("plan")), implementPrompt(input("implement"))]) {
+    assert.ok(prompt.includes(long) && prompt.includes("name the lease table in the operations guide."), "the prompt holds the whole instructions");
+  }
+
+  const line = (end.result.reply ?? "").split("\n").find((l) => l.startsWith("Recommendation:")) ?? "";
+  assert.ok(line.endsWith("…"), "the posted review still shortens its recommendation");
+  assert.ok(!(end.result.reply ?? "").includes(words.trim()));
 });
