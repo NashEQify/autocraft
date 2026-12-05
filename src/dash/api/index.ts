@@ -304,6 +304,7 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     { method: "PUT", pattern: "/api/envs/:id", operator: true, handler: ok(build.putEnv) },
     { method: "POST", pattern: "/api/envs/:id/rotate-key", operator: true, handler: ok(build.postRotate) },
     get("/api/workspaces", workspaces.list),
+    get("/api/agent-builds", workspaces.agentBuilds),
     get("/api/workspaces/:id", workspaces.detail),
     get("/api/workspaces/:id/calls", workspaces.calls),
     get("/api/workspaces/:id/calls/:call", workspaces.output),

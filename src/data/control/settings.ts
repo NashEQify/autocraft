@@ -121,6 +121,13 @@ export const SETTINGS = {
    */
   workspaceBuildPods: reg("workspace_build_pods", "bool", true, { live: true, owner: "build", shown: false }, (r) => r !== "off"),
   /**
+   * Agent build pods (heavy commands of workspaces opened through the MCP Connector) that run at once over all users
+   * (src/build/agent-build-slots.ts); further ones wait in line. Not reserved: AutoCraft's own builds use the room agents leave.
+   */
+  agentBuildSlots: reg("agent_build_slots", "int", 8, { live: true, owner: "build" }, (r) => intIn(r, 1, 1000, 8)),
+  /** Agent build pods one login runs at once, at most agent_build_slots. */
+  agentBuildSlotsPerLogin: reg("agent_build_slots_per_login", "int", 8, { live: true, owner: "build" }, (r) => intIn(r, 1, 1000, 8)),
+  /**
    * Whether a build pod that cannot start on its workspace's node (Unschedulable for a minute, or the node cordoned or not ready)
    * runs a command that only reads the tree on another node, from a snapshot of the working tree over that node's warm cache
    * (src/build/workspace-move.ts). "off" keeps every such command waiting for the workspace's node. Read at each look.

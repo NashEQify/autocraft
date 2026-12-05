@@ -3,7 +3,7 @@ import { createContext, useCallback, useContext, useRef } from "react";
 import { topicsFor, type Topic } from "./topics";
 import { usePageProject, withProject } from "./scope";
 import type { AgentsResponse, HomeResponse, ItemEventsResponse, ItemGithubResponse, ItemResponse, ItemsQuery, ItemsResponse, QueueResponse, RequestBody, RequestReply, WithdrawReply, StatsResponse, V2Enabled, CostResponse, HeadlineResponse, RatesResponse, OverviewResponse } from "./v2";
-import type { WorkspaceCallOutput, WorkspaceCalls, WorkspaceDetail, WorkspacePage, TranscriptStoreInput, TranscriptStoreStatus, TranscriptView, RunTranscriptView, WebErrorReport } from "./types";
+import type { AgentBuildQueue, WorkspaceCallOutput, WorkspaceCalls, WorkspaceDetail, WorkspacePage, TranscriptStoreInput, TranscriptStoreStatus, TranscriptView, RunTranscriptView, WebErrorReport } from "./types";
 import type {
   DownloadsReport,
   DownloadsRange,
@@ -304,6 +304,8 @@ export interface Api {
     output(id: number, call: number): Promise<WorkspaceCallOutput>;
     /** Where the first image of a call is served. */
     imageUrl(id: number, call: number): string;
+    /** The agent build share: who has agent workspaces and builds, the slots in use and the line. Operators and maintainers only. */
+    agentBuilds(): Promise<AgentBuildQueue>;
   };
   /** Every registered model prompt, with the server's commit. */
   prompts(): Promise<PromptsReport>;
