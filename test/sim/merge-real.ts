@@ -199,9 +199,23 @@ export function trainMerge(state: SimState, gh: SimGithub, o: { pass?: TrainPass
         return ok();
       }
       case "merge-base": {
-        if (a[1] !== "--is-ancestor") return miss("git merge-base");
-        return reaches(state, a[3]!, a[2]!, r) ? ok() : { code: 1, stdout: "", stderr: "" };
+        if (a[1] === "--is-ancestor") return reaches(state, a[3]!, a[2]!, r) ? ok() : { code: 1, stdout: "", stderr: "" };
+        if (a.length !== 3) return miss("git merge-base");
+        // The nearest commit of the second's history that the first reaches (the stale-CI read, src/merge/train/risk.ts).
+        const mine = new Set<string>();
+        for (const todo = [a[1]!]; todo.length;) { const c = todo.pop()!; if (mine.has(c)) continue; mine.add(c); todo.push(...(state.graph.get(c)?.parents ?? [])); }
+        const seen = new Set<string>();
+        for (const todo = [a[2]!]; todo.length;) {
+          const c = todo.shift()!;
+          if (mine.has(c)) return ok(`${c}\n`);
+          if (seen.has(c)) continue;
+          seen.add(c);
+          todo.push(...(state.graph.get(c)?.parents ?? []));
+        }
+        return { code: 1, stdout: "", stderr: "" };
       }
+      // The simulated trees hold no files (a name-only diff lists none), so no path history either.
+      case "rev-list": return ok("");
       case "merge-tree": {
         const [x, y] = a.slice(-2) as [string, string];
         const cx = contentOf(x), cy = contentOf(y);

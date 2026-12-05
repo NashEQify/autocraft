@@ -27,6 +27,7 @@ import { handleOutside, isOutsidePush, rebuildFrom, stackOf, stranded, type Rebu
 import { loadParams } from "./params.ts";
 import { carFixLookup, resolutionEvents, resolutionLookup } from "./resolve.ts";
 import { advanceRepin, repinEnvFor, repinFailedText, repinHook, type RepinProgress } from "./repin.ts";
+import { aloneOf, forgetStale, staleRisk } from "./risk.ts";
 import { placesOf } from "./status.ts";
 import { sweep } from "./sweep.ts";
 import type { Car, CarCi, CarCiReading, CloseDecision, CloseWait, InFlight, NewCar, Params, PassCtx, Train, TrainDeps, Waiting } from "./types.ts";
@@ -61,7 +62,7 @@ const errorOf = (e: unknown): string => oneLine(String((e as Error)?.message ?? 
  * with the close rule's wait (`car-place`), so none waits without a named reason. `deps` replaces GitHub, git and the clock (the
  * simulator passes its own `ci` and `exec`).
  */
-export async function trainPass(db: Db, repo: string, queue: readonly Waiting[], o: PassOptions = {}, deps?: TrainDeps): Promise<TrainPassResult> {
+export async function trainPass(db: Db, repo: string, queued: readonly Waiting[], o: PassOptions = {}, deps?: TrainDeps): Promise<TrainPassResult> {
   const d = deps ?? await defaultTrainDeps();
   const log = o.log ?? console.log;
   const dryRun = !!o.dryRun;
@@ -82,12 +83,14 @@ export async function trainPass(db: Db, repo: string, queue: readonly Waiting[],
   const ci: CarCi = d.ci ?? githubCarCi(db, d, { log });
   const params = await loadParams(db, repo, now);
   const before = await loadTrain(db, repo);
+  const branch = await branchOf(db, repo);
+  const mainHead = await d.mainHead(repo, branch);
+  // The stale-CI risk (risk.ts) reads git once the default branch head is known: the close and every repack see the same reasons.
+  const queue = mainHead ? await staleRisk(git, repo, branch, mainHead, queued, log) : queued;
   const ctx: PassCtx = { db, repo, deps: d, ci, git, params, queue, now, emit, log, dryRun, gone };
 
   // A repo in dry run stays frozen: its cars are left as they are until dry run goes off, the cut-over included.
   let train = dryRun ? before : await cutOver(ctx, before);
-  const branch = await branchOf(db, repo);
-  const mainHead = await d.mainHead(repo, branch);
   if (!mainHead) {
     log(`merge ${repo}: the default branch head could not be read; the train waits for the next pass`);
     return { events, cars: [] };
@@ -465,8 +468,9 @@ async function buildAndStart(ctx: PassCtx, train: Train, layers: Waiting[][], ma
   const at = ctx.now.toISOString();
   const news: NewCar[] = built.map((c) => ({
     repo, base: c.base, tip: c.tip, below: top?.id ?? null, root: top ? top.root : base, state: "checking", ...(c.held ? { summary: c.held } : {}),
-    members: c.merged.map((m) => ({ number: m.number, head: m.head, resolved: m.resolved })), carFixes: fixesOf(c.merged),
+    members: c.merged.map((m) => ({ number: m.number, head: m.head, resolved: m.resolved })), carFixes: fixesOf(c.merged), alone: aloneOf(ctx.queue, c.merged),
   }));
+  for (const c of news) if (c.alone) ctx.log(`  ${repo}#${c.members[0]!.number}: rides alone: ${c.alone}`);
   const opened = await openBurst(ctx.db, news, at, `train:${repo}:${at}`);
   const live = [...stack, ...opened].map((c) => c.id);
   for (const c of opened) await ctx.git.keepCar(c.id, c.tip, live);
@@ -540,4 +544,5 @@ export function forgetTold(): void {
   placeTold.clear();
   dryTold.clear();
   singleTried.clear();
+  forgetStale();
 }

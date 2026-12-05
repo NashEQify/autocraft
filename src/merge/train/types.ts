@@ -61,7 +61,19 @@ export type Waiting = {
    * live review read lets a reviewer's own later instruction overrule their changes-requested review. Absent: none.
    */
   instructed?: Instructions;
+  /**
+   * Why the PR is risky (src/merge/train/risk.ts): it rides in a car of its own on top of the train (order.ts), so a failure of it
+   * holds back no other PR. Absent or empty: not risky. A red-main PR gets none: it rides alone at the bottom anyway.
+   */
+  alone?: AloneWhy[];
 };
+
+/**
+ * One reason a queued PR is risky. `failed-in-car`: its head failed in a car, and no green car run of a new head cleared it since;
+ * `ci-red`: its own CI is red at the head; `ci-stale`: the default branch changed files it touches after its CI's base; `fork`: a fork
+ * branch AutoCraft cannot update; `review`: the model review called it a large or risky change. `text`: one public-safe line.
+ */
+export type AloneWhy = { kind: "failed-in-car" | "ci-red" | "ci-stale" | "fork" | "review"; text: string };
 
 // ---- cars -----------------------------------------------------------------------
 
@@ -129,6 +141,8 @@ export type Car = {
   carFixes: number[];
   /** One public-safe line: why it waits, ended or failed. */
   summary: string | null;
+  /** Why it rides alone: its only member was risky when it was packed (risk.ts aloneText); null: not so. */
+  alone: string | null;
   createdAt: string;
   updatedAt: string;
 };
@@ -162,6 +176,8 @@ export type NewCar = {
   carFixes?: number[];
   buildState?: Car["buildState"];
   summary?: string | null;
+  /** Car.alone. */
+  alone?: string | null;
 };
 
 // ---- parameters and metrics -----------------------------------------------------
