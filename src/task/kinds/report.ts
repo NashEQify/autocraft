@@ -4,7 +4,7 @@
 import type { Command } from "../../commands/contract.ts";
 import { parse } from "../../commands/parse.ts";
 import { commandsOf } from "../../commands/request.ts";
-import type { CannotBlock, FailedEnd, FollowUp, OutcomeEnd, SessionReport, TaskResult } from "../contract.ts";
+import type { CannotBlock, DescriptionChange, DescriptionEdit, FailedEnd, FollowUp, OutcomeEnd, SessionReport, TaskResult } from "../contract.ts";
 
 const str = (v: unknown): v is string => typeof v === "string" && v.trim() !== "";
 const ints = (v: unknown): v is number[] => Array.isArray(v) && v.every((n) => Number.isInteger(n) && n > 0);
@@ -144,6 +144,45 @@ export function failedOf(r: SessionReport): FailedEnd {
   const c = r.cannot as CannotBlock | undefined;
   const cannot = c && c.rule === "protected-file" && str(c.detail) ? { rule: c.rule, detail: c.detail.trim() } : undefined;
   return { end: "outcome", outcome: "failed", why: r.summary.trim(), result: { summary: r.summary }, ...(cannot && { cannot }) };
+}
+
+/** Model text AutoCraft authors on GitHub: no mention pings anyone and no reference closes or links another item ("issue 12"). */
+export function plainText(s: string): string {
+  return s
+    .replace(/(?<![\w`])@(?=[A-Za-z0-9])/g, "")
+    .replace(/(?<![A-Za-z0-9])GH-(\d+)(?![A-Za-z0-9])/gi, "issue $1")
+    .replace(/(?<![A-Za-z0-9])(?:[\w.-]+\/[\w.-]+)?#(\d+)(?![A-Za-z0-9])/g, "issue $1");
+}
+
+/** A description change's limits: its title, the number of edits, and each edit's texts. */
+export const DESCRIPTION_LIMITS = { title: 256, edits: 10, text: 10_000 } as const;
+
+/**
+ * The report's change to the pull request's title or description (`description`), checked, for a fix whose trigger's parts are
+ * `parts`: the parts it names are among them; the title is trimmed and cut; each edit has the exact text it replaces (`old`, kept as
+ * written so it still matches the body) and its replacement, cut, at most DESCRIPTION_LIMITS.edits. The new title and texts are
+ * model text AutoCraft writes on GitHub, so they mention and link nobody (plainText). Undefined when no named part is the task's, or
+ * when it changes nothing.
+ */
+export function descriptionOf(r: SessionReport, parts: readonly number[] | undefined): DescriptionChange | undefined {
+  const d = r.description;
+  if (!d || typeof d !== "object" || Array.isArray(d)) return undefined;
+  const o = d as Record<string, unknown>;
+  const named = ints(o.parts) ? o.parts : Number.isInteger(o.parts) && (o.parts as number) > 0 ? [o.parts as number] : [];
+  const own = [...new Set(named.filter((n) => (parts ?? []).includes(n)))];
+  if (!own.length) return undefined;
+  const title = str(o.title) ? plainText(o.title).replace(/\s+/g, " ").trim().slice(0, DESCRIPTION_LIMITS.title) : "";
+  const edits: DescriptionEdit[] = [];
+  for (const e of Array.isArray(o.edits) ? o.edits as unknown[] : []) {
+    if (edits.length >= DESCRIPTION_LIMITS.edits) break;
+    if (!e || typeof e !== "object") continue;
+    const x = e as Record<string, unknown>;
+    if (!str(x.old) || typeof x.new !== "string") continue;
+    const old = x.old.slice(0, DESCRIPTION_LIMITS.text), now = plainText(x.new).slice(0, DESCRIPTION_LIMITS.text);
+    if (old !== now) edits.push({ old, new: now });
+  }
+  if (!title && !edits.length) return undefined;
+  return { parts: own.sort((a, b) => a - b), ...(title && { title }), edits };
 }
 
 /** The end of a pushing kind's report: `pushed`, `nothing-to-do`, a checked decision, or a failed try. */

@@ -77,6 +77,21 @@ export function investigationSection(v: ViewInvestigation): string {
   return [`<details><summary>${head}</summary>`, ...blocks, "</details>"].join("\n\n");
 }
 
+/**
+ * A description change a fix suggested for a part on a PR AutoCraft did not open (Part.suggested): the new title, and for each
+ * edit the wording it replaces on one line and the new wording quoted. Model text, so no mentions, HTML or item references.
+ */
+export function suggestedSection(n: number, s: NonNullable<Part["suggested"]>): string {
+  const lines = [`**${t("Suggested description change (part {n}):", { n })}**`];
+  if (s.title) lines.push(`${t("Title:")} ${prose(s.title)}`);
+  for (const e of s.edits) {
+    lines.push("", `${t("Replace:")} ${prose(e.old)}`, t("With:"));
+    const quoted = e.new.split(/\r?\n/).map((l) => prose(l));
+    lines.push(...(quoted.some(Boolean) ? quoted.map((l) => (l ? `> ${l}` : ">")) : [`> ${t("(nothing)")}`]));
+  }
+  return lines.join("\n");
+}
+
 // The comment names the car, not the minutes left: it is edited when the PR moves to another car, not as CI runs.
 function queueLine(q: NonNullable<View["queue"]>): string {
   if (q.car) return t("In car {index} of the merge train.", { index: q.car.index + (q.car.pr ? ` (#${q.car.pr.number})` : "") });
@@ -110,6 +125,7 @@ export function statusText(v: View, o: { slug: string | null; base: string | nul
   if (people) out.push(people);
   if (v.queue) out.push(queueLine(v.queue));
   if (v.parts.length) out.push([t("Parts:"), ...v.parts.map(partLine)].join("\n"));
+  for (const p of v.parts) if (p.suggested && p.state !== "dropped") out.push(suggestedSection(p.n, p.suggested));
   if (v.investigation) out.push(investigationSection(v.investigation));
   if (v.plan) out.push(planSection(v.plan));
   // A proposal of a message sent off GitHub quotes that message, which is not public.
