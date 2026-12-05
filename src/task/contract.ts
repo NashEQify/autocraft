@@ -315,6 +315,11 @@ export type TaskResult = {
   /** `ci-fix`: the session says the failure is not the PR's. */
   notThePrs?: boolean;
   /**
+   * `update` (nothing-to-do): the default branch at `base` does not merge cleanly into the head (conflicts in `files`), whatever
+   * GitHub's mergeability says. That moves the item on to `conflict` (Tries.unclean), so the end is no try without progress.
+   */
+  unclean?: { base: string; files: string[] };
+  /**
    * `update`, `conflict` (nothing-to-do), `ci-fix`: this try found that the PR's branch cannot take the default branch's merge from
    * AutoCraft, and recorded it as the head's landing refusal (src/data/landing): the PR goes on through a merge batch. That moves
    * the item on, so the end is no try without progress.

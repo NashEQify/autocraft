@@ -334,9 +334,15 @@ export function nextPr(f: PrFacts): Next {
   const resolved = resolutionHolds(f);
   const onto = f.merge.refused?.conflict;
   if (onto && !resolved) return ownSideConflict(f, onto.main);
-  if (f.merge.mergeable === "conflicting" && !resolved) {
+  // An update that found the default branch not merging cleanly (Tries.unclean) counts as a conflict: GitHub's mergeability lags
+  // behind the default branch, or is unknown.
+  const unclean = uncleanAtDefault(f);
+  if ((f.merge.mergeable === "conflicting" || unclean) && !resolved) {
     if (ownSide) return ownSideConflict(f, null);
-    if ((f.tries.update?.work ?? 0) > 0) return start(f, "conflict", null, {}, "The default branch does not merge cleanly");
+    // When GitHub calls the PR conflicting, any unclean update starts the fix, whatever default head it fetched (the poll may not
+    // have read it yet); the base check applies only when GitHub does not say conflicting.
+    const uncleanUpdate = f.merge.mergeable === "conflicting" ? !!f.tries.update?.unclean : unclean;
+    if ((f.tries.update?.work ?? 0) > 0 || uncleanUpdate) return start(f, "conflict", null, {}, "The default branch does not merge cleanly");
     return start(f, "update", null, {}, "The branch conflicts with the default branch");
   }
   const ci = f.ci;
@@ -557,7 +563,7 @@ function notOursAsk(f: PrFacts): Ask | null {
     text: `The CI fix found ${ends.length} times that ${what} at ${head} are not the PR's to fix. ${holds}, and the failed jobs ran again and failed. Try the CI fix again, or answer with instructions?`,
     recommendation: [],
     options: [{ label: "Try again", commands: [] }, { label: "Hold", commands: [{ word: "hold" }] }],
-    cause: { kind: "failed-twice", head: f.github.head, task: "ci-fix", taskId: last.taskId, ...(f.ci.failingChecks.length ? { trigger: f.ci.failingChecks.join(", ") } : {}) },
+    cause: { kind: "failed-twice", head: f.github.head, task: "ci-fix", taskId: last.taskId, ...(f.ci.failingChecks.length ? { trigger: [...f.ci.failingChecks].sort().join(", ") } : {}) },
   };
 }
 
@@ -1105,12 +1111,21 @@ function neededByAsk(f: PrFacts, needed: readonly ItemKey[]): Ask {
   };
 }
 
+/**
+ * Tries.unclean while the default branch is still at the head the update could not merge (or the mirror has not read it): once it
+ * moved, GitHub's mergeability and the update rules decide again.
+ */
+function uncleanAtDefault(f: PrFacts): boolean {
+  const u = f.tries.update?.unclean;
+  return !!u && (f.github.defaultHead === null || f.github.defaultHead === u.base);
+}
+
 /** Whether what starts a task of this kind still holds: a failed-twice question is gone once it does not. */
 function triggerHolds(f: Facts, kind: TaskKind): boolean {
   if (f.kind === "issue") return kind === "implement" ? f.implementationPr === null : true;
   switch (kind) {
     case "ci-fix": return f.ci.state === "red" || f.merge.ejected !== null || !!f.merge.carFix;
-    case "conflict": return f.merge.mergeable === "conflicting" || !!f.merge.refused?.conflict;
+    case "conflict": return f.merge.mergeable === "conflicting" || !!f.merge.refused?.conflict || (f.kind === "pr" && uncleanAtDefault(f));
     case "update": return f.merge.mergeable === "conflicting";
     case "fix": return f.row.parts.some((p) => p.state === "planned");
     default: return true;

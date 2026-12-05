@@ -15,7 +15,7 @@ import { carFixesByIds, pruneCarFixes, resolutionBranches } from "../data/landin
 import { droppedPushes, headAccepted, loadFacts, prefetchReads, prefetchSensitive, readPins, reviewStartsUnder } from "./facts.ts";
 import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, next } from "./next.ts";
 import { answersQuestion, applyCommands, holdsOf, linkedOf, recommendedImplement, reviewedOf, withInstructions } from "../commands/apply.ts";
-import { answer, ask, goneWhy, withdraw } from "./questions.ts";
+import { answer, ask, goneWhy, sameQuestion, withdraw } from "./questions.ts";
 import { resetTries, retryRule } from "../task/retry.ts";
 import { enqueue } from "../effects/outbox.ts";
 import { assignmentEffect } from "../effects/assignment.ts";
@@ -1430,7 +1430,15 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
         break;
       }
       case "ask": {
-        if (facts.question && facts.question.state === "open") await d.withdraw(db, facts.question, n.why, at);
+        const open = facts.question && facts.question.state === "open" ? facts.question : null;
+        // next() asks the open question again only when causeHolds read its cause as gone: the open one stays, so a disagreement
+        // between the two cannot withdraw and re-ask it on every pass.
+        if (open && sameQuestion(open, n.ask)) {
+          notes.push(`question ${open.id} stays open: asked again unchanged`);
+          queued = null;
+          break;
+        }
+        if (open) await d.withdraw(db, open, n.why, at);
         asked = await d.ask(db, item, n.ask, at);
         queued = null;
         break;

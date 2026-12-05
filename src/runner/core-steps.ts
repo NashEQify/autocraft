@@ -250,9 +250,10 @@ async function claimable(db: Db, now: string, only?: number): Promise<{ task: Ta
  * which the reducer claimed in its own transaction, is run here too. A claimed run this process does not execute is lost
  * (the job that ran it ended): it ends as infra on the runner layer, and the retry rule backs it off.
  *
- * With `o.taskId` (a task job) only that task: claimed when it may be; its harness run run, also in a woken or resumed job
- * (an update run that parked at the gate goes on from its start); or its open run ended as lost when a job before this one left
- * it (a runner-claimed run that is not to go on).
+ * With `o.taskId` (a task job) only that task: claimed when it may be; its harness run run; or its open run ended as lost
+ * when a job before this one left it. A harness run goes on in any job, a resumed one too (a park on the gate's build task, or a
+ * restart): it makes its merge again from the task's starting head, its gate finds the build task it waited for
+ * (src/task/build-check.ts gateTaskOnce), and the push's head lease refuses a second push of a branch an earlier execution moved.
  * A task's jobs never overlap (src/runner/core-schedule.ts), so the Task Runner run a job finds open was begun by a job whose
  * process is gone: this job itself before the runner restarted, or an earlier job of the task that ended. It goes on from its
  * last model call (src/task/session.ts cutOff) instead of being lost: always in a resumed job, and in any other job when that
