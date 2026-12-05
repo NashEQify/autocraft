@@ -42,7 +42,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.16.1";
+export const HELPER_VERSION = "1.16.2";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -156,7 +156,7 @@ const capacity = { slots: 1, busy: 0, interactive: false };
  * @property {boolean} [transcriptAfter]  the server stores the full session: send it to ROUTES.transcript once the submit is accepted
  * @property {boolean} [liveEvents]  the server shows the session while it runs: send its events to ROUTES.live in batches (liveSender)
  * @property {{ parentCallId: number }} [resume]
- * @property {true} [steer]  the lease can be steered: the prompt goes in as the first stream-json user message, each steer message as a further one, stdin closes at the result
+ * @property {true} [steer]  the lease can be steered: the prompt goes in as the first stream-json user message, each steer message as a further one, stdin closes at the end of the main session's turn or at the result
  * @property {{ claude?: { args: string[], agents?: string } }} hints
  */
 /**
@@ -258,7 +258,10 @@ const HEARTBEAT_MS = scaled(HEARTBEAT_S * 1000), PREPARE_MAX_MS = scaled(PREPARE
  * and a harness that got no steer message is stopped STEER_EXIT_GRACE_MS later if it has not exited), whether an output line is the one that shows the harness
  * started (a start that fails its MCP servers is killed after it, so steer messages wait for it), and whether an output line ends the
  * main session's turn (stdin closes there once no tool call is open, for a harness that writes its result only after stdin ends).
- * @typedef {{ message: (text: string) => string, ends: (line: string) => boolean, started: (line: string) => boolean, turnEnded: (line: string) => boolean }} SteerInput
+ * A harness may also stream its events without a stop reason: `turnQuiet` is the main session's text with no tool call in it, which
+ * may be the end of its turn (stdin closes once STEER_TURN_QUIET_MS pass with no tool call open and no `turnBusy` line, a line that
+ * shows the session still at work).
+ * @typedef {{ message: (text: string) => string, ends: (line: string) => boolean, started: (line: string) => boolean, turnEnded: (line: string) => boolean, turnQuiet: (line: string) => boolean, turnBusy: (line: string) => boolean }} SteerInput
  */
 
 /** @typedef {{ opened: { id: string, limitMs: number }[], closed: string[], text: string | null }} Activity  `limitMs`: the tool call's own limit (toolLimitMs) */
@@ -640,6 +643,13 @@ export const TOOL_GRACE_MS = 5 * 60_000;
  * is stopped: a harness that has answered but does not exit is stopped without a limit, so its parsed result is submitted.
  */
 export const STEER_EXIT_GRACE_MS = scaled(5000);
+/**
+ * How long a steering run's main session may stay silent after a text with no tool call (SteerInput.turnQuiet), no tool call open,
+ * before its turn counts as ended and stdin closes: claude streams its events with no stop reason and writes its result only
+ * once stdin ends. Long enough for the tool call that may follow a text in the same message to come first (a stdin closed in the
+ * middle of a turn costs only the steer messages after it), short beside the progress limit.
+ */
+export const STEER_TURN_QUIET_MS = scaled(30_000);
 
 /**
  * How long a run has shown no progress at `now`: since its last output line, or since the latest point an open tool call
@@ -939,6 +949,21 @@ export const claudeSteer = {
   turnEnded: (line) => {
     if (!line.startsWith("{") || !line.includes('"end_turn"')) return false;
     try { const e = JSON.parse(line); return e?.type === "assistant" && typeof e.parent_tool_use_id !== "string" && e.message?.stop_reason === "end_turn"; } catch { return false; }
+  },
+  // The main session's text with no tool call and no stop reason, as claude streams it with stdin open: maybe the end of its turn.
+  turnQuiet: (line) => {
+    if (!line.startsWith("{") || !line.includes('"assistant"')) return false;
+    try {
+      const e = JSON.parse(line);
+      if (e?.type !== "assistant" || typeof e.parent_tool_use_id === "string" || (e.message?.stop_reason ?? null) !== null) return false;
+      const content = Array.isArray(e.message?.content) ? e.message.content : [];
+      return content.some((/** @type {any} */ c) => c?.type === "text" && typeof c.text === "string" && c.text.trim() !== "") && !content.some((/** @type {any} */ c) => c?.type === "tool_use");
+    } catch { return false; }
+  },
+  // Any assistant or user event, of the main session or a subagent: the session is still at work.
+  turnBusy: (line) => {
+    if (!line.startsWith("{")) return false;
+    try { const t = JSON.parse(line)?.type; return t === "assistant" || t === "user"; } catch { return false; }
   },
 };
 
@@ -3891,8 +3916,10 @@ function liveSender(lease) {
  * `mcpDown`) sets `unexpected` and stops the run.
  * A steerable bundle (`steer`, with an adapter that takes input while it runs) gets its prompt as the first user message and keeps
  * stdin open: each steer message of the heartbeats is written as a further user message, recorded in the transcript as a user line
- * with its sender, and acknowledged; stdin closes at the end of the main session's turn (no tool call open) or at the first result
- * line, whichever comes first, and messages after it are never acknowledged. A harness still running STEER_EXIT_GRACE_MS after its
+ * with its sender, and acknowledged; stdin closes at the end of the main session's turn (no tool call open), after a quiet end of it
+ * (its text with no tool call, then STEER_TURN_QUIET_MS with no tool call open and no further assistant or user line, of the main
+ * session or a subagent: system notices and other lines do not count as work) or at the
+ * first result line, whichever comes first, and messages after it are never acknowledged. A harness still running STEER_EXIT_GRACE_MS after its
  * result line is stopped without a limit, so its result goes on as an answer. Not so once a steer message was written: the harness
  * may answer it in a further turn after that result, so the progress limit stays on; it counts as one while a later turn runs, and
  * after a result with no later turn it stops the harness without a limit. With MCP servers the messages wait for the init line, so a start killed for a missing server takes none with it; a message the harness's stdin did not take is neither recorded nor acknowledged.
@@ -3944,7 +3971,14 @@ export function harness(c, b, beat, signal, adapter, root, live = null, capMs = 
     // A steer message is written once the harness started (its init line), when a start that fails its MCP servers is killed and
     // run again: a message written to that start would be acknowledged and then lost.
     let attach = () => {};
+    // The main session's quiet text (SteerInput.turnQuiet) with stdin open: stdin closes if STEER_TURN_QUIET_MS pass with no tool
+    // call open and no line that shows the session at work (turnBusy), for a harness that neither gives a stop reason nor writes
+    // its result before stdin ends.
+    /** @type {NodeJS.Timeout | undefined} */
+    let quiet;
+    const unquiet = () => { clearTimeout(quiet); quiet = undefined; };
     const closeInput = () => {
+      unquiet();
       detach();
       if (!inputOpen) return;
       inputOpen = false;
@@ -3991,9 +4025,15 @@ export function harness(c, b, beat, signal, adapter, root, live = null, capMs = 
           if (act.text) lastText = act.text.slice(-LAST_TEXT_CAP);
         }
         if (resultSeen && (act?.opened.length || act?.closed.length || act?.text || adapter.steer?.started(l))) laterTurn = true;
+        if (quiet && adapter.steer?.turnBusy(l)) unquiet();
         // After the activity of the same line, so a tool call it opens keeps stdin open.
         if (steering && adapter.steer?.ends(l)) resultIn();
         else if (steering && inputOpen && open.size === 0 && adapter.steer?.turnEnded(l)) closeInput();
+        else if (steering && inputOpen && open.size === 0 && adapter.steer?.turnQuiet(l)) {
+          unquiet();
+          quiet = setTimeout(() => { quiet = undefined; if (!settled && open.size === 0) closeInput(); }, STEER_TURN_QUIET_MS);
+          quiet.unref();
+        }
         const x = adapter.progress(root ? l.split(root).join("") : l);
         if (x) beat?.progress(x);
         if (unexpected) continue;
@@ -4015,6 +4055,8 @@ export function harness(c, b, beat, signal, adapter, root, live = null, capMs = 
       const give = (m) => {
         if (broken || !inputOpen || settled || p.pid === undefined || p.exitCode !== null || p.stdin.destroyed || !p.stdin.writable) return false;
         steered = true;
+        // A written message starts new work: the quiet timer of the turn before it must not close stdin on it.
+        unquiet();
         // Recorded and acknowledged only once the write went through, so the sender is never told of a message the agent did not get.
         p.stdin.write(input.message(m.text), (err) => {
           if (err) { broken = true; return; }
