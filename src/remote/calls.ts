@@ -1164,7 +1164,7 @@ const pollerOf = (db: Db): CallPoller => {
 /**
  * Waits for the call's result. The process's poller reads every waiting call together every allocation.pollMs (CallPoller)
  * and ends a lost lease. A queued call is withdrawn when the job is cancelled or the pipeline is switched off (the halt is
- * thrown), after `maxWaitMs` in the queue (WaitLimitError), and, for a follow-up, after STICKY_MS while its session's helper
+ * thrown), after `maxWaitMs` in the queue (WaitLimitError; a GivenBackError when its bound runner stayed full), and, for a follow-up, after STICKY_MS while its session's helper
  * runs no live lease and reported no status lately, else after STICKY_CAP_MS unless `stickyCap` is false; such a follow-up, and
  * one a claim withdrew because its helper no longer holds the session (SESSION_FALLBACK_PREFIX), comes back `unclaimed` with
  * why. A call the dashboard withdrew because no Task Runner could take it
@@ -1191,9 +1191,13 @@ type AwaitOptions = {
   onProgress?: (line: string) => void; maxWaitMs?: number; log?: (line: string) => void; workspace?: (db: Db, workspaceId: number) => ToolSession;
   /**
    * Asked on each poll while the call is queued, with the call's time in the queue so far: a reason withdraws it, tells
-   * `gaveBack` the withdrawn call's id, and throws a GivenBackError (its bound runner can no longer take it).
+   * `gaveBack` the withdrawn call's id, and throws a GivenBackError (its bound runner can no longer take it). At `maxWaitMs`, a
+   * call whose bound runner was full at the check's last look (`full`) is given back the same way, without `gaveBack` (a full
+   * runner is not at fault); otherwise the WaitLimitError names `login`'s last `state`.
    */
-  giveBack?: ((nowMs: number, queuedMs?: number) => Promise<string | null>) & { gaveBack?: (callId: number, nowMs: number) => Promise<void> };
+  giveBack?: ((nowMs: number, queuedMs?: number) => Promise<string | null>) & {
+    gaveBack?: (callId: number, nowMs: number) => Promise<void>; full?: () => boolean; state?: () => string | null; login?: string;
+  };
   /**
    * False: a follow-up waits for its session's connected helper as long as `maxWaitMs` and `giveBack` let any call, with no
    * STICKY_CAP_MS (an item session's turn, whose fallback is bound to the same runner and would wait as long). Default true.
@@ -1293,7 +1297,17 @@ async function pollCall(db: Db, id: number, opts: AwaitOptions, ws: WorkspaceSer
           continue;
         }
         if (opts.maxWaitMs !== undefined && inQueue >= opts.maxWaitMs) {
-          if (await withdrawCall(db, id, "no helper took the call in time", ["queued"])) throw new WaitLimitError(CALL_WAIT_LIMIT);
+          const check = opts.giveBack;
+          // A bound runner that stayed full is not at fault: the call goes back, counted toward no cool-off, so the task is bound
+          // again to a runner with room.
+          if (check?.full?.()) {
+            const back = `${check.login ?? "the bound user"}'s Task Runner stayed full for ${Math.round(inQueue / 60_000)} min`;
+            if (await withdrawCall(db, id, `given back: ${back}`, ["queued"])) throw new GivenBackError(back);
+            continue;
+          }
+          const state = check?.state?.() ?? null;
+          const limit = check?.login && state !== null ? `${CALL_WAIT_LIMIT} (${check.login}'s runner: ${state})` : CALL_WAIT_LIMIT;
+          if (await withdrawCall(db, id, "no helper took the call in time", ["queued"])) throw new WaitLimitError(limit);
           continue;
         }
         if (opts.park) {
