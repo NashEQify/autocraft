@@ -594,7 +594,9 @@ export const FIRST_CALL_WAIT_MS = 3 * 60_000;
 export async function liveRunLanes(db: Db, nowMs: number): Promise<{ login: string; kind: TaskKind; pushes: boolean; requestedBy: { login: string } | null; calling: boolean }[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id")
-    .select(["r.runner_login as login", "t.kind as kind", "t.pushes as pushes", "t.requested_by as requested_by", "r.call_id as call_id", "r.workspace_id as workspace_id", "r.claimed_at as claimed_at", "r.pass_record as pass_record"])
+    .select((eb) => ["r.runner_login as login", "t.kind as kind", "t.pushes as pushes", "t.requested_by as requested_by", "r.call_id as call_id", "r.workspace_id as workspace_id", "r.claimed_at as claimed_at",
+      // The record holds the whole saved plan; only a run with no main call reads it, so no other run's is fetched.
+      eb.case().when("r.call_id", "is", null).then(eb.ref("r.pass_record")).else(null).end().as("pass_record")])
     .where("r.ended_at", "is", null).where("r.runner_login", "is not", null));
   // Each run's pass calls (task_runs.pass_record), with the login each was placed on; only runs with no main call read them.
   const passCalls = rows.map((r) => {
