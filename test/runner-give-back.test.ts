@@ -203,6 +203,15 @@ both("a turn whose bound runner stays full until its queue limit is given back a
     assert.ok(w.message.startsWith(CALL_WAIT_LIMIT));
     assert.match(w.message, /u1's runner: ok/);
     assert.equal(ok.full(), false);
+
+    // A person's own-lane call uses no slots: at full slots it is never judged full, so it ends at the wait limit, not given back.
+    await fresh();
+    const ownCall = await turn("u0");
+    const own = giveBackCheck(db, "u0", "org/b", "top", "own", HOLD);
+    const o = await awaitCall(db, ownCall, { log: () => {}, maxWaitMs: LIMIT, giveBack: own }).then(() => null, (x: unknown) => x);
+    assert.ok(o instanceof WaitLimitError, `the wait limit, not ${String(o)}`);
+    assert.match(o.message, /u0's runner: ok/);
+    assert.equal(own.full(), false);
   } finally {
     allocation.pollMs = poll;
   }

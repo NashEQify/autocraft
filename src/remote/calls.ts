@@ -1192,11 +1192,11 @@ type AwaitOptions = {
   /**
    * Asked on each poll while the call is queued, with the call's time in the queue so far: a reason withdraws it, tells
    * `gaveBack` the withdrawn call's id, and throws a GivenBackError (its bound runner can no longer take it). At `maxWaitMs`, a
-   * call whose bound runner was full at the check's last look (`full`) is given back the same way, without `gaveBack` (a full
+   * call whose bound runner was full at every look of the check, the last one taken then (`look`, `full`), is given back the same way, without `gaveBack` (a full
    * runner is not at fault); otherwise the WaitLimitError names `login`'s last `state`.
    */
   giveBack?: ((nowMs: number, queuedMs?: number) => Promise<string | null>) & {
-    gaveBack?: (callId: number, nowMs: number) => Promise<void>; full?: () => boolean; state?: () => string | null; login?: string;
+    gaveBack?: (callId: number, nowMs: number) => Promise<void>; look?: (nowMs: number) => Promise<void>; full?: () => boolean; state?: () => string | null; login?: string;
   };
   /**
    * False: a follow-up waits for its session's connected helper as long as `maxWaitMs` and `giveBack` let any call, with no
@@ -1287,6 +1287,8 @@ async function pollCall(db: Db, id: number, opts: AwaitOptions, ws: WorkspaceSer
         }
         // Only time in the queue counts; a helper running the call is not waiting.
         const inQueue = queued.queuedMs + (queued.queuedSince === null ? 0 : nowMs - queued.queuedSince);
+        // At the limit the check looks once more, so the call is read by its runner's state now, not up to 15 s ago.
+        if (opts.maxWaitMs !== undefined && inQueue >= opts.maxWaitMs) await opts.giveBack?.look?.(nowMs);
         const back = opts.giveBack ? await opts.giveBack(nowMs, inQueue) : null;
         if (back !== null) {
           if (await withdrawCall(db, id, `given back: ${back}`, ["queued"])) {
