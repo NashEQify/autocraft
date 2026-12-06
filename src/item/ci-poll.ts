@@ -11,12 +11,11 @@ import { perAlias, type Answer, type Field } from "../github/aliased.ts";
 import { ownerOf } from "../owners.ts";
 import { emit } from "./events.ts";
 import { loadUnknownMarks, noteUnknown, requestUnknown, restMergeable, type RestRead } from "../merge/mergeable.ts";
-import type { ItemEvent } from "./contract.ts";
+import { CI_READ_PER_REPO, type ItemEvent } from "./contract.ts";
 
 /** Least time between two reads of a PR's checks that only poll (CORE_TIMERS "CI read" in src/stages/registry.ts). */
 export const CI_READ_MS = 60_000;
-/** PRs read per repo in one pass: two checks queries. */
-export const CI_READ_PER_REPO = 2 * CHECKS_PER_QUERY;
+export { CI_READ_PER_REPO };
 
 /** GitHub's statusCheckRollup state as the stored overall it should read. */
 function overallOfRollup(state: string | null): Overall {
@@ -64,16 +63,28 @@ export function ciReadIsDue(r: CiReadRow, nowMs: number): boolean {
 }
 
 /**
- * Where a PR comes in a repo's read: the items AutoCraft works on first (in the merge queue or a car, then approved, then
- * started), so the per-repo cap never leaves their heads unread behind the repo's other open PRs.
+ * Where a PR comes in a repo's read within its group: the items AutoCraft works on first (in the merge queue or a car, then
+ * approved, then started), so the per-repo cap never leaves their heads unread behind the repo's other open PRs.
  */
 function readRank(r: CiReadRow): number {
   return r.queued ? 0 : r.approved ? 1 : r.started ? 2 : 3;
 }
 
+/** Whether a PR has no reading at its head (none stored, or one for an older head): its wait for the read is the longest. */
+const unreadHead = (r: CiReadRow): boolean => r.fetchedAt === null || r.checksHead !== r.head;
+
 /**
- * The PRs due for a read, by repo: at most CI_READ_PER_REPO per repo, the items AutoCraft works on first (readRank), then the
- * longest unread.
+ * A repo's due PRs in the order the cap cuts them: heads with no reading first, then the re-reads, each group with the items
+ * AutoCraft works on first (readRank), then the longest unread, then by number. A head never read goes before every re-read, so
+ * re-reads of the items that wait on CI (due again each period) cannot keep it out of the cap.
+ */
+export function readOrder(rows: readonly CiReadRow[]): CiReadRow[] {
+  const when = (r: CiReadRow): number => (unreadHead(r) ? -Infinity : Date.parse(r.fetchedAt!));
+  return [...rows].sort((a, b) => Number(unreadHead(b)) - Number(unreadHead(a)) || readRank(a) - readRank(b) || when(a) - when(b) || a.number - b.number);
+}
+
+/**
+ * The PRs due for a read, by repo: at most CI_READ_PER_REPO per repo, in readOrder.
  */
 export async function ciReadDue(db: Db, now: string): Promise<Map<string, CiReadRow[]>> {
   const nowMs = Date.parse(now);
@@ -84,8 +95,7 @@ export async function ciReadDue(db: Db, now: string): Promise<Map<string, CiRead
     list.push(r);
     byRepo.set(r.repo, list);
   }
-  const when = (r: CiReadRow): number => (r.fetchedAt === null || r.checksHead !== r.head ? -Infinity : Date.parse(r.fetchedAt));
-  for (const [repo, list] of byRepo) byRepo.set(repo, list.sort((a, b) => readRank(a) - readRank(b) || when(a) - when(b) || a.number - b.number).slice(0, CI_READ_PER_REPO));
+  for (const [repo, list] of byRepo) byRepo.set(repo, readOrder(list).slice(0, CI_READ_PER_REPO));
   return byRepo;
 }
 

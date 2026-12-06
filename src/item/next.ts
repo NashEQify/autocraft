@@ -454,6 +454,8 @@ function settledLate(f: PrFacts): { facts: PrFacts; why: string } | null {
   const kept = out ? { facts: f, why: out } : null;
   if (!h || f.ci.running > 0 || Date.parse(f.now) < Date.parse(h.since) + h.boundMs) return kept;
   if (!f.ci.forkRunsAwaiting && f.ci.state !== "pending") return kept;
+  // No reading at the head: there are no stored checks to go on with, so the item waits for the read (ownCi).
+  if (h.state === "unread") return kept;
   // Fork runs waiting with no approval sent for them yet: ownCi sends it first.
   if (f.ci.forkRunsAwaiting && !f.ci.forkRunsApprovalSent) return kept;
   const hours = Math.round(h.boundMs / 360_000) / 10;

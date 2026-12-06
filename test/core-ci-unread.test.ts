@@ -34,6 +34,15 @@ function pr(now: string, summary: ReturnType<typeof ciSummary>, restart: CiFacts
 
 const summaryOf = (stored: Parameters<typeof ciSummary>[0]["stored"]) => ciSummary({ head: HEAD, stored, optional: [], noCi: false, approvedRunsPending: false });
 
+test("past the settle bound, fork runs awaiting approval with no reading at the head do not settle the item on stored checks it does not have", () => {
+  const f = pr(at(300), summaryOf(null));
+  const settled = { ...f, ci: { ...f.ci, forkRunsAwaiting: true, forkRunsApprovalSent: true as const, held: { state: "unread" as const, since: at(0), boundMs: 2 * 3_600_000 } } };
+  const n = next(settled);
+  assert.ok(!n.why.includes("goes on with the stored checks"), `an unread head has no stored checks: ${n.why}`);
+  assert.notEqual(n.type, "merge", `an unread head is not merged on: ${n.why}`);
+  assert.notEqual(n.type, "ask", `nobody is asked: ${n.why}`);
+});
+
 test("an approved PR whose head's checks were never read waits on the mirror, asks nobody, and moves on once they read green", () => {
   const restarted = { sent: 1, last: { state: "done" as const, at: at(1), runs: 3, rerun: 0, error: null } };
   // No pr_checks row at all, and a row read at an older head: both leave the head unread.
