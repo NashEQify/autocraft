@@ -256,6 +256,8 @@ export type ReviewPasses = {
   checked?: number;
   /** Under a variant with the minor floor (VariantConfig.floor): the passes' candidates marked style only and dropped before the merge. */
   floored?: number;
+  /** The candidates the floor dropped, with their place, so a real defect marked minor can be found: shown to staff, never posted. */
+  flooredCandidates?: { title: string; file?: string; line?: number }[];
 };
 
 export const PLAN_SIZES = ["S", "M", "L", "XL"] as const;

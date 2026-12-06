@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { insertTask } from "../src/data/task/index.ts";
 import type { KindModule, PassContext, ReviewPasses, SessionInput, SessionReport, Task } from "../src/task/contract.ts";
 import type { TurnAs } from "../src/task/session.ts";
-import { candidatesOf, reviewPasses } from "../src/task/review/variant.ts";
+import { candidatesOf, candidatesSection, reviewPasses } from "../src/task/review/variant.ts";
 import { testDatabase } from "./test-db.ts";
 
 const HEAD = "1".repeat(40);
@@ -21,6 +21,7 @@ const base: KindModule = {
 
 const REAL = "Row index read past the end";
 const STYLE = "Variable name says rows but holds columns";
+const CLASSED = "Hardcoded signing key in source";
 
 function context(task: Task, diff: string) {
   const input: SessionInput = { task, item: { title: "Change", body: "", comments: [] }, diff, ciLogs: [], instruction: "", parts: [], ownerStatements: [], earlier: null, context: null };
@@ -39,6 +40,8 @@ function context(task: Task, diff: string) {
       const candidates = [
         { title: STYLE, detail: "naming", file: "src/b.rs", line: 40, minor: true },
         ...(n === 0 ? [{ title: REAL, detail: "the loop reads rows[len]", file: "src/a.rs", line: 10 }] : []),
+        // A minor mark on a candidate the pass also classed as blocking does not drop it.
+        ...(n === 0 ? [{ title: CLASSED, detail: "key in source", file: "src/c.rs", line: 5, class: "security", minor: true }] : []),
         ...(n === 1 ? [{ title: "Off by one: row index read past the end", detail: "rows[len]", file: "src/a.rs", line: 11 }] : []),
       ];
       return { callId: String(100 + n), report: { outcome: "replied", summary: "pass", candidates } as unknown as SessionReport, cost: 0.01, model: as.model, ms: 5 };
@@ -63,11 +66,14 @@ test("under the auto plan minor candidates are dropped before the merge and the 
     assert.ok(prompts.length > 1 && prompts.every((p) => p.includes('"minor": true')), "every pass is told to mark style-only points minor");
     assert.ok(!plan.prompt.includes(STYLE), "the style-only candidate never reaches the integrator");
     assert.ok(plan.prompt.includes("read past the end"), "the real defect does");
+    assert.ok(plan.prompt.includes(CLASSED), "a minor candidate that also has a class is kept");
     assert.ok(plan.prompt.includes("Do not review beyond the candidates"), "the integrator has no review of its own");
     assert.equal(plan.as?.model, "opus");
     const end = plan.finish!({ end: "outcome", outcome: "replied", result: { summary: "s" } } as never);
     const record = (end as { result: { passes: ReviewPasses } }).result.passes;
     assert.equal(record.floored, prompts.length, "each pass's minor candidate is counted as floored");
+    assert.ok(record.flooredCandidates?.every((x) => x.title === STYLE && x.file === "src/b.rs"), "what the floor dropped is kept by title and place");
+    assert.equal(record.flooredCandidates?.length, record.floored);
     assert.ok(record.checked! >= 1 && record.checked === record.candidates - record.cut, "the record counts the candidates given to the integrator");
   } finally {
     await close();
@@ -90,4 +96,9 @@ test("a small change under the auto plan stays one review without passes", async
 test("a pass's minor mark is kept on its candidate, and only a true one counts", () => {
   const got = candidatesOf([{ title: "a", detail: "", minor: true }, { title: "b", detail: "", minor: "yes" }, { title: "c", detail: "" }]);
   assert.deepEqual(got.map((x) => x.minor), [true, undefined, undefined]);
+});
+
+test("an empty list after the floor is not called passes that reported nothing", () => {
+  const section = candidatesSection([], 0, 3, false, [], [], [], 0, 4);
+  assert.ok(section.includes("4 candidates") && !section.includes("reported no candidates"), "the section says the floor left none");
 });

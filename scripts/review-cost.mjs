@@ -59,7 +59,7 @@ const short = (r) => (r === undefined ? undefined : r.split("/").pop());
 const since = flag("--since"), repoFlag = short(flag("--repo"));
 const [repoGiven, ...numArgs] = argv;
 const repoArg = short(repoGiven);
-const numbers = numArgs.map(Number);
+const numbers = [...new Set(numArgs.map(Number))];
 const usage = "usage: review-cost.mjs <repo> <number> [<number> ...] [--json] | review-cost.mjs --since <date> [--repo <repo>] [--json]";
 if (since !== undefined ? Number.isNaN(Date.parse(since)) || argv.length > 0 : repoFlag !== undefined || !repoArg || !numbers.length || numbers.some((n) => !Number.isInteger(n) || n <= 0)) {
   console.error(usage);
@@ -125,6 +125,8 @@ try {
     const record = parse(t.result)?.passes ?? (saved?.run ? {
       variant: saved.run.name, plan: saved.run.plan,
       calls: Array.isArray(saved.merged?.calls) ? saved.merged.calls : Object.values(saved.done ?? {}).map((d) => d?.call).filter(Boolean),
+      // Once the passes merged, the saved state holds the floor's count and the candidates the integrator was given.
+      floored: saved.merged?.floored, checked: Array.isArray(saved.merged?.listed) ? saved.merged.listed.length : undefined,
     } : null);
     const totals = Array.isArray(record?.totals) ? record.totals : totalsOf(Array.isArray(record?.calls) ? record.calls : []);
     const step = {
