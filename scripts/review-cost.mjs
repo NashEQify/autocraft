@@ -10,6 +10,10 @@
 // review-replay-facts.mjs it also runs from stdin (`node --input-type=module - <args> < review-cost.mjs`), with module paths
 // resolved against the working directory, the AutoCraft root.
 //
+// Tasks name a repository by its short name ("designcraft"), so an owner given with <repo> or --repo ("storytold/designcraft") is
+// dropped. With <repo> and numbers, each named pull request that has no ended full review gets its tasks listed under the table
+// (id, kind, scope, state, outcome, created, ended), which shows why it did not match; --json gives them as `unmatched`.
+//
 // Limit: the model calls (remote_calls) are deleted 24 hours after they end (src/data/runners/calls-shared.ts KEEP_MS). For a review
 // that began earlier the call figures (workspace start, passes, integrator, rest) can be missing or partial: they show as "-" when
 // no call is left (and are left out of the averages), and the script says so on stderr. The cost comes from the task's result and
@@ -32,6 +36,9 @@
 //   writer clears it only for other ends, src/data/task/index.ts); when the result has no record, the script reads the passes'
 //   calls from it (the merged calls, else the finished passes'), without the integrator, and the variant and tier from its plan.
 //   A review with no cost record shows "-" for its cost and is left out of the cost average. Cancelled tasks are not read.
+// - floored and checked: from the record, the passes' candidates the minor floor dropped before the merge, and the candidates the
+//   integrator was given to check; "-" for a review whose record has none (a small change, or one recorded before they were).
+// Each row is labelled with its variant and tier together (auto/normal).
 // A model call belongs to a task when its items name the pull request and it was queued between the task's first claim and its end.
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -47,8 +54,11 @@ const flag = (name) => {
 };
 const json = argv.includes("--json");
 if (json) argv.splice(argv.indexOf("--json"), 1);
-const since = flag("--since"), repoFlag = flag("--repo");
-const [repoArg, ...numArgs] = argv;
+// Tasks keep a repository's short name: an owner given with it is dropped.
+const short = (r) => (r === undefined ? undefined : r.split("/").pop());
+const since = flag("--since"), repoFlag = short(flag("--repo"));
+const [repoGiven, ...numArgs] = argv;
+const repoArg = short(repoGiven);
 const numbers = numArgs.map(Number);
 const usage = "usage: review-cost.mjs <repo> <number> [<number> ...] [--json] | review-cost.mjs --since <date> [--repo <repo>] [--json]";
 if (since !== undefined ? Number.isNaN(Date.parse(since)) || argv.length > 0 : repoFlag !== undefined || !repoArg || !numbers.length || numbers.some((n) => !Number.isInteger(n) || n <= 0)) {
@@ -75,6 +85,8 @@ if (!isPgUrl(target) && !existsSync(target)) {
 const db = await connectDb(target, { role: "cli", migrate: false });
 const out = [];
 const stale = [];
+/** Each named pull request without an ended full review, with all its tasks. */
+const unmatched = [];
 try {
   const q = queryDb(db);
   let tq = q.k.selectFrom("tasks").select(["id", "repo", "number", "created_at", "ended_at", "result", "outcome"])
@@ -133,7 +145,16 @@ try {
       cost: totals.map((x) => ({ step: x.step, model: x.model, calls: x.calls, ms: x.ms, cost: x.cost })),
       costTotal: totals.length ? totals.reduce((s, x) => s + (Number(x.cost) || 0), 0) : null,
       runsCost: runs.reduce((s, r) => s + Number(r.cost ?? 0), 0),
+      floored: n(record?.floored), checked: n(record?.checked),
     });
+  }
+  if (since === undefined) {
+    for (const number of numbers) {
+      if (out.some((r) => r.number === number)) continue;
+      const rows = await q.all(q.k.selectFrom("tasks").select(["id", "kind", "scope", "state", "outcome", "created_at", "ended_at"])
+        .where("repo", "=", repoArg).where("number", "=", number).orderBy("id"));
+      unmatched.push({ repo: repoArg, number, tasks: rows.map((t) => ({ id: Number(t.id), kind: t.kind, scope: t.scope, state: t.state, outcome: t.outcome ?? null, created: t.created_at ?? null, ended: t.ended_at ?? null })) });
+    }
   }
 } finally {
   await Promise.race([db.close(), new Promise((r) => setTimeout(r, 3000))]);
@@ -155,7 +176,7 @@ function totalsOf(calls) {
   return [...m.values()];
 }
 
-const KEYS = ["totalMs", "queueMs", "workspaceStartMs", "podMs", "passesMs", "passesCallQueueMs", "integratorMs", "integratorCallQueueMs", "restMs", "costTotal", "runsCost"];
+const KEYS = ["totalMs", "queueMs", "workspaceStartMs", "podMs", "passesMs", "passesCallQueueMs", "integratorMs", "integratorCallQueueMs", "restMs", "costTotal", "runsCost", "floored", "checked"];
 const mean = (k) => {
   const vs = out.map((r) => r[k]).filter((v) => typeof v === "number" && !Number.isNaN(v));
   return vs.length ? vs.reduce((s, v) => s + v, 0) / vs.length : null;
@@ -171,17 +192,26 @@ for (const r of out) for (const c of r.cost) {
 const perStep = [...byStep.values()].map((x) => ({ ...x, costPerReview: out.length ? x.cost / out.length : 0, msPerReview: out.length ? x.ms / out.length : 0 }));
 
 if (json) {
-  process.stdout.write(`${JSON.stringify({ reviews: out, average, perStep }, null, 1)}\n`);
+  process.stdout.write(`${JSON.stringify({ reviews: out, average, perStep, unmatched }, null, 1)}\n`);
 } else {
   const min = (v) => (typeof v === "number" && !Number.isNaN(v) ? `${(v / 60_000).toFixed(1)}m` : "-");
   const usd = (v) => (typeof v === "number" ? `$${v.toFixed(2)}` : "-");
-  const row = (label, r) => [label, min(r.totalMs), min(r.queueMs), min(r.workspaceStartMs), min(r.podMs), min(r.passesMs), min(r.passesCallQueueMs), min(r.integratorMs), min(r.integratorCallQueueMs), min(r.restMs), usd(r.costTotal), usd(r.runsCost)].join("\t");
-  console.log(["review", "total", "queue", "ws start", "pod", "passes", "pass queue", "integrator", "integ queue", "rest", "cost", "runs cost"].join("\t"));
-  for (const r of out) console.log(row(`${r.repo}#${r.number} (task ${r.task}, ${r.tier ?? r.variant ?? "?"}, ${r.tries} tries)`, r));
+  const count = (v) => (typeof v === "number" && !Number.isNaN(v) ? String(Math.round(v * 10) / 10) : "-");
+  const row = (label, r) => [label, min(r.totalMs), min(r.queueMs), min(r.workspaceStartMs), min(r.podMs), min(r.passesMs), min(r.passesCallQueueMs), min(r.integratorMs), min(r.integratorCallQueueMs), min(r.restMs), usd(r.costTotal), usd(r.runsCost), count(r.floored), count(r.checked)].join("\t");
+  console.log(["review", "total", "queue", "ws start", "pod", "passes", "pass queue", "integrator", "integ queue", "rest", "cost", "runs cost", "floored", "checked"].join("\t"));
+  for (const r of out) console.log(row(`${r.repo}#${r.number} (task ${r.task}, ${[r.variant, r.tier].filter(Boolean).join("/") || "?"}, ${r.tries} tries)`, r));
   if (out.length) console.log(row(`average of ${out.length}`, average));
   if (perStep.length) {
     console.log("\nstep\tmodel\tcalls\ttime per review\tcost per review");
     for (const x of perStep.sort((a, b) => b.cost - a.cost)) console.log([x.step, x.model, x.calls, min(x.msPerReview), usd(x.costPerReview)].join("\t"));
+  }
+  for (const u of unmatched) {
+    console.log(`\n${u.repo}#${u.number}: no ended full review; its tasks:`);
+    if (!u.tasks.length) console.log("(none)");
+    else {
+      console.log(["task", "kind", "scope", "state", "outcome", "created", "ended"].join("\t"));
+      for (const t of u.tasks) console.log([t.id, t.kind, t.scope ?? "-", t.state, t.outcome ?? "-", t.created ?? "-", t.ended ?? "-"].join("\t"));
+    }
   }
   if (!out.length) console.log("no ended full reviews match");
 }

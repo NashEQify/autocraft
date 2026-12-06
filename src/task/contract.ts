@@ -252,6 +252,10 @@ export type ReviewPasses = {
   totals: { step: PassCall["step"]; model: string; calls: number; ms: number; cost: number }[];
   /** Candidates after the merge, those left out of the integrator's list past its limit, and the verdicts it gave. */
   candidates: number; cut: number; rejected: number; unsure: number;
+  /** The candidates the integrator was given to check: those after the merge, less the ones past its limit. */
+  checked?: number;
+  /** Under a variant with the minor floor (VariantConfig.floor): the passes' candidates marked style only and dropped before the merge. */
+  floored?: number;
 };
 
 export const PLAN_SIZES = ["S", "M", "L", "XL"] as const;
