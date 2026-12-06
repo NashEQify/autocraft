@@ -6511,7 +6511,7 @@ Exit codes
   (workspace gone or refused); 2 for a wrong command line. The output still lists each line's exit
   code. items search exits 0 with no results.`;
 
-const SERVER_NOTE = wrap("Server commands need Agent access for this Task Runner (the dashboard's Connect page, or `autocraft login <url> --answer`). Options not shown pass through as --<argument>; `autocraft call <tool> --help` lists them. Add --json for the raw result. Exit 0 done, 1 refused or failed, 2 wrong command line.", HELP_WIDTH).join("\n");
+const SERVER_NOTE = wrap("Server commands need Agent access for this Task Runner (the dashboard's Connect page, or `autocraft login <url> --answer`). Options not shown pass through as --<argument>; `autocraft call <tool> --help` lists them. Add --json for the raw result (`monitor`: the report as JSON). Exit 0 done, 1 refused or failed, 2 wrong command line.", HELP_WIDTH).join("\n");
 
 const COMMAND_WORDS = `Write them as you would on GitHub. A command runs only on an unambiguous instruction; otherwise
 nothing runs and the reply says what AutoCraft understood.
@@ -6659,7 +6659,7 @@ function commandHelp(words) {
   };
   const subs = docs.filter((c) => !shown.includes(c) && c.path.length > used);
   return [shown.map(block).join("\n\n"), ...(subs.length ? ["", `More under ${shown[0].path.slice(0, used).join(" ")}:`, ...subs.map((c) => `  ${usageOf(c)}`)] : []),
-    ...(shown[0].server ? ["", "Add --json for the raw result. Exit 0 done, 1 refused or failed, 2 wrong command line."] : [])].join("\n");
+    ...(shown[0].server ? ["", "Add --json for the raw result (`monitor`: the report as JSON). Exit 0 done, 1 refused or failed, 2 wrong command line."] : [])].join("\n");
 }
 
 /** `help [<topic> | <command> | --all]`. @param {string[]} words */

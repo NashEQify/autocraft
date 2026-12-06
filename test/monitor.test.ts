@@ -303,3 +303,18 @@ test("the text report prints each distinct evidence note once and no evidence un
   for (const s of ["task-failed:review:app#5", "infra:diff-unread:app#5", "app#5", "app#6", "app#7"]) assert.ok(text.includes(s), `${s} missing:\n${text}`);
   assert.ok(!text.includes(rule) && !text.includes("pieces of evidence"), text);
 });
+
+test("the text report says when its notes are from the newest pieces only, and a folded problem lists only the items its parent does not block", () => {
+  const ref = (n: number) => ({ repo: "app", number: n });
+  const evidence = Array.from({ length: 10 }, (_, i) => ({ id: `task:${i}`, at: iso(NOW - (i + 1) * M), note: "same note", ref: ref(1), link: null }));
+  const finding = (key: string, blocked: number[], count: number, more: MonitorFinding["outside"], folded: MonitorFinding[]): MonitorFinding => ({
+    key, detector: "task-failed", rule: "r", summary: "s", impact: 9, blocked: blocked.map(ref), blockedCount: count, ageMs: H, firstSeen: iso(NOW - H), lastSeen: iso(NOW - M),
+    count: 25, evidence, link: null, folded, ...(more ? { outside: more } : {}),
+  });
+  const covered = finding("child:covered", [1, 2], 60, { items: [], count: 0 }, []);
+  const apart = finding("child:apart", [1, 9], 3, { items: [ref(9)], count: 3 }, []);
+  const text = monitorLines({ findings: [finding("parent", [1, 2], 70, undefined, [covered, apart])], trains: [], unread: [] }, NOW).join("\n");
+  assert.ok(text.includes("notes of the newest 10 of 25 pieces:"), text);
+  assert.ok(/child:covered.*\n/.test(text) && !/child:covered[^\n]*also blocks/.test(text), text);
+  assert.ok(/child:apart[^\n]*also blocks app#9 and 2 more/.test(text), text);
+});
