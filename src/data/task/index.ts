@@ -238,8 +238,10 @@ export function notOursEnd(task: { kind: TaskKind; scope: Task["scope"]; pushes:
  * counting, so its tries reach failed-twice, and so does the task a failed-twice question names after its last run. Infra
  * failures are the infra ends since `since` of those tasks and of every live task, whatever head it started at: a task
  * queued before an author's push keeps retrying, and its backoff series must still rise to the `infra` wait. The retry rule's
- * bound counts those ends since the newest outcome or stop (`infraBound`) and the newest same-error streak of one task
- * (`sameInfra`), without the ends that found no room (NO_ROOM). Not counted:
+ * bound counts those ends since the newest outcome or stop that went on (`infraBound`) and the newest same-error streak of one
+ * task (`sameInfra`), without the ends that found no room (NO_ROOM); for a queued or running task it counts its ends before
+ * `since` too, so a new head or command does not reset the bound of a task that stays live, and a stop that was dropped or
+ * is still pending does not reset it either. Not counted:
  * AutoCraft's own faults (FaultEnd), progress stops, and the newest run of a running task, whose end the reducer is applying
  * now. A progress stop the retry rule did not let go on (its task had a stop that went on already) was a failed work try.
  * A failed work try that was AutoCraft's own fault (`FailedEnd.own`, kept as task_runs.fault `own`) counts under the code it
@@ -271,6 +273,8 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
   const out: Partial<Record<TriesKey, Tries>> = {};
   const keyOfTask = new Map<number, TriesKey>();
   const running = new Set<number>();
+  // Queued or running tasks: the infra bound counts all their ends, also those before `since`.
+  const live = new Set<number>();
   // The `tries` of each counted task that runs may still take off `work`: a failed run whose end the reducer never applied raised none.
   const triesLeft = new Map<number, number>();
   const stalledTasks = new Set<number>();
@@ -282,6 +286,7 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     keyOfTask.set(Number(t.id), key);
     if (t.state === "done" && parse<TaskResult | null>(t.result as string | null, null)?.cannot?.rule === "infra-repeats") atBound.add(Number(t.id));
     if (t.state === "running") running.add(Number(t.id));
+    if (t.state === "queued" || t.state === "running") live.add(Number(t.id));
     const e = (out[key] ??= { head, since, work: 0, infra: 0 });
     if (!counted(t as { id: number; state: string; head_at_start: string | null; created_at: string })) continue;
     triesLeft.set(Number(t.id), Number(t.tries));
@@ -331,18 +336,20 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     // (retry.ts): it never counts, also for runs before this rule.
     const givenBack = r.end_kind === "infra" && r.layer === "runner" && (String(r.error ?? "").startsWith(GIVEN_BACK) || String(r.error ?? "").startsWith(REPORT_LOST));
     const inWindow = (since === null || ended >= since) && !applying;
-    if (r.end_kind === "infra" && !stopped && !own && !givenBack && inWindow) {
-      if (unread) e.unread = (e.unread ?? 0) + 1;
-      else {
-        e.infra += 1;
-        if (!String(r.error ?? "").startsWith(NO_ROOM)) {
-          e.infraBound = (e.infraBound ?? 0) + 1;
-          const k = infraErrorKey(String(r.error ?? "")), s = e.sameInfra;
-          const goesOn = s !== undefined && s.key === k && (s.taskId === taskId || s.carries === true);
-          e.sameInfra = { key: k, n: goesOn ? s.n + 1 : 1, taskId, ...(atBound.has(taskId) && { carries: true as const }) };
-        }
+    // The infra bound's window: a live task's ends count whatever moved `since`, so a task that stays queued cannot rerun for days.
+    const boundWindow = (live.has(taskId) || since === null || ended >= since) && !applying;
+    if (r.end_kind === "infra" && !stopped && !own && !givenBack && !unread) {
+      if (inWindow) e.infra += 1;
+      if (boundWindow && !String(r.error ?? "").startsWith(NO_ROOM)) {
+        e.infraBound = (e.infraBound ?? 0) + 1;
+        const k = infraErrorKey(String(r.error ?? "")), s = e.sameInfra;
+        const goesOn = s !== undefined && s.key === k && (s.taskId === taskId || s.carries === true);
+        e.sameInfra = { key: k, n: goesOn ? s.n + 1 : 1, taskId, ...(atBound.has(taskId) && { carries: true as const }) };
       }
-    } else if ((r.end_kind === "outcome" || stopped) && inWindow) {
+    } else if (r.end_kind === "infra" && unread && !givenBack && inWindow) e.unread = (e.unread ?? 0) + 1;
+    // Only an outcome or a stop the next run went on from ends the bound: a dropped stop started over at the seed, and a pending
+    // one may still be dropped.
+    else if ((r.end_kind === "outcome" || (stopped && wentOnOfLayer(r.layer as string) === true)) && boundWindow) {
       delete e.sameInfra;
       delete e.infraBound;
     }
@@ -555,11 +562,14 @@ export async function taskStops(db: Db, taskId: number, exclude: number | null =
   return stopsOfRuns(await runsOf(db, taskId), exclude);
 }
 
-/** Marks whether the task's next run went on from a stop's workspace (StoppedEnd.wentOn). 1 statement. */
+/**
+ * Marks whether the task's next run went on from a stop's workspace (StoppedEnd.wentOn). A stop that went on stays so: the run
+ * after an infra end looks at the same pending stop again, and its workspace may be gone by then. 1 statement.
+ */
 export async function markStop(db: Db, runId: number, wentOn: boolean): Promise<void> {
   const q = queryDb(db);
   await db.write(async () => await q.run(q.k.updateTable("task_runs").set({ layer: wentOn ? STOP_LAYERS.wentOn : STOP_LAYERS.dropped })
-    .where("id", "=", runId).where("end_kind", "=", "infra").where(kx.inList(db, "layer", STOPPED_LAYERS))));
+    .where("id", "=", runId).where("end_kind", "=", "infra").where(kx.inList(db, "layer", STOPPED_LAYERS.filter((l) => l !== STOP_LAYERS.wentOn)))));
 }
 
 /** The tasks of the runs claimed by a Task Runner, not ended and with no workspace recorded yet, by id. 1 statement; joins a wave. */
