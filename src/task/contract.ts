@@ -838,7 +838,8 @@ export type PassRecord = { plan: unknown; calls: Record<string, { call: string; 
  * record is the one place that survives a park or restart): `informed`, a call took the record's note in its prompt; `untaken`, a
  * call ran past the record with no note and was not steered.
  */
-export type ReviewSteer = { from: string; to: string; at: number; calls: { id: number; seq: number }[]; missed: number[]; done?: true; unchanged?: true; untaken?: true; informed?: true };
+/** `earlier`: the heads earlier steers of the run sent the review to, kept when a later push replaces the record, as the review may have read them. */
+export type ReviewSteer = { from: string; to: string; at: number; calls: { id: number; seq: number }[]; missed: number[]; earlier?: string[]; done?: true; unchanged?: true; untaken?: true; informed?: true };
 
 /** The report a session returns (design 3.1). */
 /** A car triage session's verdict (TaskResult.carTriage). */

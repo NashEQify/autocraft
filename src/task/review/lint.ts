@@ -44,7 +44,7 @@ export function reportTexts(report: SessionReport): PublicText[] {
 export type ReviewLintDeps = {
   dir(repo: string): string | undefined;
   semantic(db: Db, ref: string, login: string | null): SemanticDeps;
-  /** The heads the review read: the task's head and, for a review steered to a later push, that push's head. */
+  /** The heads the review read: the task's head and, for a review steered to later pushes, the heads of those pushes. */
   heads(db: Db, task: Task, runId: number | undefined): Promise<string[]>;
   /**
    * The most lines `path` has at any of `heads`, so a line any head has counts; null when every head was read and none has it;
@@ -64,7 +64,7 @@ export const reviewLintDeps: ReviewLintDeps = {
   semantic: (db, ref, login) => defaultSemanticDeps(db, ref, login ? { fallbackLogin: login } : {}),
   async heads(db, task, runId) {
     const steer = runId === undefined ? null : await loadSteerRecord(db, runId).catch(() => null);
-    return [...new Set([task.headAtStart, steer?.to].filter((h): h is string => !!h))];
+    return [...new Set([task.headAtStart, ...(steer?.earlier ?? []), steer?.to].filter((h): h is string => !!h))];
   },
   async lines(repo, heads, path) {
     const owner = knownOwner(repo);

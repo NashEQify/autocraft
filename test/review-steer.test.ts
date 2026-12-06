@@ -17,6 +17,7 @@ import { PROTOCOL_VERSION, STEER_TEXT_MAX, type TaskBundle } from "../src/remote
 import { steerState } from "../src/remote/steer.ts";
 import type { Task } from "../src/task/contract.ts";
 import { NEW_COMMITS_PATH } from "../src/task/review/prompts.ts";
+import { reviewLintDeps } from "../src/task/review/lint.ts";
 import { STEER_SENDER, steerKeptReviews, steerReview, steerReviewDeps, steerTracker, type SteerReviewDeps } from "../src/task/review/steer.ts";
 import type { TurnReply, TurnRequest } from "../src/task/session.ts";
 import type { InputFile } from "../src/task/workspace.ts";
@@ -144,6 +145,18 @@ test("commits that leave the own diff as it was are covered with no message; com
   for (const c of mixed.calls) assert.deepEqual(await steerState(db, c.id), []);
   assert.equal(await steerTracker(db, mixed.task, mixed.run.id).steeredTo(), null);
   for (const c of mixed.calls) await end(c.secret);
+});
+
+test("a later push's record keeps the heads earlier steers sent the review to, so a finding's location is checked at each", async () => {
+  const twice = await review();
+  const C = "d".repeat(40);
+  await steerReview(db, twice.task.id, B, deps().d);
+  await steerReview(db, twice.task.id, C, deps().d);
+  const record = await loadSteerRecord(db, twice.run.id);
+  assert.equal(record?.to, C);
+  assert.deepEqual(record?.earlier, [B], "the first steer's head is kept");
+  assert.deepEqual(await reviewLintDeps.heads(db, twice.task, twice.run.id), [A, B, C], "the location lint reads all three");
+  for (const c of twice.calls) await end(c.secret);
 });
 
 test("with no live call, the review covers the new head only through a call that took the note; one queued while the steer was written does not", async () => {
