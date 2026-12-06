@@ -1,5 +1,7 @@
-// Where a full review's time and money go, per pull request and on average: read from the instance's database. Read-only: it
-// opens the configured database without migrating it and writes nothing.
+// Where a full review's time and money go, per pull request and on average: read from the instance's database. It writes no row
+// of its own. On Postgres it opens the configured database without migrating it. On SQLite the open itself applies this checkout's
+// schema when the file's differs (src/db.ts open), so run it from a checkout of the instance's version; a SQLite file that does
+// not exist is refused rather than created.
 //
 //   node --no-warnings scripts/review-cost.mjs <repo> <number> [<number> ...] [--json]
 //   node --no-warnings scripts/review-cost.mjs --since 2026-12-01 [--repo <repo>] [--json]
@@ -8,18 +10,30 @@
 // review-replay-facts.mjs it also runs from stdin (`node --input-type=module - <args> < review-cost.mjs`), with module paths
 // resolved against the working directory, the AutoCraft root.
 //
+// Limit: the model calls (remote_calls) are deleted 24 hours after they end (src/data/runners/calls-shared.ts KEEP_MS). For a review
+// that began earlier the call figures (workspace start, passes, integrator, rest) can be missing or partial: they show as "-" when
+// no call is left (and are left out of the averages), and the script says so on stderr. The cost comes from the task's result and
+// does not expire. Measure a review within a day of its end to get all the figures.
+//
 // It reads ended full-review tasks (kind review, scope full). Per task:
 // - queue: the task created (tasks.created_at) to its first run claimed (task_runs.claimed_at);
 // - workspace start: that claim to the review's first model call queued (remote_calls.since, set when the call is inserted), the
 //   time the run spends binding its workspace and placing its inputs; the workspace's own request to pod creation
-//   (workspaces.created_at to pod_created_at) is shown beside it;
+//   (workspaces.created_at to pod_created_at, the pod's last create, so a retried create counts up to its last attempt) is shown
+//   beside it, only for a workspace created after the review's first claim (a workspace an earlier task made, or one resumed,
+//   has a created_at that has nothing to do with this review);
 // - passes: the specialist passes' calls (task.review.find) from the first queued to the last ended (remote_calls.ended_at), and
 //   their call queue time (remote_calls.queued_ms, the time each spent queued for a Task Runner), summed and the longest;
 // - integrator: its calls (task.review.integrate, or task.review.full for a small change) from queued to ended, and their queue time;
-// - rest: the task's time not in the above, up to its end (tasks.ended_at): report handling, retries, gaps between steps;
-// - cost per step and model: the review's record on the task's result (result.passes.totals; a run that has not ended keeps it in
-//   task_runs.pass_record, which is cleared when the run ends), and the runs' summed cost (task_runs.cost).
+// - rest: the task's time not in the above, up to its end (tasks.ended_at): report handling, retries, gaps between steps; "-" when
+//   no call of the review is left to account for the rest;
+// - cost per step and model: the review's record on the task's result (result.passes.totals), and the runs' summed cost
+//   (task_runs.cost). A task whose last run ended stopped or infra keeps that try's partial state in task_runs.pass_record (the
+//   writer clears it only for other ends, src/data/task/index.ts); when the result has no record, the script reads the passes'
+//   calls from it (the merged calls, else the finished passes'), without the integrator, and the variant and tier from its plan.
+//   A review with no cost record shows "-" for its cost and is left out of the cost average. Cancelled tasks are not read.
 // A model call belongs to a task when its items name the pull request and it was queued between the task's first claim and its end.
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -37,12 +51,14 @@ const since = flag("--since"), repoFlag = flag("--repo");
 const [repoArg, ...numArgs] = argv;
 const numbers = numArgs.map(Number);
 const usage = "usage: review-cost.mjs <repo> <number> [<number> ...] [--json] | review-cost.mjs --since <date> [--repo <repo>] [--json]";
-if (since !== undefined ? Number.isNaN(Date.parse(since)) || argv.length > 0 : !repoArg || !numbers.length || numbers.some((n) => !Number.isInteger(n) || n <= 0)) {
+if (since !== undefined ? Number.isNaN(Date.parse(since)) || argv.length > 0 : repoFlag !== undefined || !repoArg || !numbers.length || numbers.some((n) => !Number.isInteger(n) || n <= 0)) {
   console.error(usage);
   process.exit(2);
 }
 const mod = (p) => import(pathToFileURL(join(process.cwd(), p)).href);
-const [{ connectDb, dbTarget }, { queryDb }] = await Promise.all([mod("src/db/open.ts"), mod("src/db/query-db.ts")]);
+const [{ connectDb, dbTarget, isPgUrl }, { queryDb }] = await Promise.all([mod("src/db/open.ts"), mod("src/db/query-db.ts")]);
+// The calls table keeps a call 24 hours after it ends (src/data/runners/calls-shared.ts KEEP_MS).
+const CALLS_KEEP_MS = 24 * 3600_000;
 
 const PROMPTS = { find: "task.review.find", integrate: "task.review.integrate", full: "task.review.full" };
 const ms = (iso) => (iso ? Date.parse(iso) : NaN);
@@ -50,12 +66,19 @@ const parse = (s) => { try { return s ? JSON.parse(s) : null; } catch { return n
 const names = (items, repo, number) => (parse(items) ?? []).some((x) => x && x.repo === repo && Number(x.number) === number);
 const n = (v) => (v === null || v === undefined ? null : Number(v));
 
-const db = await connectDb(dbTarget(), { role: "cli", migrate: false });
+const target = dbTarget();
+// Opening a SQLite file creates it (and its directory) when it is missing; a database to read must already be there.
+if (!isPgUrl(target) && !existsSync(target)) {
+  console.error(`no database at ${target}: set AUTOCRAFT_DB_URL or AUTOCRAFT_DB to the instance's database`);
+  process.exit(2);
+}
+const db = await connectDb(target, { role: "cli", migrate: false });
 const out = [];
+const stale = [];
 try {
   const q = queryDb(db);
   let tq = q.k.selectFrom("tasks").select(["id", "repo", "number", "created_at", "ended_at", "result", "outcome"])
-    .where("kind", "=", "review").where("scope", "=", "full").where("ended_at", "is not", null);
+    .where("kind", "=", "review").where("scope", "=", "full").where("state", "=", "done").where("ended_at", "is not", null);
   if (since !== undefined) {
     tq = tq.where("created_at", ">=", new Date(Date.parse(since)).toISOString());
     if (repoFlag) tq = tq.where("repo", "=", repoFlag);
@@ -71,6 +94,8 @@ try {
       .where("prompt_id", "in", Object.values(PROMPTS)).where("since", ">=", claimed).where("since", "<=", ended)))
       .filter((c) => names(c.items, t.repo, number))
       .map((c) => ({ id: Number(c.id), prompt: c.prompt_id, since: Number(c.since), ended: n(c.ended_at), queuedMs: Number(c.queued_ms ?? 0), model: c.model ?? c.asked_model, state: c.state }));
+    // A call is deleted 24 hours after it ends, so one that began longer ago may be gone, or only some of its calls left.
+    if (created < Date.now() - CALLS_KEEP_MS) stale.push(`${t.repo}#${number}${calls.length ? "" : " (no call left)"}`);
     const of = (...ps) => calls.filter((c) => ps.includes(c.prompt));
     const span = (cs) => {
       if (!cs.length) return null;
@@ -82,29 +107,39 @@ try {
     const first = calls.length ? Math.min(...calls.map((c) => c.since)) : null;
     const ws = runs.length && runs[0].workspace_id && /^\d+$/.test(String(runs[0].workspace_id))
       ? await q.get(q.k.selectFrom("workspaces").select(["created_at", "pod_created_at"]).where("id", "=", Number(runs[0].workspace_id))) : undefined;
-    const record = parse(t.result)?.passes ?? parse(runs.at(-1)?.pass_record)?.plan?.merged ?? null;
+    // The result's record (ReviewPasses), else the last run's kept state (PassRecord.plan is a SavedReview: run, done, merged): the
+    // variant name and plan are on `run`, the calls on `merged` once the passes merged, else on each finished pass in `done`.
+    const saved = parse(runs.at(-1)?.pass_record)?.plan;
+    const record = parse(t.result)?.passes ?? (saved?.run ? {
+      variant: saved.run.name, plan: saved.run.plan,
+      calls: Array.isArray(saved.merged?.calls) ? saved.merged.calls : Object.values(saved.done ?? {}).map((d) => d?.call).filter(Boolean),
+    } : null);
     const totals = Array.isArray(record?.totals) ? record.totals : totalsOf(Array.isArray(record?.calls) ? record.calls : []);
     const step = {
       totalMs: ended - created,
       queueMs: Number.isNaN(claimed) ? null : claimed - created,
       workspaceStartMs: first === null ? null : first - claimed,
-      podMs: ws?.created_at && ws?.pod_created_at ? ms(ws.pod_created_at) - ms(ws.created_at) : null,
+      // Only a workspace this review's run asked for: one made before its first claim was reused or resumed.
+      podMs: ws?.created_at && ws?.pod_created_at && ms(ws.created_at) >= claimed ? ms(ws.pod_created_at) - ms(ws.created_at) : null,
       passesMs: span(passes), passesCallQueueMs: passes.reduce((s, c) => s + c.queuedMs, 0), passesCallQueueMaxMs: passes.length ? Math.max(...passes.map((c) => c.queuedMs)) : null,
       integratorMs: integ.length ? busy(integ) : null, integratorCallQueueMs: integ.reduce((s, c) => s + c.queuedMs, 0),
     };
     const accounted = (step.queueMs ?? 0) + (step.workspaceStartMs ?? 0) + (step.passesMs ?? 0) + (step.integratorMs ?? 0);
     out.push({
       task: Number(t.id), repo: t.repo, number, outcome: t.outcome, tries: runs.length, variant: record?.variant ?? null, tier: record?.plan?.tier ?? null,
-      ...step, restMs: Math.max(0, step.totalMs - accounted),
+      // Without a call of the review (pruned, or none made) nothing says where the time went: no figure, not the whole task.
+      ...step, restMs: calls.length ? Math.max(0, step.totalMs - accounted) : null,
       passCalls: passes.length, integratorCalls: integ.length,
       cost: totals.map((x) => ({ step: x.step, model: x.model, calls: x.calls, ms: x.ms, cost: x.cost })),
-      costTotal: totals.reduce((s, x) => s + (Number(x.cost) || 0), 0),
+      costTotal: totals.length ? totals.reduce((s, x) => s + (Number(x.cost) || 0), 0) : null,
       runsCost: runs.reduce((s, r) => s + Number(r.cost ?? 0), 0),
     });
   }
 } finally {
   await Promise.race([db.close(), new Promise((r) => setTimeout(r, 3000))]);
 }
+
+if (stale.length) console.error(`warning: ${stale.join(", ")} began over 24 hours ago, when the model calls are deleted: their call figures (workspace start, passes, integrator, rest) may be missing or partial`);
 
 /** Each step and model's calls, time and cost, from a record's calls (src/task/review/variant.ts totalsOf). */
 function totalsOf(calls) {

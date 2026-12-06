@@ -143,6 +143,8 @@ test("passes' cleared claims are kept to their shape and listed to the integrato
   const without = section([]);
   assert.ok(!without.includes("<candidates>") && without.includes("<cleared>") && without.includes("No evidence for this one"), "listed also when there are no candidates");
   assert.ok(!candidatesSectionFor([], []).includes("<cleared>"), "no block when nothing was cleared");
+  const cut = candidatesSection([], 0, 3, true, [], [], cleared, 7);
+  assert.ok(cut.includes("7 more were left out") && !withCandidates.includes("more were left out"), "claims cut past the limit are counted");
 });
 
 test("an area none of whose passes reported is wholly uncovered; elsewhere a file is uncovered only when every pass missed it", () => {
