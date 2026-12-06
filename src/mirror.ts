@@ -957,8 +957,8 @@ async function refreshRepoList(db: Db, client: Querier, tracked: string[], faili
 /**
  * The metadata of the repos a `--repo` run names, and nothing else: each is read by name, a tracked one under its configured owner
  * and any other under the home owner. Returns the names found, not archived and written; selectSyncRepos reports the rest. A tracked
- * repo GitHub does not find (or finds under another owner) is recorded as failing like in refreshRepoList; an archived repo or an
- * untracked name is not. Other GitHub errors end the run. repos_refreshed_at is left alone: this is not the full refresh.
+ * repo GitHub does not find (or finds under another owner) is recorded as failing like in refreshRepoList, and a tracked repo
+ * without a known owner is recorded as failing without a query; an archived repo or an untracked name is not. Other GitHub errors end the run. repos_refreshed_at is left alone: this is not the full refresh.
  */
 async function refreshNamedRepos(db: Db, client: Querier, only: string[], tracked: string[], failing: Set<string>): Promise<string[]> {
   const fail = async (name: string, e: unknown): Promise<void> => {
@@ -969,9 +969,13 @@ async function refreshNamedRepos(db: Db, client: Querier, only: string[], tracke
   const repos: (Node & { owner: string })[] = [];
   for (const name of [...new Set(only)]) {
     const isTracked = tracked.includes(name);
-    // `tracked` holds only repos with a known owner (withoutUnknownOwners).
+    // `tracked` is the whole tracked set here: a tracked repo without a known owner is recorded as failing and left out, not read
+    // under the home owner.
     const owner = isTracked ? knownOwner(name) : home;
-    if (!owner) continue;
+    if (!owner) {
+      if (isTracked) await fail(name, new UnknownOwnerError(name));
+      continue;
+    }
     let r: Node;
     try {
       r = (await client.query(REPO_QUERY, { owner, name })).repository;
@@ -1162,7 +1166,9 @@ export async function reconcileNext(db: Db, client: Querier, now: Date = new Dat
 export async function runSync(db: Db, client: Querier, opts: SyncOpts, now: Date = new Date()): Promise<SyncResult> {
   await reloadRepoOwners(db);
   const [all, plan, settings] = await db.together(() => Promise.all([trackedNames(db), loadSyncPlan(db), readSettingsSnapshot(db)]));
-  const tracked = await withoutUnknownOwners(db, client, all);
+  // A --repo run keeps the whole tracked set, so a named tracked repo without an owner is rejected (refreshNamedRepos) rather than
+  // read under the home owner as an untracked name, and no other repo is recorded as failing.
+  const tracked = opts.only.length ? all : await withoutUnknownOwners(db, client, all);
   // The run reads its settings (the names comments address the app by, for every page) once.
   return await withSettingsSnapshot(db, () => syncWith(db, client, opts, now, tracked, plan), Promise.resolve(settings));
 }
@@ -1272,8 +1278,9 @@ async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, trac
     if (client.resetAt) state.rate_reset_at = client.resetAt.toISOString();
     await close();
   }
-  // History written before ids were bound: one batched pass, nothing when every login is bound. Not after a poll past its budget.
-  if (!stopped && !catchupStopped && (opts.full || (!opts.only.length && plan.state.author_ids_backfilled_at === null))) {
+  // History written before ids were bound: one batched pass, nothing when every login is bound. Not after a poll past its budget,
+  // and not in a --repo run: the pass reads every repo's PRs.
+  if (!stopped && !catchupStopped && !opts.only.length && (opts.full || plan.state.author_ids_backfilled_at === null)) {
     try {
       const { backfillAuthorIds } = await import("./author-ids.ts");
       const bound = await backfillAuthorIds(db, client);

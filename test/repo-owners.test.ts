@@ -139,12 +139,19 @@ test("sync --repo reads the metadata and items of the named repos only", async (
   const stored = await db.get(db.k.selectFrom("items").select("number").where("repo", "=", "sandbox"));
   assert.equal(stored?.number, 7);
   assert.equal((await loadSyncState(db)).repos_refreshed_at, refreshed, "the full metadata refresh time stays");
+  assert.equal((await loadSyncState(db)).author_ids_backfilled_at, null, "the global author-id backfill is left to unscoped runs");
 
   asked.length = 0;
   await runSync(db, client, { ...opts, only: ["lab"] }, new Date("2026-11-02T10:06:00Z"));
   assert.ok(asked.length && asked.every((a) => a.v.owner === "storytold" && a.v.name === "lab"), "an untracked repo is read under the home owner");
   assert.equal(ownerOf("lab"), "storytold");
   await assert.rejects(runSync(db, client, { ...opts, only: ["nope"] }, new Date("2026-11-02T10:07:00Z")), /unknown or archived repos: nope/);
+
+  // A tracked repo without an owner is rejected, not read under the home owner.
+  await db.run(db.k.insertInto("tracked_repos").values({ name: "ownerless", added_by: "t", added_at: "x", pipeline: 1 }));
+  asked.length = 0;
+  await assert.rejects(runSync(db, client, { ...opts, only: ["ownerless"] }, new Date("2026-11-02T10:08:00Z")), /unknown or archived repos: ownerless/);
+  assert.deepEqual(asked, [], "nothing is asked about it");
 });
 
 test("a tracked repo without an owner is neither read nor written under a guessed owner", async () => {
