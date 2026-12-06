@@ -120,9 +120,12 @@ test("an issue review whose recommendation does not read fails the try instead o
   assert.ok(plain.end === "outcome" && plain.outcome === "replied");
   assert.deepEqual(plain.result?.recommendation?.commands.map((c) => c.word), ["implement"]);
   const thenMerge = reviewKind.end(issueTask, report({ text: "Implement it.", commands: "implement: store it per document, then merge" }));
-  assert.ok(thenMerge.end === "outcome" && thenMerge.outcome === "failed", "an implement the parser cannot read runs the review again");
-  assert.match(thenMerge.end === "outcome" ? thenMerge.result?.summary ?? "" : "", /bug is real/, "the summary is kept");
-  assert.equal(thenMerge.end === "outcome" && thenMerge.outcome === "failed" ? thenMerge.why : "", "an issue review gave no recommendation whose commands read: `implement: store it per document, then merge`");
+  assert.ok(thenMerge.end === "outcome" && thenMerge.outcome === "replied", "words after the colon are the instructions, however they read");
+  assert.deepEqual(thenMerge.result?.recommendation?.commands.map((c) => c.word), ["implement"]);
+  const unread = reviewKind.end(issueTask, report({ text: "Implement it.", commands: "implement it, maybe later" }));
+  assert.ok(unread.end === "outcome" && unread.outcome === "failed", "an implement the parser cannot read runs the review again");
+  assert.match(unread.end === "outcome" ? unread.result?.summary ?? "" : "", /bug is real/, "the summary is kept");
+  assert.equal(unread.end === "outcome" && unread.outcome === "failed" ? unread.why : "", "an issue review gave no recommendation whose commands read: `implement it, maybe later`");
   const noText = reviewKind.end(issueTask, report({ commands: "implement" }));
   assert.ok(noText.end === "outcome" && noText.outcome === "failed", "a recommendation without text runs the review again");
   assert.equal(noText.end === "outcome" && noText.outcome === "failed" ? noText.why : "", "an issue review's recommendation had no text", "the reason does not blame commands that read");
