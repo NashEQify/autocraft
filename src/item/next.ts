@@ -1398,7 +1398,7 @@ export const KIND_WORDS: Record<TaskKind, string> = {
 /**
  * The failed-twice question (design 3.5), asked by next() before a third try and by the reducer when a task's second try
  * fails: a yes tries once more (an answer resets the counts); a do task's yes sends its instruction again, and a plan task's its
- * changes to the plan. Its Try again (Batch again) option is that yes, so the goal, approval and weight stay. `own`: every try
+ * changes to the plan. Its Try again (Batch again) option is that yes (a do or plan task's own command), so the goal, approval and weight stay. `own`: every try
  * failed for AutoCraft's own fault, so the question also ends when new code is deployed (Tries.own).
  */
 export function failedTwiceAsk(task: Pick<Task, "kind" | "scope" | "instruction" | "trigger" | "headAtStart">, taskId: number, why?: string, own = false): Ask {
@@ -1418,7 +1418,7 @@ export function failedTwiceAsk(task: Pick<Task, "kind" | "scope" | "instruction"
       ? `${what} failed twice at ${at}${why ? `: ${why}` : ""}.${whose} The PR failed alone in merge batch ${batch.id}. Batch it again, or answer with instructions?`
       : `${what} failed twice at ${at}${why ? `: ${why}` : ""}.${whose} Try again, or answer with instructions?`,
     recommendation: again,
-    options: [{ label: batch ? "Batch again" : "Try again", commands: [{ word: "yes" }] }, { label: "Hold", commands: [{ word: "hold" }] }],
+    options: [{ label: batch ? "Batch again" : "Try again", commands: again.length ? again : [{ word: "yes" }] }, { label: "Hold", commands: [{ word: "hold" }] }],
     cause: { kind: "failed-twice", head: task.headAtStart, task: task.kind, taskId, ...(checks?.length ? { trigger: checks.join(", ") } : {}), ...(task.kind === "ci-fix" && task.trigger.onMain ? { onMain: true as const } : {}), ...(batch ? { batch: batch.id } : {}) },
   };
 }

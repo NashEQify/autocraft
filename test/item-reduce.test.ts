@@ -995,3 +995,13 @@ test("Try again on a failed-twice review of an issue started with review, implem
   const n = next(issueFacts(out.row, null));
   assert.ok(n.type === "start-task" && n.task.kind === "review" && n.task.scope === "issue", `the review runs again: ${JSON.stringify(n)}`);
 });
+
+test("Try again on a failed-twice do or plan task carries the instruction it reruns with, and a task with none carries a yes", () => {
+  const base = { scope: "push" as const, trigger: {}, headAtStart: "fff0000" };
+  const doAsk = failedTwiceAsk({ ...base, kind: "do", instruction: "rename foo to bar" }, 7);
+  assert.deepEqual(doAsk.options?.[0]?.commands, doAsk.recommendation, "a do's Try again is its own command");
+  assert.ok(doAsk.recommendation.some((c) => c.word === "do" && c.instructions === "rename foo to bar"));
+  const planAsk = failedTwiceAsk({ ...base, kind: "plan", instruction: "split it in two" }, 8);
+  assert.deepEqual(planAsk.options?.[0]?.commands, planAsk.recommendation, "a plan's Try again is its own command");
+  assert.deepEqual(failedTwiceAsk({ ...base, kind: "review", instruction: null }, 9).options?.[0]?.commands, [{ word: "yes" }]);
+});

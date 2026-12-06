@@ -375,6 +375,8 @@ const RETRY_WORDS: readonly string[] = ["retry", "try again", "try it again", "r
 const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const OPTION_TRAILER = new RegExp(String.raw`[\s,]+(?:${[...YES_TRAILERS, "pls"].map(escapeRe).join("|")})$`);
 const OPTION_LEAD = /^(?:please|pls)(?![\w-])[\s,]*/;
+/** Longer text than this beyond the longest label names no option, and is not cleaned up: its regexes cost time in the text's length squared. */
+const OPTION_SLACK = 100;
 
 /** Words as an option label is compared with them: lower case, one space, without politeness or end punctuation. */
 function optionWords(text: string): string {
@@ -394,7 +396,9 @@ function optionWords(text: string): string {
 const optionAnswer = (req: Request, o: RequestOptions, targets: readonly Target[]): Command[] | null => {
   const q = targets.length === 1 && targets[0]!.facts.question?.state === "open" ? targets[0]!.facts.question : null;
   if (!q?.options.length) return null;
-  const said = optionWords(commentLines(o.slug ? withoutMention(req.text, o.slug) : req.text).filter(Boolean).join(" "));
+  const own = commentLines(o.slug ? withoutMention(req.text, o.slug) : req.text).filter(Boolean).join(" ");
+  if (own.length > Math.max(...q.options.map((x) => x.label.length), ...RETRY_WORDS.map((w) => w.length)) + OPTION_SLACK) return null;
+  const said = optionWords(own);
   if (!said) return null;
   const retry = q.cause.kind === "failed-twice" ? q.options[0]! : null;
   for (const option of q.options) {
