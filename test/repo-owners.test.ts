@@ -106,6 +106,47 @@ test("a failing fetch of another owner's repo leaves the storytold sync working"
   assert.equal((await db.get(db.k.selectFrom("items").select((eb) => eb.fn.countAll<number>().as("n")).where("repo", "=", "designcraft")))!.n, 1);
 });
 
+test("sync --repo reads the metadata and items of the named repos only", async () => {
+  const db = await syncDb();
+  await trackRepoChecked(db, "t", "example-org/sandbox", async (o: string, n: string) => o === "example-org" && n === "sandbox");
+  const refreshed = "2026-11-01T00:00:00Z";
+  await saveSyncState(db, { repos_refreshed_at: refreshed });
+  const conn = (nodes: unknown[]) => ({ nodes, pageInfo: { hasNextPage: false, endCursor: null } });
+  const asked: { q: string; v: Record<string, unknown> }[] = [];
+  const client = {
+    spent: 0, remaining: 4000 as number | null,
+    async query(q: string, v: Record<string, unknown>) {
+      asked.push({ q, v });
+      if (q.includes("repositoryOwner")) {
+        const repo = (name: string) => ({ name, visibility: "PUBLIC", defaultBranchRef: { name: "main" }, pullRequests: { totalCount: 0 }, issues: { totalCount: 0 } });
+        return { repositoryOwner: { repositories: conn([repo("designcraft"), repo("lab")]) } };
+      }
+      if (q.includes("isArchived")) {
+        const owner = v.name === "sandbox" ? "example-org" : "storytold";
+        if (v.owner !== owner || !["sandbox", "lab"].includes(String(v.name))) return { repository: null };
+        return { repository: { name: v.name, owner: { login: owner }, visibility: "PUBLIC", isArchived: false, defaultBranchRef: { name: "main" }, pullRequests: { totalCount: 0 }, issues: { totalCount: 1 } } };
+      }
+      if (v.name !== undefined && v.states !== undefined) {
+        const open = (v.states as string[]).includes("OPEN");
+        return { repository: { issues: conn(open ? [item(String(v.name), String(v.owner), 7)] : []), pullRequests: conn([]) } };
+      }
+      return {};
+    },
+  };
+  await runSync(db, client, { ...opts, only: ["sandbox"], full: true }, new Date("2026-11-02T10:05:00Z"));
+  assert.ok(!asked.some((a) => a.q.includes("repositoryOwner")), "the home owner's repos are not listed");
+  assert.deepEqual([...new Set(asked.map((a) => a.v.name).filter((n) => n !== undefined))], ["sandbox"], "no other repo is asked about");
+  const stored = await db.get(db.k.selectFrom("items").select("number").where("repo", "=", "sandbox"));
+  assert.equal(stored?.number, 7);
+  assert.equal((await loadSyncState(db)).repos_refreshed_at, refreshed, "the full metadata refresh time stays");
+
+  asked.length = 0;
+  await runSync(db, client, { ...opts, only: ["lab"] }, new Date("2026-11-02T10:06:00Z"));
+  assert.ok(asked.length && asked.every((a) => a.v.owner === "storytold" && a.v.name === "lab"), "an untracked repo is read under the home owner");
+  assert.equal(ownerOf("lab"), "storytold");
+  await assert.rejects(runSync(db, client, { ...opts, only: ["nope"] }, new Date("2026-11-02T10:07:00Z")), /unknown or archived repos: nope/);
+});
+
 test("a tracked repo without an owner is neither read nor written under a guessed owner", async () => {
   const db = await syncDb();
   await db.run(db.k.insertInto("tracked_repos").values({ name: "ownerless", added_by: "t", added_at: "x", pipeline: 1 }));

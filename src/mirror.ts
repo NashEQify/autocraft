@@ -480,7 +480,8 @@ async function syncRepo(db: Db, client: Querier, name: string, full: boolean, hi
 }
 
 // Which repos get their items synced: --repo names (any repo), else every repo
-// with --all, else the tracked ones. `listed` is every non-archived org repo.
+// with --all, else the tracked ones. `listed` is every non-archived org repo, or for a --repo run the named
+// repos found and not archived (refreshNamedRepos).
 export function selectSyncRepos(listed: string[], tracked: string[], opts: { only: string[]; all: boolean }): string[] {
   if (opts.only.length) {
     const missing = opts.only.filter((n) => !listed.includes(n));
@@ -893,11 +894,24 @@ export const REPO_QUERY = `
 query($owner: String!, $name: String!) {
   rateLimit { cost remaining resetAt }
   repository(owner: $owner, name: $name) {
-    name owner { login } visibility defaultBranchRef { name }
+    name owner { login } visibility isArchived defaultBranchRef { name }
     pullRequests(states: OPEN) { totalCount }
     issues(states: OPEN) { totalCount }
   }
 }`;
+
+/**
+ * Writes the repo rows read from GitHub, plus `inside` in the same write, and returns the names written. Names are unique across
+ * owners: a repo already known under another owner is not written. The writer also clears the not-found record of every repo it wrote.
+ */
+async function writeRepoRows(db: Db, repos: (Node & { owner: string })[], inside: () => Promise<void> = async () => {}): Promise<Set<string>> {
+  return new Set(await db.write(async () => {
+    await inside();
+    return await saveRepoList(db, repos.map((r) => ({
+      name: r.name, owner: r.owner, visibility: r.visibility.toLowerCase(), default_branch: r.defaultBranchRef?.name ?? null, open_prs: r.pullRequests.totalCount, open_issues: r.issues.totalCount,
+    })));
+  }));
+}
 
 // Lists the home org's repos. Repos of other owners are tracked one by one by name, never listed;
 // a failure reading one is logged and leaves the rest of the sync alone.
@@ -931,13 +945,8 @@ async function refreshRepoList(db: Db, client: Querier, tracked: string[], faili
       else console.warn(`  ${home!}/${name}: ${(e as Error).message}`);
     }
   }
-  // Names are unique across owners: a repo already known under another owner is left alone. The writer also clears the not-found record of every repo it wrote.
-  const written = new Set(await db.write(async () => {
-    await saveSyncState(db, { repos_refreshed_at: iso(new Date()) });
-    return await saveRepoList(db, repos.map((r) => ({
-      name: r.name, owner: r.owner, visibility: r.visibility.toLowerCase(), default_branch: r.defaultBranchRef?.name ?? null, open_prs: r.pullRequests.totalCount, open_issues: r.issues.totalCount,
-    })));
-  }));
+  // Only this full refresh moves repos_refreshed_at.
+  const written = await writeRepoRows(db, repos, async () => { await saveSyncState(db, { repos_refreshed_at: iso(new Date()) }); });
   for (const r of repos) {
     if (!written.has(r.name)) await fail(r.name, new GithubError(`the name is known under another owner than ${r.owner}`, 0, "NOT_FOUND"));
   }
@@ -945,12 +954,54 @@ async function refreshRepoList(db: Db, client: Querier, tracked: string[], faili
   return [...new Set(repos.map((r: Node) => r.name as string))];
 }
 
+/**
+ * The metadata of the repos a `--repo` run names, and nothing else: each is read by name, a tracked one under its configured owner
+ * and any other under the home owner. Returns the names found, not archived and written; selectSyncRepos reports the rest. A tracked
+ * repo GitHub does not find (or finds under another owner) is recorded as failing like in refreshRepoList; an archived repo or an
+ * untracked name is not. Other GitHub errors end the run. repos_refreshed_at is left alone: this is not the full refresh.
+ */
+async function refreshNamedRepos(db: Db, client: Querier, only: string[], tracked: string[], failing: Set<string>): Promise<string[]> {
+  const fail = async (name: string, e: unknown): Promise<void> => {
+    failing.add(name);
+    await failRepo(db, client, name, e);
+  };
+  const home = homeOwner();
+  const repos: (Node & { owner: string })[] = [];
+  for (const name of [...new Set(only)]) {
+    const isTracked = tracked.includes(name);
+    // `tracked` holds only repos with a known owner (withoutUnknownOwners).
+    const owner = isTracked ? knownOwner(name) : home;
+    if (!owner) continue;
+    let r: Node;
+    try {
+      r = (await client.query(REPO_QUERY, { owner, name })).repository;
+    } catch (e) {
+      if (!(e instanceof GithubError && e.type === "NOT_FOUND")) throw e;
+      if (isTracked) await fail(name, e);
+      continue;
+    }
+    if (!r || r.owner?.login?.toLowerCase() !== owner.toLowerCase()) {
+      if (isTracked) await fail(name, new GithubError("graphql error: repository not found under this owner", 0, "NOT_FOUND"));
+      continue;
+    }
+    if (r.isArchived) continue;
+    repos.push({ ...r, owner });
+  }
+  const written = await writeRepoRows(db, repos);
+  for (const r of repos) {
+    if (!written.has(r.name)) await fail(r.name, new GithubError(`the name is known under another owner than ${r.owner}`, 0, "NOT_FOUND"));
+  }
+  await reloadRepoOwners(db);
+  return repos.filter((r) => written.has(r.name)).map((r) => r.name as string);
+}
+
 /** Repos the last per-repo pass skipped; the org high water waits for them. */
 let syncFailures = 0;
 
 /** Reads the repos one by one. Past the budget (`opts.pastBudget`) it stops between two repos: `stopped`, the rest unread. */
 async function syncPerRepo(db: Db, client: Querier, opts: SyncOpts, tracked: string[], plan: SyncPlan): Promise<{ total: number; stopped: boolean }> {
-  const listed = await refreshRepoList(db, client, tracked, plan.failing);
+  // A --repo run reads the metadata of the named repos only.
+  const listed = opts.only.length ? await refreshNamedRepos(db, client, opts.only, tracked, plan.failing) : await refreshRepoList(db, client, tracked, plan.failing);
   const names = selectSyncRepos(listed, tracked, opts);
   const gone = opts.only.length || opts.all ? [] : tracked.filter((n) => !listed.includes(n));
   if (gone.length) console.log(`tracked but not in the org (archived or renamed): ${gone.join(", ")}`);
@@ -1105,7 +1156,7 @@ export async function reconcileNext(db: Db, client: Querier, now: Date = new Dat
 
 // Runs one sync. `org_high_water` is the newest updatedAt stored, so the next search starts ten
 // minutes before it; a search run moves it page by page as it stores them (syncBySearch). It does not move for --repo
-// runs, and a full re-sync leaves an existing one alone. A poll that stops at its time budget (`opts.pastBudget`) is
+// runs, which read the metadata and items of the named repos only, and a full re-sync leaves an existing one alone. A poll that stops at its time budget (`opts.pastBudget`) is
 // `stopped`: it keeps the high water its stored pages reached, and records nothing that means the poll finished (the repos'
 // high water and synced_at, polled_at, the catch-up, the repo list), so the next run polls on from there.
 export async function runSync(db: Db, client: Querier, opts: SyncOpts, now: Date = new Date()): Promise<SyncResult> {
