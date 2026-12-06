@@ -1,6 +1,7 @@
 // The one retry rule (design 3.5): infra failures 1–3 at a head retry after 1, 5, 15 minutes and do not count as tries; the
 // fourth is wait infra, which ends at INFRA_SAME_MAX ends of a task in a row with one error or INFRA_GIVE_UP_MAX since the newest
-// outcome or stop by asking a person `cannot` (infra-repeats); an end that found no room (NO_ROOM) counts toward neither
+// outcome or stop that went on by asking a person `cannot` (infra-repeats), and for a queued or running task a new head or command
+// (a new `triesSince`) does not reset that count; an end that found no room (NO_ROOM) counts toward neither
 // (a call given back by its bound Task Runner, or a report lost with its session after a restart, retries at
 // once and counts as neither); a fault of AutoCraft's own (FaultEnd) waits for new code at once and counts as neither. Work
 // failures start try 2 at once in a fresh session; two at one head ask failed-twice. A diff that could not be read backs off
@@ -56,7 +57,7 @@ export function retryRule(tries: Tries, end: FailedEnd | InfraEnd | StoppedEnd |
  * scrub keeps (it hides credentials and only this process's home directory): absolute paths show as `<path>`.
  */
 function infraRepeatsText(end: InfraEnd, n: number, same: boolean): string {
-  return `${n} runs at this head ended on the ${end.layer} layer${same ? " with the same error" : ""}, the last with: ${publicError(end.error)}`;
+  return `${n} runs of this task ended on the ${end.layer} layer${same ? " with the same error" : ""}, the last with: ${publicError(end.error)}`;
 }
 
 /** An infra error as public text: one line, credentials hidden, absolute paths replaced. */

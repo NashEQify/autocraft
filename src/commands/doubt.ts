@@ -1,5 +1,5 @@
 // What keeps a reading of a person's text from running: negation, hedges, questions, conditions and later times, and after an entry
-// word's colon the clauses about the process rather than the code. The exact match (parse.ts) uses colonEnd on `fix-up: <words>`;
+// word's colon the clauses about the process rather than the code. The exact match (parse.ts) uses colonEnd on a merge's colon tail and a close's comment;
 // the router (read.ts) uses hedged and instructionsInDoubt before a reading runs without asking. Pure; no Node imports.
 
 /** Inline code is the person's words about the code, never about the process. */
@@ -46,7 +46,7 @@ export function hedged(text: string): boolean {
   return GUARD.test(s) || MEANING_WORDS.test(s) || LATER.test(s) || s.toLowerCase().split(/[^\p{L}']+/u).some((w) => CONDITION.test(w));
 }
 
-// After an entry word's colon a clause about the code is the person's instructions, whatever words it uses ("merge the two layers",
+// After a merge or close colon a clause about the code is the person's instructions, whatever words it uses ("merge the two layers",
 // "we keep both rows"); only a clause about the process counts: the merge, waiting or holding, keeping the item open, a person looking
 // or approving first, or a time. One that clearly puts the merge off ("we'll merge it later", "let me look before it goes in") keeps the
 // work from merging; any other ("then merge", "once CI is green", "don't wait for me") leaves the end open. Code words err toward the

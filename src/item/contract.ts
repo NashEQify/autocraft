@@ -412,7 +412,7 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * `repin`); a yes tries the merge, and so the repin, again.
  */
 /**
- * `infra-repeats`: a task's runs at one head kept ending on infrastructure (INFRA_SAME_MAX in a row with one error, or
+ * `infra-repeats`: a task's runs kept ending on infrastructure (INFRA_SAME_MAX in a row with one error, or
  * INFRA_GIVE_UP_MAX in all, src/task/contract.ts); a yes or a new head tries again, and so does new code or the recovery of the
  * cause's `layer` once (next.ts causeHolds).
  */
@@ -677,10 +677,11 @@ export type Tries = {
   /** Runs that ended because the diff could not be read (UnreadEnd), and the newest one's reason when it is the newest run. */
   unread?: number; lastUnread?: string;
   /**
-   * The infra bound's counts (src/task/retry.ts). `infraBound`: the counted infra ends since the newest outcome or stop.
+   * The infra bound's counts (src/task/retry.ts). `infraBound`: the counted infra ends since the newest outcome or stop that
+   * went on; for a queued or running task its ends before `since` count too.
    * `sameInfra`: the newest of them in a row with one error (infraErrorKey), with that key, how many, and the task of the newest.
    * A new task starts its own streak unless `carries`: that task ended at the bound, so the try after its question goes on with
-   * the streak and the same error asks again. Ends that found no room (NO_ROOM) count toward neither; an outcome or a stop ends both.
+   * the streak and the same error asks again. Ends that found no room (NO_ROOM) count toward neither; an outcome or a stop that went on ends both.
    */
   infraBound?: number;
   sameInfra?: { key: string; n: number; taskId: number; carries?: true };

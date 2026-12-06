@@ -50,9 +50,10 @@ export type RouteView = { snapshot: RunnerSnapshot; accepted: Record<Tier, strin
 
 /**
  * The runners, the accepted models and the runs about to take a slot of each login: a live run whose current call is queued and not
- * yet leased, whose workspace is ready before its first call, or claimed in the last few minutes with neither (liveRunLanes `calling`). Max calls at once bounds model calls: a
- * leased call counts among the leases, and a run that waits for its workspace or works between calls (a build, a check, a push)
- * takes no slot; the lease (src/remote/calls.ts) stays the hard cap. A person's own `do` on their own runner runs in its own lane
+ * yet leased, whose workspace is ready before its first call, or claimed in the last few minutes with neither (liveRunLanes `calling`).
+ * A run in its passes holds a slot of its login only while one of its pass calls is still queued there. Max calls at once bounds
+ * model calls: a leased call, main or pass, counts among the leases, and a run that waits for its workspace, works between calls
+ * (a build, a check, a push) or whose pass calls are all leased or finished takes no slot; the lease (src/remote/calls.ts) stays the hard cap. A person's own `do` on their own runner runs in its own lane
  * and takes no slot.
  */
 export async function loadRouteView(db: Db, nowMs: number): Promise<RouteView> {
@@ -886,8 +887,12 @@ const GIVE_BACK_CHECK_MS = 15_000;
  * runner refreshing its login or holding for its reserve (quota-held) with a known end (heldUntil) keeps the call instead, with
  * no give-back, while that end comes before the call's time in the queue (`queuedMs`, given to the check) reaches `holdMs`; at
  * that limit a call that was kept goes back at once, and an end that passes without the runner taking calls again starts the
- * GIVE_BACK_AFTER_MS wait (a runner that stops taking calls during the hold starts it from then). Given back, the run ends as infra on the
- * runner layer, and the task is bound again at once to whichever runner can take it then (src/task/retry.ts). `gaveBack`, called
+ * GIVE_BACK_AFTER_MS wait (a runner that stops taking calls during the hold starts it from then). A call kept because its runner
+ * is full (`full`: busy or at its Max calls at once at every look, the last taken at the limit by `look`; never on the own lane,
+ * which uses no slots) goes back when the caller's queue limit is reached (awaitCall's `maxWaitMs`), and that give-back counts
+ * toward no cool-off: a full runner is not at fault. (The check looks without the runs bound to the login that have no call yet,
+ * so it never reads a login as reserved for them.) Given back, the run ends
+ * as infra on the runner layer, and the task is bound again at once to whichever runner can take it then (src/task/retry.ts). `gaveBack`, called
  * once the call is withdrawn, counts the give-back as a drop of the credentials at fault (loginState `fault`: offline, not ready,
  * quota-held, not claiming; not a missing model or a login refresh) toward their cool-off (noteDrops), so a runner that keeps
  * giving calls back stops being bound new ones.
@@ -895,17 +900,24 @@ const GIVE_BACK_CHECK_MS = 15_000;
 export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, lane: ReturnType<typeof runLane> = "slots", holdMs = 0): GiveBack {
   // `since`: when the runner's inability began that the GIVE_BACK_AFTER_MS wait counts from; `ended`: the end of the last hold the
   // call was kept for, until the runner takes calls again; `kept`: that end while the last check kept the call.
+  // `allFull` and `last`: whether every look found the login full (a slot lane's slots all in use or at its Max calls at once), and
+  // the last look's state ("ok" or why not; null before any look). The own lane uses no slots: it is never full, and reads "ok".
   let since: number | null = null, checked = -Infinity, why: RunnerWhy | null = null, fault: CoolRunner[] = [], until: number | null = null, ended: number | null = null, kept: number | null = null;
+  let allFull = true, last: RunnerWhy | "ok" | null = null;
+  const look = async (nowMs: number) => {
+    checked = nowMs;
+    const [snapshot, accepted] = await db.together(() => Promise.all([loadRunnerSnapshot(db, nowMs), acceptedModels(db)]));
+    const st = loginState({ snapshot, accepted, pending: new Map(), interactivePending: new Map(), now: nowMs }, login, repo, [tier], lane === "interactive" ? "interactive" : "slots");
+    const slotsFull = !st.ok && full(st.why);
+    allFull = allFull && slotsFull && lane !== "own";
+    last = st.ok || (slotsFull && lane === "own") ? "ok" : st.why;
+    why = st.ok || full(st.why) ? null : st.why;
+    fault = !st.ok && st.fault ? st.fault : [];
+    until = why === "login-refresh" || why === "quota-held" ? heldUntil(snapshot, login, nowMs) : null;
+    if (why === null) { since = null; ended = null; }
+  };
   return Object.assign(async (nowMs: number, queuedMs = 0) => {
-    if (nowMs - checked >= GIVE_BACK_CHECK_MS) {
-      checked = nowMs;
-      const [snapshot, accepted] = await db.together(() => Promise.all([loadRunnerSnapshot(db, nowMs), acceptedModels(db)]));
-      const st = loginState({ snapshot, accepted, pending: new Map(), interactivePending: new Map(), now: nowMs }, login, repo, [tier], lane === "interactive" ? "interactive" : "slots");
-      why = st.ok || full(st.why) ? null : st.why;
-      fault = !st.ok && st.fault ? st.fault : [];
-      until = why === "login-refresh" || why === "quota-held" ? heldUntil(snapshot, login, nowMs) : null;
-      if (why === null) { since = null; ended = null; }
-    }
+    if (nowMs - checked >= GIVE_BACK_CHECK_MS) await look(nowMs);
     const holds = why === "login-refresh" || why === "quota-held";
     const end = holds && until !== null && until > nowMs && queuedMs < holdMs && until - nowMs <= holdMs - queuedMs ? until : null;
     kept = end;
@@ -923,6 +935,10 @@ export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, l
     if (holds && ended !== null && holdMs > 0 && queuedMs >= holdMs) return reason;
     return nowMs - since >= GIVE_BACK_AFTER_MS ? reason : null;
   }, {
+    login,
+    look,
+    full: () => checked !== -Infinity && allFull,
+    state: () => last,
     holding: () => kept !== null,
     holdEnd: () => kept,
     unable: () => why !== null || checked === -Infinity,
@@ -940,7 +956,13 @@ const WHY_WORDS: Partial<Record<RunnerWhy, string>> = { offline: "offline", "not
  * giveBackCheck's check, given the time and the call's time in the queue so far; `unable`: the bound runner could not take the
  * call at the last look (or none was made yet), so the wait may end in a give-back; `holding`: the last check kept the call for
  * the known end of its runner's login refresh or usage hold (heldUntil), so the wait ends in no give-back before that end; `holdEnd`:
- * that end, else null;
+ * that end, else null; `look`: looks now, whatever the time since the last look; `full`: every look found the bound runner full
+ * (busy or at its Max calls at once; never for the own lane), so a call still queued at the caller's wait limit goes back
+ * without counting toward a cool-off; `state`: the login's state at the last
+ * look, "ok" or why it could not take the call (null before any look); `login`: the login the call is bound to;
  * `gaveBack`: records the give-back of the withdrawn call.
  */
-export type GiveBack = ((nowMs: number, queuedMs?: number) => Promise<string | null>) & { unable: () => boolean; holding: () => boolean; holdEnd: () => number | null; gaveBack: (callId: number, nowMs: number) => Promise<void> };
+export type GiveBack = ((nowMs: number, queuedMs?: number) => Promise<string | null>) & {
+  login: string; look: (nowMs: number) => Promise<void>; full: () => boolean; state: () => RunnerWhy | "ok" | null; unable: () => boolean; holding: () => boolean; holdEnd: () => number | null;
+  gaveBack: (callId: number, nowMs: number) => Promise<void>;
+};

@@ -252,10 +252,10 @@ test("on an item approved for merge, a reading that runs a fix merges after it: 
   assert.equal(free.kind, "applied");
   assert.equal((await send(words, world(rowOf(approved), null), {}, { readers: asFix })).kind, "ambiguous");
 
-  // Instructions after a colon that put the merge off run the fix and take the item off the merge until a person approves again.
+  // Words after a work word's colon are the instructions as written: they never take the item off the merge.
   const waits = world(rowOf(approved), null);
   assert.equal((await send("fix-up: rename the helper, let me look before it goes in", waits)).kind, "applied");
-  assert.equal(waits.now().row.approved, null);
+  assert.notEqual(waits.now().row.approved, null);
 
   // Jev chose none and Haiku reads a merge that Jev scores low: proposed, not run.
   const low = world(rowOf(), null);
