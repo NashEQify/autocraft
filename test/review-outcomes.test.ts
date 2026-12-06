@@ -2,9 +2,8 @@
 // its author can finish.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { findingsOf } from "../src/task/kinds/review.ts";
 import { reviewBeforeRun, type ReviewContextDeps } from "../src/task/review/context.ts";
-import { orGit } from "../src/task/review/own-diffs.ts";
+import { cachedOrGit } from "../src/task/review/own-diffs.ts";
 import { reviewPrompt } from "../src/task/review/prompts.ts";
 import { PR_DIFF_PATH } from "../src/task/workspace.ts";
 import { liftPostMergeTrips } from "../src/item/merge-breaker.ts";
@@ -16,6 +15,8 @@ import { ensureItemRow, insertEventLine } from "../src/data/item/index.ts";
 import { loadTrips, tripStage } from "../src/data/control/index.ts";
 import { redMainBranch, redMainIntentKey } from "../src/item/red-main.ts";
 import { endRun, insertRun, insertTask, moveTask, triesAt } from "../src/data/task/index.ts";
+import { runTask, TaskStoppedError, type SessionDeps } from "../src/task/session.ts";
+import { findingsOf, reviewKind } from "../src/task/kinds/review.ts";
 import { loadOwners } from "../src/owners.ts";
 import { testDatabase } from "./test-db.ts";
 import { causeHolds, next, queuedHold, UNCOVERED_REASON } from "../src/item/next.ts";
@@ -233,11 +234,41 @@ test("a diff neither GitHub nor git gives backs off with its reason named, and t
 });
 
 test("a PR diff read whose head moved since the task started throws HeadMovedError instead of ending as unread", async () => {
-  // GitHub's read at a head the PR has left, through the git fallback the review reads with: no git read, and the move stays marked.
+  // GitHub's read at a head the PR has left, through the cached git fallback the review reads with: no git read, and the move stays marked.
   const ghMoved = async () => ({ ok: false as const, tooLarge: false, error: `head moved to ${HEAD.slice(0, 7)} since ${LATER.slice(0, 7)}`, moved: HEAD });
-  const prDiff = async () => await orGit(ghMoved, async () => { throw new Error("git is not read for a moved head"); })(REPO, 7, LATER);
-  // No RunEnd comes back, so nothing adds to tries.unread and no `cannot` question is asked; runTask ends it as a head move.
+  const prDiff = async () => await cachedOrGit(REPO, 7, LATER, ghMoved, async () => { throw new Error("git is not read for a moved head"); });
+  // No RunEnd comes back, so nothing adds to tries.unread and no `cannot` question is asked.
   await assert.rejects(reviewBeforeRun({} as Db, task(), deps({ prDiff })), (e: unknown) => e instanceof HeadMovedError && e.from === LATER && e.head === HEAD);
+});
+
+test("a review whose head moved is stopped with no try when its task was cancelled, and otherwise ends as a github infra failure that cancels it instead of retrying at the stale head", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  const item = { repo: REPO, number: 7 };
+  const review = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: LATER }, NOW);
+  const run = await insertRun(db, { taskId: review.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: NOW });
+  const running = { ...review, state: "running" as const };
+  const inputs = {
+    item: async () => ({ title: "T", body: "", comments: [] }), parts: async () => [], question: async () => null, isPr: async () => true,
+    prDiff: async () => ({ ok: false as const, tooLarge: false, error: "head moved", moved: HEAD }), ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
+  };
+  const sessionDeps = (state: "running" | "cancelled"): SessionDeps => ({
+    turn: async () => { throw new Error("the session is not asked"); },
+    workspace: { async workspaceFor() { throw new Error("no workspace"); }, async placeInputs() {}, async readChange() { return null; }, async releaseWorkspace() {} },
+    gate: async () => { throw new Error("no gate"); }, recordGate: async () => {}, taskState: async () => state, inputs,
+  });
+  await assert.rejects(runTask(db, running, run, reviewKind, sessionDeps("cancelled")), (e: unknown) => e instanceof TaskStoppedError, "a cancelled review stops");
+  const end = await runTask(db, running, run, reviewKind, sessionDeps("running"));
+  await t.close();
+  assert.ok(end.end === "infra" && end.layer === "github" && end.error.includes("head moved"), `ended ${end.end}`);
+
+  // The reducer does not retry it at the head the PR has left: the task is cancelled, with no infra failure counted and no question.
+  const ended = (live: string) => applyIntent(row(), { item, at: NOW, kind: "run-ended", taskId: review.id, runId: run.id } as ItemEvent,
+    { facts: pr({ github: { ...pr().github, head: live } }), task: running, end });
+  const moved = ended(HEAD);
+  assert.equal(moved.moves.find((m) => m.id === review.id)?.patch.state, "cancelled");
+  assert.ok(!moved.asks.length);
+  assert.equal(ended(LATER).moves.find((m) => m.id === review.id)?.patch.state, "queued", "at the head it started at, a github failure is retried as before");
 });
 
 test("changed files a review did not read keep a head off the automatic rule until a later review reads them all; a person's approval merges", () => {

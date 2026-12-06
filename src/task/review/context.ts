@@ -109,8 +109,9 @@ async function deltaOf(db: Db, task: Task, deps: ReviewContextDeps): Promise<Del
 /**
  * Before a review's seed, with no pod: the diff a pull request's review judges (the PR's at the head, or what a merge landed) is read, and one that
  * neither GitHub nor git gives at the head ends the run as UnreadEnd (the item's named wait, then a `cannot` question). A head that
- * moved since the task started is no unread diff: the read throws HeadMovedError, which runTask ends as a stop with no try when the
- * head-moved event cancelled the task, or as headMovedEnd's github-layer end. For a delta review,
+ * moved since the task started is no unread diff: the read throws HeadMovedError. When the head-moved event cancelled the task,
+ * runTask rethrows its stop and no try is counted; otherwise it ends the run as headMovedEnd's github-layer end, on which the
+ * reducer cancels a review of a head the PR has left. For a delta review,
  * commits that leave the PR's own diff as it was (a merge of the base branch, a rebase) are accepted with no model call (owner,
  * 11-26). Every other review runs, whatever the size of its change.
  */

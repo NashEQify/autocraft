@@ -509,8 +509,11 @@ export type UnreadEnd = { end: "unread"; head: string; error: string };
 export type RunEnd = OutcomeEnd | FailedEnd | InfraEnd | StoppedEnd | FaultEnd | UnreadEnd;
 
 /**
- * The PR's head is no longer the one the task started at (`from`): no retry at `from` reads its diff. runTask ends the run as
- * stopped with no try when the head-moved event cancelled the task, otherwise with headMovedEnd (src/task/session.ts).
+ * The PR's head is no longer the one the task started at (`from`): no retry at `from` reads its diff. When the head-moved event
+ * cancelled the task, runTask rethrows its stop (TaskStoppedError), which the job records as a runner-layer end that the
+ * reducer ignores as the task no longer runs: no try. Otherwise runTask ends the run with headMovedEnd (src/task/session.ts),
+ * a github-layer infra end; for a review whose head the PR has left, the reducer cancels the task on that end instead of
+ * retrying it at the stale head, and the review of the live head follows.
  */
 export class HeadMovedError extends Error {
   readonly from: string;
