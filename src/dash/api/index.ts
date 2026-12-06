@@ -44,7 +44,6 @@ import * as v2Queue from "./v2/queue.ts";
 import * as v2Agents from "./v2/agents.ts";
 import * as v2Stats from "./v2/stats.ts";
 import * as v2Overview from "./v2/overview.ts";
-import * as v2Monitor from "./v2/monitor.ts";
 import * as v2Github from "./v2/github.ts";
 import * as v2Events from "./v2/events.ts";
 import * as v2Request from "./v2/request.ts";
@@ -190,7 +189,6 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     scoped(get("/api/v2/stats/cost", v2Stats.cost)),
     scoped(get("/api/v2/stats/rates", v2Stats.rates)),
     scoped(get("/api/v2/overview", v2Overview.get)),
-    scoped(get("/api/v2/monitor", v2Monitor.get)),
     post("/api/v2/request", v2Request.send),
     post("/api/v2/items/:repo/:n/withdraw", v2Request.withdraw),
     get("/api/mcp/tokens", mcp.tokens),

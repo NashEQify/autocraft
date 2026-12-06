@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import type { EvalFacts, MonitorFacts } from "../src/data/eval/index.ts";
 import { detectMonitor } from "../src/eval/detect-monitor.ts";
-import { findProblems } from "../src/eval/monitor.ts";
+import { findProblems, monitorLines } from "../src/eval/monitor.ts";
 import { runEval, type EvalDeps } from "../src/eval/run.ts";
 import { loadEvalCauses } from "../src/data/eval/index.ts";
 import { setEvalRepo } from "../src/eval/schedule.ts";
@@ -282,4 +282,39 @@ test("a running job, task or call is stalled only past the bound its own history
   const call = (leaseTimeoutMs: number | null): MonitorFacts["leasedCalls"][number] => ({ id: 4, step: "review", promptId: "review.opus", repo: "app", leasedAt: NOW - H, startedAt: NOW - H, timeoutMs: 3 * H, leaseTimeoutMs, refs: [] });
   assert.deepEqual(keys({ ...noMonitor(), leasedCalls: [call(null)] }), []);
   assert.deepEqual(keys({ ...noMonitor(), leasedCalls: [call(20 * M)] }), ["stalled:call:review.opus"]);
+});
+
+test("the text report prints each distinct evidence note once and no evidence under a folded problem, and keeps every key and item", () => {
+  const note = "head moved to ac10a56 since e3784f7";
+  const ref = (n: number) => ({ repo: "app", number: n });
+  const evidence = [5, 6, 5].map((n, i) => ({ id: `task:${i}`, at: iso(NOW - (i + 1) * H), note, ref: ref(n), link: `/items/app/${n}` }));
+  const rule = "A task fails again and again on one step.";
+  const finding = (key: string, blocked: number[], folded: MonitorFinding[]): MonitorFinding => ({
+    key, detector: "task-failed", rule, summary: `3 pieces of evidence: ${rule}`, impact: 9, blocked: blocked.map(ref), blockedCount: blocked.length,
+    ageMs: 3 * H, firstSeen: iso(NOW - 3 * H), lastSeen: iso(NOW - H), count: 3, evidence, link: "/items/app/5", folded,
+  });
+  const child = finding("infra:diff-unread:app#5", [5, 7], []);
+  const lines = monitorLines({ findings: [finding("task-failed:review:app#5", [5, 6], [child])], trains: [], unread: [] }, NOW);
+  const text = lines.join("\n");
+  assert.equal(text.split(note).length - 1, 1, text);
+  const at = lines.findIndex((l) => l.includes(child.key));
+  assert.ok(at >= 0, text);
+  assert.ok(lines.slice(at + 1).every((l) => !l.includes(note)), text);
+  for (const s of ["task-failed:review:app#5", "infra:diff-unread:app#5", "app#5", "app#6", "app#7"]) assert.ok(text.includes(s), `${s} missing:\n${text}`);
+  assert.ok(!text.includes(rule) && !text.includes("pieces of evidence"), text);
+});
+
+test("the text report says when its notes are from the newest pieces only, and a folded problem lists only the items its parent does not block", () => {
+  const ref = (n: number) => ({ repo: "app", number: n });
+  const evidence = Array.from({ length: 10 }, (_, i) => ({ id: `task:${i}`, at: iso(NOW - (i + 1) * M), note: "same note", ref: ref(1), link: null }));
+  const finding = (key: string, blocked: number[], count: number, more: MonitorFinding["outside"], folded: MonitorFinding[]): MonitorFinding => ({
+    key, detector: "task-failed", rule: "r", summary: "s", impact: 9, blocked: blocked.map(ref), blockedCount: count, ageMs: H, firstSeen: iso(NOW - H), lastSeen: iso(NOW - M),
+    count: 25, evidence, link: null, folded, ...(more ? { outside: more } : {}),
+  });
+  const covered = finding("child:covered", [1, 2], 60, { items: [], count: 0 }, []);
+  const apart = finding("child:apart", [1, 9], 3, { items: [ref(9)], count: 3 }, []);
+  const text = monitorLines({ findings: [finding("parent", [1, 2], 70, undefined, [covered, apart])], trains: [], unread: [] }, NOW).join("\n");
+  assert.ok(text.includes("notes of the newest 10 of 25 pieces:"), text);
+  assert.ok(/child:covered.*\n/.test(text) && !/child:covered[^\n]*also blocks/.test(text), text);
+  assert.ok(/child:apart[^\n]*also blocks app#9 and 2 more/.test(text), text);
 });
