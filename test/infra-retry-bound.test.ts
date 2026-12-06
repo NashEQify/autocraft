@@ -195,10 +195,11 @@ test("a live task's infra bound is not reset by a moved `since` or by a stop its
     const run = await insertRun(db, { taskId: fix.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: minute(at) });
     const tries = (await triesAt(db, item, HEAD, since)).fix!;
     if (ends === 8) afterMove = tries;
-    const it = lost(fix, run.id, errors[ends % 2]!, tries, "github");
+    const error = errors[ends % 2]!;
+    const it = lost(fix, run.id, error, tries, "github");
     ends++;
     if (it.asks.length) asked = it;
-    else await endRun(db, run.id, { end: "infra", layer: "github", error: errors[ends % 2]! }, { at: minute(++at) });
+    else await endRun(db, run.id, { end: "infra", layer: "github", error }, { at: minute(++at) });
   }
   await t.close();
   assert.ok(afterMove && afterMove.infra < (afterMove.infraBound ?? 0), "the backoff series starts over at the new `since` while the bound keeps counting");
@@ -233,4 +234,25 @@ test("an outcome end or a stop the next run went on from still resets a live tas
     assert.ok((after.infraBound ?? 0) < (before.infraBound ?? 0), `${which}: the bound counts only the ends after it`);
     assert.ok(!it.asks.some((a) => a.kind === "cannot"), `${which}: the end after it does not ask`);
   }
+});
+
+test("a stop that went on stays so when a later run marks the same stop dropped", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  const fix = await insertTask(db, { item, kind: "fix", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, NOW);
+  let at = 0;
+  for (let i = 0; i < 8; i++) {
+    const run = await insertRun(db, { taskId: fix.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: minute(at) });
+    await endRun(db, run.id, { end: "infra", layer: "github", error: ["GitHub answered 502 Bad Gateway", "GitHub API timed out"][i % 2]! }, { at: minute(++at) });
+  }
+  const stop = await insertRun(db, { taskId: fix.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: minute(at) });
+  await endRun(db, stop.id, { end: "stopped", limit: "idle", error: "no progress", note: "" }, { at: minute(++at) });
+  await markStop(db, stop.id, true);
+  const run = await insertRun(db, { taskId: fix.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: minute(at) });
+  await endRun(db, run.id, { end: "infra", layer: "github", error: "GitHub answered 502 Bad Gateway" }, { at: minute(++at) });
+  // The next run looks at the same pending stop again, and its workspace is gone.
+  await markStop(db, stop.id, false);
+  const tries = (await triesAt(db, item, HEAD, null)).fix!;
+  await t.close();
+  assert.equal(tries.infraBound, 1, "the bound counts only the end after the stop that went on");
 });

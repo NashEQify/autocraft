@@ -549,7 +549,7 @@ export const INFRA_BACKOFF_MS: readonly number[] = [60_000, 5 * 60_000, 15 * 60_
 /** The infra failure at one head that finds no retry left and gives wait infra. */
 export const INFRA_FAILURES_MAX = INFRA_BACKOFF_MS.length + 1;
 /**
- * Where infra retries at one head end: the INFRA_SAME_MAX-th infra end of one task in a row with the same error (infraErrorKey),
+ * Where a task's infra retries end: the INFRA_SAME_MAX-th infra end of one task in a row with the same error (infraErrorKey),
  * or the INFRA_GIVE_UP_MAX-th infra end of any kind since the newest outcome or stop that went on, ends the task and asks a person
  * `cannot` (rule `infra-repeats`). A dropped or pending stop does not reset the count, nor does a new head or command (a new
  * `triesSince`) while the task stays queued or running. Past the backoff series a task on a layer with a health check runs again

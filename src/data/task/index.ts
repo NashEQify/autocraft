@@ -562,11 +562,14 @@ export async function taskStops(db: Db, taskId: number, exclude: number | null =
   return stopsOfRuns(await runsOf(db, taskId), exclude);
 }
 
-/** Marks whether the task's next run went on from a stop's workspace (StoppedEnd.wentOn). 1 statement. */
+/**
+ * Marks whether the task's next run went on from a stop's workspace (StoppedEnd.wentOn). A stop that went on stays so: the run
+ * after an infra end looks at the same pending stop again, and its workspace may be gone by then. 1 statement.
+ */
 export async function markStop(db: Db, runId: number, wentOn: boolean): Promise<void> {
   const q = queryDb(db);
   await db.write(async () => await q.run(q.k.updateTable("task_runs").set({ layer: wentOn ? STOP_LAYERS.wentOn : STOP_LAYERS.dropped })
-    .where("id", "=", runId).where("end_kind", "=", "infra").where(kx.inList(db, "layer", STOPPED_LAYERS))));
+    .where("id", "=", runId).where("end_kind", "=", "infra").where(kx.inList(db, "layer", STOPPED_LAYERS.filter((l) => l !== STOP_LAYERS.wentOn)))));
 }
 
 /** The tasks of the runs claimed by a Task Runner, not ended and with no workspace recorded yet, by id. 1 statement; joins a wave. */

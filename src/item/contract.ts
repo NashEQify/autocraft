@@ -412,7 +412,7 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * `repin`); a yes tries the merge, and so the repin, again.
  */
 /**
- * `infra-repeats`: a task's runs at one head kept ending on infrastructure (INFRA_SAME_MAX in a row with one error, or
+ * `infra-repeats`: a task's runs kept ending on infrastructure (INFRA_SAME_MAX in a row with one error, or
  * INFRA_GIVE_UP_MAX in all, src/task/contract.ts); a yes or a new head tries again, and so does new code or the recovery of the
  * cause's `layer` once (next.ts causeHolds).
  */

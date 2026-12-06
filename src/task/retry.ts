@@ -57,7 +57,7 @@ export function retryRule(tries: Tries, end: FailedEnd | InfraEnd | StoppedEnd |
  * scrub keeps (it hides credentials and only this process's home directory): absolute paths show as `<path>`.
  */
 function infraRepeatsText(end: InfraEnd, n: number, same: boolean): string {
-  return `${n} runs at this head ended on the ${end.layer} layer${same ? " with the same error" : ""}, the last with: ${publicError(end.error)}`;
+  return `${n} runs of this task ended on the ${end.layer} layer${same ? " with the same error" : ""}, the last with: ${publicError(end.error)}`;
 }
 
 /** An infra error as public text: one line, credentials hidden, absolute paths replaced. */
