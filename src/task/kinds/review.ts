@@ -128,16 +128,21 @@ export function conflictsOf(v: unknown, statements: readonly string[]): Statemen
   return out;
 }
 
+/** The commands text of a report: a string, or a list of strings joined as one; null for anything else. */
+function commandsText(v: unknown): string | null {
+  return Array.isArray(v) && v.every((x) => typeof x === "string") ? v.join(", ") : typeof v === "string" ? v : null;
+}
+
 /**
  * The commands a report names, written as a maintainer would write them ("fix 3, then merge"); a list of such texts is read as
- * one. Null when the text is not plain commands, or is only a yes. The text is read up to the parser's own limit, the one a
- * maintainer's commands have, so an `implement:` or `plan:` with long instructions reaches the next task whole; shortening is
- * only for where the recommendation is shown (closingLine).
+ * one. Null when the text is not plain commands, is only a yes, or is longer than the parser's own limit (COMMAND_TEXT_MAX, the
+ * one a maintainer's commands have): the text is never cut, so an `implement:` or `plan:` reaches the next task whole or not at
+ * all. Shortening is only for where the recommendation is shown (closingLine).
  */
 export function commandsFrom(v: unknown, repo: string): Command[] | null {
-  const s = Array.isArray(v) && v.every((x) => typeof x === "string") ? v.join(", ") : typeof v === "string" ? v : null;
-  if (!s?.trim()) return null;
-  const p = parse(s.slice(0, COMMAND_TEXT_MAX), { repo, titles: true });
+  const s = commandsText(v);
+  if (!s?.trim() || s.length > COMMAND_TEXT_MAX) return null;
+  const p = parse(s, { repo, titles: true });
   if (p.kind === "ambiguous") return null;
   const c = commandsOf(p, { repo, parts: null });
   return c.length && !c.some((x) => x.word === "yes") ? c : null;
@@ -279,8 +284,8 @@ export function reviewPost(task: Task, r: TaskResult): string {
  * The run's end from the session's report. A review never pushes. `nothing-to-do` is read as a reply (a review that found
  * nothing has replied; for a delta review, unless it says otherwise, the commits are accepted). A delta review that does not
  * say whether the commits are accepted, a decision without a readable question, an issue review with no recommendation whose
- * text and commands read, or an issue review whose recommendation names work beside a backlog, ask-author, hold or release,
- * fails the try.
+ * text and commands read (one whose commands are over COMMAND_TEXT_MAX says so), or an issue review whose recommendation names
+ * work beside a backlog, ask-author, hold or release, fails the try.
  */
 export function reviewEnd(task: Task, report: SessionReport, input?: SessionInput): RunEnd {
   const scope = scopeOf(task);
@@ -303,6 +308,8 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
     // would stop at it); a fresh review is tried instead.
     if (scope === "issue" && !rec && report.outcome !== "needs-decision") {
       const o = raw.recommendation as Record<string, unknown> | null;
+      const written = o && typeof o === "object" ? commandsText(o.commands ?? o.command) : null;
+      if (written && written.length > COMMAND_TEXT_MAX) return failed(`an issue review's recommended commands are longer than the ${COMMAND_TEXT_MAX} characters a command takes`, result);
       const read = o && typeof o === "object" ? commandsFrom(o.commands ?? o.command, repo) : null;
       if (read && issueDecision(read).length) return failed("an issue review's recommendation had no text", result);
       return failed(`an issue review gave no recommendation whose commands read${unreadCommands(raw.recommendation)}`, result);

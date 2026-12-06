@@ -10,7 +10,8 @@ import { applyIntent } from "../src/item/reduce.ts";
 import { reviewKind } from "../src/task/kinds/review.ts";
 import { planPrompt } from "../src/task/kinds/plan.ts";
 import { implementPrompt } from "../src/task/kinds/implement.ts";
-import { withInstructions } from "../src/commands/apply.ts";
+import { recommendedImplement, withInstructions } from "../src/commands/apply.ts";
+import { COMMAND_TEXT_MAX } from "../src/commands/parsed.ts";
 import { DELTA_PATH } from "../src/task/review/prompts.ts";
 import type { Db } from "../src/db/index.ts";
 import { codeBody } from "../src/prompts/index.ts";
@@ -145,8 +146,9 @@ test("an issue review's implement instructions longer than the display limits re
   const implement = end.result.recommendation?.commands.find((c) => c.word === "implement");
   assert.equal(implement?.word === "implement" ? implement.instructions : undefined, long, "the instructions are not cut");
 
-  const parts = withInstructions([], long);
-  assert.equal(parts.filter((p) => p.state === "planned").length, 1);
+  // The hand-off as src/commands/apply.ts makes it: the stored recommendation's implement gives the planned part.
+  const parts = withInstructions([], recommendedImplement(end.result.recommendation)?.instructions);
+  assert.equal(parts.filter((p) => p.state === "planned").length, 1, "the recommendation's implement gives one planned part");
   const input = (kind: Task["kind"]): SessionInput => ({
     task: { ...issueTask, id: 2, kind, scope: null }, item: { title: "Store the lease", body: "", comments: [] }, diff: null, ciLogs: [], instruction: "",
     parts, ownerStatements: [], earlier: null, context: null,
@@ -158,4 +160,14 @@ test("an issue review's implement instructions longer than the display limits re
   const line = (end.result.reply ?? "").split("\n").find((l) => l.startsWith("Recommendation:")) ?? "";
   assert.ok(line.endsWith("…"), "the posted review still shortens its recommendation");
   assert.ok(!(end.result.reply ?? "").includes(words.trim()));
+});
+
+test("an issue review whose recommended commands are over the limit a command takes fails the try instead of passing on cut instructions", () => {
+  const issueTask: Task = { ...task, scope: "issue", trigger: {}, headAtStart: null };
+  const over = `implement: ${"Read the lease row and store its cut. ".repeat(200)}`;
+  assert.ok(over.length > COMMAND_TEXT_MAX);
+  const report = JSON.parse(JSON.stringify({ outcome: "replied", summary: "The bug is real.", recommendation: { text: "Implement it.", commands: over } })) as SessionReport;
+  const end = reviewKind.end(issueTask, report);
+  assert.ok(end.end === "outcome" && end.outcome === "failed");
+  assert.match(end.why, new RegExp(`longer than the ${COMMAND_TEXT_MAX} characters`));
 });
