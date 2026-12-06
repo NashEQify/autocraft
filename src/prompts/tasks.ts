@@ -227,12 +227,17 @@ const LENS_TEXT: Record<ReviewLens, string> = {
   specs: "Specs and documents. When the change adds or edits a spec, plan, design note, README, doc comment or other document, check that its statements agree with each other (a step against a requirement, a table against the text) and with the code, and that code the change touches still matches the documents that describe it.",
   contracts: "Contracts of dependencies and tools. For each library function, crate, action, command-line tool, installer or file format the change calls or configures, open its source (in the tree, a vendored copy, or the crate sources under /work/cargo) or its documentation and check that the change uses it as its contract says: arguments, defaults, limits, flags, error cases, the environment it reads, what it caches and hashes.",
   build: "Build and CI configuration. Workflow files, build scripts, manifests, cache keys, features and environment: every job and step gets the inputs and environment it needs, cache keys hash what the build reads, conditions and shell options (`set -e`, pipes, exit codes, quoting) behave as the change expects, and every platform and target it names still builds.",
-  correctness: "General correctness. Logic, arithmetic and overflow, casts, indexing and slicing, ordering, off-by-one and inverted conditions, state kept in sync across copies, data written and read back the same way, and whether the change does what its title and body say.",
+  correctness: "General correctness. Logic, arithmetic and overflow, casts, indexing and slicing, ordering, off-by-one and inverted conditions, state kept in sync across copies, data written and read back the same way, and whether the change does what its title and body say. Names, IDs, keys and tags mapped into one namespace: every source that writes there (generated, mapped, user-given) is reserved against the others, duplicate IDs in the input are handled, and nested items survive the conversion. Cost: work that grows with the input or repeats per frame or per item. Effects outside the diff: the callers and consumers elsewhere in the tree of the behaviour or data the change alters.",
 };
 const LENSES_BLOCK = `## Lenses\n\n${REVIEW_LENSES.map((l) => `- ${l}: ${LENS_TEXT[l]}`).join("\n")}`;
 
+/** The evidence a statement that code is correct carries, in the passes' rules and the integrator's own text. */
+const CLEARED_EVIDENCE = "Any statement that code is correct or holds carries its evidence, the same as a finding: the file:line you traced, or the command you ran and what it printed. Without that evidence, say you did not check it.";
+
 const RECALL_RULES = [
   "- Every finding names the file (path from the repository root) and the line, and its evidence: what you read (file:line) or ran (the command and what it printed) that shows the defect. A claim you cannot point to in the code is not a finding; never infer behaviour from a name.",
+  `- ${CLEARED_EVIDENCE}`,
+  "- Before you conclude on arithmetic, extents, pruning or limits, check every input and edge: offsets and shifts the callers apply later, caps and samples, zero, negative and maximum values, and whether a prune or early exit removes the only path to a result.",
   "- A line can hold more than one defect. After you find one, read the same lines again for the next.",
   "- Every changed line is in scope, wherever it came from: code a base or stacked pull request brings that this one carries or relies on, tests, documents and configuration. Do not set any of it aside.",
   "- Read the callers of every function the change touches and the code it relies on before you conclude that something works.",
@@ -262,15 +267,17 @@ The task names your lens, or the order in which to work through all of them. Wit
 
 Reply with only one JSON object, of this shape:
 
-{"outcome": "replied", "summary": "what you checked, in a few sentences", "candidates": [CANDIDATE, ...], "uncovered": ["path", ...]}
+{"outcome": "replied", "summary": "what you checked, in a few sentences", "candidates": [CANDIDATE, ...], "cleared": [{"claim": "what you concluded is correct, in one line", "evidence": "the file:line you traced or the command you ran and what it printed"}, ...], "uncovered": ["path", ...]}
 
 ${CANDIDATE}
+
+"cleared" lists each conclusion of yours that code in the change is correct or holds, with the evidence that shows it; the later step checks it, and rejects a claim without evidence. Leave it out when you concluded none.
 
 "uncovered" lists the changed files you did not read; leave it out when you read them all.
 
 If the review cannot be done: {"outcome": "failed", "summary": "why"}.${GUIDED}`,
-  output: 'One JSON object: {"outcome": "replied", "summary", "candidates": [CANDIDATE, ...], "uncovered"}.',
-  validation: `${RESULT} The review variant (src/task/review/variant.ts) reads "candidates": each kept with a title, cut like a review's findings, at most 60 per pass; "uncovered" as a review's. A reply that is not the JSON is asked for once more; a pass that stops at a limit or fails to give it adds no candidates, and the review goes on. Candidates of all passes are merged by file, nearby line and title words, numbered c1, c2, ... and given to the integrator (task.review.integrate). Nothing of a pass is posted.`,
+  output: 'One JSON object: {"outcome": "replied", "summary", "candidates": [CANDIDATE, ...], "cleared": [{"claim", "evidence"}, ...], "uncovered"}.',
+  validation: `${RESULT} The review variant (src/task/review/variant.ts) reads "candidates": each kept with a title, cut like a review's findings, at most 60 per pass; "cleared": each kept with a claim, cut like a candidate, at most 20 per pass and 40 over all passes, and listed to the integrator; "uncovered" as a review's. A reply that is not the JSON is asked for once more; a pass that stops at a limit or fails to give it adds no candidates, and the review goes on. Candidates of all passes are merged by file, nearby line and title words, numbered c1, c2, ... and given to the integrator (task.review.integrate). Nothing of a pass is posted.`,
 });
 
 // The integrator runs on the model its variant names.
@@ -279,7 +286,8 @@ const REVIEW_INTEGRATE: ClaudePrompt = { ...review(
   "The integrator of a review variant (read-only): checks each specialist's candidate in the code (confirmed, rejected or unsure), merges duplicates, reviews the change itself with the whole checklist when the variant says so, and writes the review in the full review's report shape.",
   [
     "You write the review of this pull request that AutoCraft posts. The task may list candidate findings from specialist reviewers, each of whom looked at the change with one lens of the checklist below or with all of it, and it says whether you also review the change yourself.",
-    "## Candidates\n\nSpecialists are often wrong, and two may report one defect in different words. For every candidate:\n1. Open the cited file and line in /work/src and read the code it depends on; build or run the tests where that settles it.\n2. Give a verdict: confirmed (the code shows the defect), rejected (the code does not show it, or the problem was there before and the change does not make it worse), or unsure (you could not settle it), with a one-line reason.\n3. Report each confirmed or unsure defect once, as a FINDING whose \"candidates\" names every candidate it covers. A rejected candidate gets no finding. Correct a candidate's file, line or wording where it is wrong.",
+    "## Candidates\n\nSpecialists are often wrong, and two may report one defect in different words. For every candidate:\n1. Open the cited file and line in /work/src and read the code it depends on; build or run the tests where that settles it.\n2. Give a verdict: confirmed (the code shows the defect), rejected (the code does not show it, or the problem was there before and the change does not make it worse), or unsure (you could not settle it), with a one-line reason.\n3. Report each confirmed or unsure defect once, as a FINDING whose \"candidates\" names every candidate it covers. A rejected candidate gets no finding. Correct a candidate's file, line or wording where it is wrong.\n\nThe task may also list what specialists cleared: code they concluded is correct, each with its evidence. Reject a cleared claim that has no file:line or command as its evidence: never repeat it, and check that code yourself. A cleared claim with evidence is still a claim to check, not a fact.",
+    `## Evidence\n\n${CLEARED_EVIDENCE} This holds for your verdicts' reasons and your summary too.`,
     `## Your own review\n\nWhen the task asks for your own review, also review the whole change yourself, beyond the candidates, with every lens below. Report every defect you can support; a finding of your own has no "candidates".\n\n${RECALL_RULES}`,
     LENSES_BLOCK,
     `## What blocks\n\n${BLOCKS} A finding you are unsure of never blocks: give it class null. Report every confirmed defect, minor ones included: a non-blocking finding is fixed before the merge or becomes a follow-up issue, and never holds the merge.`,
@@ -289,7 +297,7 @@ const REVIEW_INTEGRATE: ClaudePrompt = { ...review(
   ].join("\n\n"),
   '{"outcome": "replied", "summary": "...", "findings": [FINDING, ...], "verdicts": [...], "recommendation": {"text": "...", "commands": "merge"}}', true,
 ), models: ["opus", "sonnet", "haiku"],
-validation: `${REVIEW_VALIDATION} Before the review kind reads it, the variant (src/task/review/variant.ts) applies the verdicts: a finding whose listed candidates were all rejected is dropped; one with no confirmed candidate gets class null (it never blocks); a candidate without a verdict counts as unsure; a candidate that is not rejected and that no finding names is added as a finding with class null; without the own pass, a finding that names no listed candidate is dropped. A dropped finding keeps its place in the numbering. "uncovered" becomes the changed files that no pass and, with its own pass, not the integrator read. The run's result records the variant (under the auto plan, src/task/review/plan.ts, also its tier and each area's size and lenses), every call's step, area, model, effort, time and cost, the totals per step and model, and the candidates' count and verdicts.` };
+validation: `${REVIEW_VALIDATION} The integrator's task lists the passes' merged candidates and, in a <cleared> block, what they cleared as correct with its evidence; the cleared claims are input only and never posted. Before the review kind reads it, the variant (src/task/review/variant.ts) applies the verdicts: a finding whose listed candidates were all rejected is dropped; one with no confirmed candidate gets class null (it never blocks); a candidate without a verdict counts as unsure; a candidate that is not rejected and that no finding names is added as a finding with class null; without the own pass, a finding that names no listed candidate is dropped. A dropped finding keeps its place in the numbering. "uncovered" becomes the changed files that no pass and, with its own pass, not the integrator read. The run's result records the variant (under the auto plan, src/task/review/plan.ts, also its tier and each area's size and lenses), every call's step, area, model, effort, time and cost, the totals per step and model, and the candidates' count and verdicts.` };
 
 // ---- pushing kinds -----------------------------------------------------------------------------------------------------------
 
