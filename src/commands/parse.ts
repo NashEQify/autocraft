@@ -17,11 +17,11 @@
 //                                     commas or `and`) have landed; only at the end of the commands, beside goal work
 //   merge: photocraft#12 #15          a list of items after a colon; a bare number takes the repo before it
 //   review photocraft#12 urgent       items written inline: repo#n, owner/repo#n, a GitHub link, or #n after one (or in an item's context)
-//   fix-up and merge: <words>         an entry word's colon: everything after it is the instructions, as written, command words
-//                                     included; commands go before the colon. A clause after it about the process counts
-//                                     (doubt.ts colonEnd): one that puts the merge off ("keep it open") is don't merge, any other
-//                                     runs nothing; after a merge, words that doubt or take it back anywhere in the tail
-//                                     ("merge: cancel that") are the router's, and a tail of only yes or thanks adds nothing
+//   fix-up and merge: <words>         a work word's colon (review, fix-up, implement, plan, update): everything after it is that
+//                                     work's instructions, verbatim and never scanned, command words included; commands go
+//                                     before the colon and only they decide whether the work merges. After a bare merge, words
+//                                     that doubt or take it back anywhere in the tail ("merge: cancel that") are the router's,
+//                                     and a tail of only yes or thanks adds nothing
 //   close [as <reason>]: <words>      a close's colon: the words are the closing comment, posted before it closes; words that
 //                                     doubt or take it back, a condition or a clause about the process are the router's
 //   Fix-up please. <words>            a first sentence that is only entry commands, then their instructions: the colon form
@@ -33,7 +33,7 @@ import { commentLines } from "../github/comment-lines.ts";
 import { parsePinRef, parsePrRef } from "../task/kinds/repin-manifest.ts";
 import { parseBranch } from "../github/branch-name.ts";
 import { COMMAND_TEXT_MAX, WEIGHT_MAX, WEIGHT_MIN, WEIGHT_WORDS, type CloseReason, type CommandPart, type ItemRef, type Parsed, type WeightWord } from "./parsed.ts";
-import { CONDITION, codeCondition, colonEnd, GUARD, HEDGE, MEANING_WORDS } from "./doubt.ts";
+import { CONDITION, colonEnd, GUARD, HEDGE, MEANING_WORDS } from "./doubt.ts";
 import { commandOf, HOLD_WORDS, weightWord, YES_TRAILERS, YES_WORDS } from "./vocab.ts";
 
 export type ParseOptions = {
@@ -130,6 +130,9 @@ function withoutPoliteness(s: string): { core: string; holdOnly: boolean } | nul
   return core && core !== start ? { core, holdOnly } : null;
 }
 
+/** Work words: after their colon the tail is verbatim instructions. */
+const WORK: ReadonlySet<string> = new Set(["review", "fix-up", "implement", "plan", "update"]);
+
 /** A tail that says nothing beyond yes or thanks ("merge: ok", "merge: thanks"): the command before the colon, with no instructions. */
 function emptyTail(tail: string): boolean {
   let s = norm(tail.replace(/[,;.!]+/g, " "));
@@ -141,13 +144,11 @@ const LEADING_CONDITION = /^(?:once|when|whenever|after|until|till|before|as\s+s
 
 /**
  * Whether the words after an entry word's colon are instructions: words with letters that are not a refusal, a condition, a hold, a
- * yes, a doubt or a question. Anything else is for the router. `plans`: the head only plans, so a question mark asks the plan a
- * question. A condition word that opens a description of the code is the instructions' own (codeCondition).
+ * yes, a doubt or a question. Anything else is for the router.
  */
-function instructionTail(words: string, o: { plans: boolean; final: boolean }): boolean {
+function instructionTail(words: string): boolean {
   const plain = words.replace(/`[^`\n]*`/g, " x ").replace(/\s+/g, " ").trim();
-  if (!/\p{L}/u.test(plain) || HEDGE.test(o.plans ? plain.replace(/\?/g, ".") : plain)) return false;
-  if (!o.final && codeCondition(plain)) return true;
+  if (!/\p{L}/u.test(plain) || HEDGE.test(plain)) return false;
   const lead = plain.toLowerCase().replace(/[,;.!]+/g, " ").split(/\s+/).filter(Boolean);
   while (lead.length && TAIL_LEAD.has(lead[0]!)) lead.shift();
   // "ok" alone is a yes (emptyTail); before other words ("ok, wait") it is a lead-in.
@@ -228,16 +229,19 @@ function colonForm(head: string, tail: string, whole: string, repo: string | und
   }
   // A tail that is only a yes or thanks adds no instructions.
   if (r.parts.length && !r.items.length && !r.yes && emptyTail(tail)) return { kind: "commands", items: [], parts: withWeight(r.parts, r.weight) };
+  // After a work word's colon the whole tail is that work's instructions, verbatim and never scanned; only the head decides
+  // whether the work merges. A bare `fix:` is the instructions alone.
+  if (r.parts.some((p) => WORK.has(p.word))) {
+    if (r.items.length || r.yes) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
+    const text = tail.slice(0, COMMAND_TEXT_MAX);
+    const heads = norm(head) === "fix" ? [] : r.parts;
+    return { kind: "commands", items: [], parts: withWeight([...heads, { word: "fix", part: text, text, colon: true }], r.weight) };
+  }
   // Beside a merge or close, words that doubt or take it back anywhere in the tail leave the whole message to the router.
   const plainTail = tail.replace(/`[^`\n]*`/g, " ");
   const final = r.parts.some((p) => p.word === "merge" || p.word === "close");
-  // With work before the merge ("fix-up and merge: ..."), the tail is that work's instructions and may say "don't", "but", "if";
-  // only a leading refusal (instructionTail) or a take-back leaves it to the router.
-  const works = r.parts.some((p) => p.word !== "merge" && p.word !== "close" && ENTRY.has(p.word));
-  if (final && (TAKES_BACK.test(plainTail) || (!works && (GUARD.test(plainTail) || MEANING_WORDS.test(plainTail))))) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
+  if (final && (TAKES_BACK.test(plainTail) || GUARD.test(plainTail) || MEANING_WORDS.test(plainTail))) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
   if (r.parts.some((p) => p.word === "merge") && NAMES_BRANCH.test(plainTail.trim())) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
-  // An update's instructions run as a change: words that take it back ("merge main: cancel that") leave it to the router too.
-  if (r.parts.some((p) => p.word === "update") && TAKES_BACK.test(plainTail)) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
   // A close with no work beside it: the words after the colon are the closing comment, unless they read as a condition or a
   // clause about the process.
   const closes = r.parts.some((p) => p.word === "close") && !r.parts.some((p) => ENTRY.has(p.word));
@@ -248,20 +252,18 @@ function colonForm(head: string, tail: string, whole: string, repo: string | und
     const split = bare && !whole ? /^([^:]*?)\s*:\s*([\s\S]+)$/.exec(tail) : null;
     const named = whole ?? (split ? readClose(`close ${split[1]!}`) : null);
     const said = whole ? "" : named ? split![2]!.trim() : tail;
-    if (said ? instructionTail(said, { plans: false, final: true }) && colonEnd(said) === null : named !== null) {
+    if (said ? instructionTail(said) && colonEnd(said) === null : named !== null) {
       const comment = said.slice(0, COMMAND_TEXT_MAX);
       const parts = r.parts.map((p): CommandPart => (p.word === "close" ? { ...p, ...(named ? { reason: named } : {}), ...(comment ? { comment } : {}) } : p));
       return { kind: "commands", items: [], parts: withWeight(parts, r.weight) };
     }
   }
-  const plans = r.parts.length > 0 && r.parts.every((p) => p.word === "plan" || p.word === "review" || p.word === "after");
-  if (r.items.length || r.yes || !r.parts.some((p) => ENTRY.has(p.word)) || !instructionTail(tail, { plans, final })) {
+  if (r.items.length || r.yes || !r.parts.some((p) => ENTRY.has(p.word)) || !instructionTail(tail)) {
     return ambiguous(r.parts.length ? describe(withWeight(r.parts, r.weight)) : "", tail);
   }
-  // A bare `fix:` is the instructions alone; any other head keeps its commands.
-  const heads = norm(head) === "fix" ? [] : r.parts;
+  const heads = r.parts;
   const fix: CommandPart = { word: "fix", part: tail.slice(0, COMMAND_TEXT_MAX), text: tail.slice(0, COMMAND_TEXT_MAX), colon: true };
-  const end = colonEnd(tail, { reports: plans });
+  const end = colonEnd(tail);
   if (end !== null && end !== "waits") return ambiguous(describe([...heads, fix]), end.words);
   // A merge on the command line and words after the colon that put it off contradict each other: nothing runs.
   if (end === "waits" && heads.some((p) => p.word === "merge")) return ambiguous(describe([...heads, fix]), "merge");
