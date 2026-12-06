@@ -307,13 +307,15 @@ async function main(): Promise<number> {
   type ServiceProc = { role: "runner" | "periodic"; name: string; p: ChildProcess;
     /** The test stopped it (a fault, the --profile stop): its exit starts no other. */
     stopping: boolean };
-  type Respawn = { at: number; role: ServiceProc["role"]; from: string; to: string | null; cause: "lease loss" | "crash" | "fault"; exit: string };
+  type Respawn = { at: number; role: ServiceProc["role"]; from: string; to: string | null; cause: "lease loss" | "crash" | "fault"; exit: string;
+    /** Why the new process could not be started (the start threw), else undefined. */
+    error?: string };
   /** A pod restart's stand-in: real ms, not scaled, as the leader lease (10 s) is not. */
   const RESPAWN_MS = 5000;
   const services: ServiceProc[] = [];
   const respawns: Respawn[] = [];
   const exitText = (p: ChildProcess) => p.signalCode ?? `code ${p.exitCode}`;
-  const respawnText = (r: Respawn) => `${r.from} -> ${r.to ?? "(none: the run ended first)"} at ${Math.round((r.at - t0) / 1000)} s (${r.cause}, ${r.exit})`;
+  const respawnText = (r: Respawn) => `${r.from} -> ${r.to ?? (r.error ? `(none: the start failed: ${r.error})` : "(none: the run ended first)")} at ${Math.round((r.at - t0) / 1000)} s (${r.cause}, ${r.exit})`;
   let runnerGen = 0, periodicGen = 0;
   const startService = (role: ServiceProc["role"]): ServiceProc => {
     const name = role === "runner" ? `runner-${++runnerGen}` : `periodic-${++periodicGen}`;
@@ -331,7 +333,13 @@ async function main(): Promise<number> {
       const t = setTimeout(() => {
         respawnTimers.delete(t);
         if (rigStopping) return;
-        r.to = startService(role).name;
+        // A throw here (a directory that cannot be made, a spawn that fails) would be an uncaught exception from a timer, outside
+        // the try/finally that cleans up: record it, and a check fails on it.
+        try {
+          r.to = startService(role).name;
+        } catch (e) {
+          r.error = (e as Error).message;
+        }
         note(`respawn: ${respawnText(r)}`);
       }, RESPAWN_MS);
       respawnTimers.add(t);
@@ -678,6 +686,8 @@ async function main(): Promise<number> {
   // The faults run inside a window that leaves the work a fault interrupts time to finish (a pod start and the longest call, and a
   // margin) before the run's end, t0 + span. Their times count from now, after the setup, so the window is the time left, not the span:
   // counted from the span, a setup longer than the window's last fifth pushed the last faults past the end, where they never ran.
+  // The first rolling restart is due 10 scaled minutes in, so when less than that is left after the setup, the faults due after
+  // t0 + span do not start (a check fails on them, unless every task had ended before they were due).
   const window = Math.max(sc(10 * 60_000), t0 + span - Date.now() - (POD_START_MS + CALL_MS[1] + 20_000));
   if (cfg.faults && cfg.jobWorkers) {
     // Rolling runner restart every 10 scaled minutes; one leader SIGKILL; one job worker SIGKILL; one rolling job worker restart.
@@ -704,8 +714,8 @@ async function main(): Promise<number> {
       await sleep(sc(60_000));
       startRunner(tr);
     });
-    // A worker SIGKILL fault is not built yet: this hook only says so.
-    at("worker SIGKILL hook", Math.round(window * 0.8), () => fault("worker SIGKILL skipped: not built into the load test yet"));
+    // A worker SIGKILL fault is not built yet: not a scheduled fault, so no check counts it as one that ran.
+    note("worker SIGKILL fault: not built into the load test yet; none is scheduled");
   }
   if (scheduled.length) {
     note(`faults: setup took ${Math.round((Date.now() - t0) / 1000)} s, the run ends at ${span / 1000} s; due at ${scheduled.map((f) => `${f.name} ${Math.round((f.dueAt - t0) / 1000)} s`).join(", ")}`);
@@ -714,12 +724,14 @@ async function main(): Promise<number> {
   // ---- run until every task ended or the time is up -----------------------------------------------------------------------------
   const end = t0 + span;
   let last = 0;
+  /** The loop ended because every task had ended, not because the time was up: a fault not due yet then is not a failure. */
+  let tasksEnded = false;
   while (Date.now() < end) {
     await sleep(2000);
     const s = samples.at(-1);
     if (!s) continue;
     if (Date.now() - last > 20_000) { last = Date.now(); note(`tasks: ${s.done} ended, ${s.running} running, ${s.queued} queued; jobs ${s.runningJobs}; writer waiters ${s.waiters}; connections ${s.connections}`); }
-    if (s.done >= items.length - refused && Date.now() - loadAt > 10_000) break;
+    if (s.done >= items.length - refused && Date.now() - loadAt > 10_000) { tasksEnded = true; break; }
   }
   // A fault that has not started does not run (a check fails on it); one that has is waited for (its stop, its replacement's beat),
   // while the watcher and the sampler go on, so nothing it does lands after the final reading or on a closed database. The wait is
@@ -882,14 +894,17 @@ async function main(): Promise<number> {
   const allowedTakeoverRows = killed ? takeoverRows : 0, allowedTakeoverErrors = killed ? takeoverErrors : 0;
   const runFaultCount = runFaults.reduce((t, r) => t + Number(r.n), 0);
   const secs = (ms: number) => `${Math.round((ms - t0) / 1000)} s`;
+  // When every task ended before a fault was due, the run was done: that fault is reported apart, not failed.
+  const notDue = scheduled.filter((f) => f.startedAt === null && tasksEnded).map((f) => `${f.name} due at ${secs(f.dueAt)}`);
   const faultProblems = scheduled.flatMap((f) => {
     const what = `${f.name} due at ${secs(f.dueAt)}`;
-    if (f.startedAt === null) return [`${what} did not start: the run ended first`];
+    if (f.startedAt === null) return tasksEnded ? [] : [`${what} did not start: the run ended first`];
     if (f.endedAt === null) return [`${what} did not end within ${FAULT_END_MS / 1000} s of the run's end`];
     if (f.error !== null) return [`${what} threw: ${f.error.slice(0, 150)}`];
     if (f.skipped !== null) return [`${what} was skipped: ${f.skipped}`];
     return [];
   });
+  const crashes = respawns.filter((r) => r.cause === "crash" || r.error !== undefined);
   const checks: [string, boolean, string][] = [
     ["no lock or connect timeout", timeouts.length === 0 && jobLogTimeouts === 0, `${timeouts.length} lines in process logs, ${jobLogTimeouts} job logs${timeouts[0] ? `; first: ${timeouts[0]}` : ""}`],
     ["writer wait p99 < 2 s", (pct(waitsMs, 99) ?? 0) < 2000 && (pct(markWaitP99, 99) ?? 0) < 2000, `sampled p99 ${fmt(pct(waitsMs, 99))}; runner's p99 of p99 ${fmt(pct(markWaitP99, 99))}`],
@@ -900,8 +915,10 @@ async function main(): Promise<number> {
     ["no leased call failed 'runner stopped'", stoppedCalls === 0, `${stoppedCalls}`],
     ["runner event-loop delay p99 <= 500 ms", Math.max(0, ...runnerLagP99) <= 500 && runnerStalls.length === 0, `worst p99 ${fmt(Math.max(0, ...runnerLagP99))} over ${runnerLagP99.length} marks, max ${fmt(Math.max(0, ...runnerLagMax))}; ${runnerStalls.length} stalls over 1 s logged${runnerStalls.length ? ` (longest ${Math.max(...runnerStalls.map((x) => x.s))} s during ${runnerStalls.sort((x, y) => y.s - x.s)[0]!.during})` : ""}`],
     ["no runner lost its lease", leaseLost.length === 0, `${leaseLost.length}${leaseLost[0] ? `; first: ${leaseLost[0]}` : ""}`],
+    ["no runner or periodic process crashed or failed to start again", crashes.length === 0,
+      `${crashes.length}${crashes[0] ? `; first: ${respawnText(crashes[0])}` : ""}`],
     ...(cfg.faults ? [["every scheduled fault started, ended and found its target", faultProblems.length === 0,
-      `${scheduled.length} scheduled, ${scheduled.filter((f) => f.endedAt !== null).length} ended; ${faultProblems.length} problems${faultProblems.length ? `: ${faultProblems.slice(0, 3).join(" | ")}` : ""}`] as [string, boolean, string]] : []),
+      `${scheduled.length} scheduled, ${scheduled.filter((f) => f.endedAt !== null).length} ended; ${faultProblems.length} problems${faultProblems.length ? `: ${faultProblems.slice(0, 3).join(" | ")}` : ""}${notDue.length ? `; not started, as every task had ended first: ${notDue.join(", ")}` : ""}`] as [string, boolean, string]] : []),
     // Both sides at most 1% failed: rows not done (the host's view), and calls the harness saw fail, which also counts calls
     // that never became a row (the dashboard refused them, or the relay timed out).
     ...(cfg.toolsPerMin > 0 ? [["workspace tool calls answered (>= 99% of rows done, <= 1% of the harness's calls failed)",
