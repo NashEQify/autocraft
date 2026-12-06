@@ -7,6 +7,8 @@
 // - normal: arm M's passes over the whole change, with a second Sonnet correctness pass in place of its second lifecycle pass;
 // - large: the change split into areas of at most AREA_LINES lines each, arm M's passes per area, one integrator over all;
 //   past PASSES_MAX passes, areas lose their lowest-yield lenses first (LENS_KEEP).
+// Past the small tier the passes run under the minor floor and the integrator checks their candidates without a review of its
+// own (variant.ts AUTO).
 // Lockfiles, generated and vendored files count for neither size nor areas. The build lens runs only where build or CI files
 // changed, the specs lens only where documents or doc comments changed or the pull request's body has claims to check.
 import type { ReviewLens } from "../../prompts/tasks.ts";
