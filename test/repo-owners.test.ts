@@ -8,7 +8,7 @@ import { ghClosePr } from "../src/github/write.ts";
 import { mainCiQuery, mainCiVars } from "../src/mainci/index.ts";
 import { ownerOf, resetOwners, UnknownOwnerError } from "../src/owners.ts";
 import { trackedOwners } from "../src/repos.ts";
-import { runSync } from "../src/mirror.ts";
+import { GithubError, runSync } from "../src/mirror.ts";
 import { RepoError, setHomeOwner, trackRepo, trackRepoChecked } from "../src/repos.ts";
 import { G } from "./guarded.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -152,6 +152,11 @@ test("sync --repo reads the metadata and items of the named repos only", async (
   asked.length = 0;
   await assert.rejects(runSync(db, client, { ...opts, only: ["ownerless"] }, new Date("2026-11-02T10:08:00Z")), /unknown or archived repos: ownerless/);
   assert.deepEqual(asked, [], "nothing is asked about it");
+
+  // Another error reading a tracked repo ends the run and is recorded.
+  const denied = { ...client, async query() { throw new GithubError("graphql error: 403 forbidden", 403, "FORBIDDEN"); } };
+  await assert.rejects(runSync(db, denied, { ...opts, only: ["sandbox"] }, new Date("2026-11-02T10:09:00Z")), /403 forbidden/);
+  assert.equal((await db.get(db.k.selectFrom("sync_repo_errors").select("kind").where("repo", "=", "sandbox")))?.kind, "forbidden");
 });
 
 test("a tracked repo without an owner is neither read nor written under a guessed owner", async () => {

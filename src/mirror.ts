@@ -980,7 +980,11 @@ async function refreshNamedRepos(db: Db, client: Querier, only: string[], tracke
     try {
       r = (await client.query(REPO_QUERY, { owner, name })).repository;
     } catch (e) {
-      if (!(e instanceof GithubError && e.type === "NOT_FOUND")) throw e;
+      // Any other error ends the run; a tracked repo's is recorded first, as refreshRepoList records it.
+      if (!(e instanceof GithubError && e.type === "NOT_FOUND")) {
+        if (isTracked) await fail(name, e);
+        throw e;
+      }
       if (isTracked) await fail(name, e);
       continue;
     }
@@ -1330,7 +1334,11 @@ async function sync(args: string[]): Promise<void> {
   let restart = false;
   let poll = false;
   for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--repo") opts.only.push(args[++i]);
+    if (args[i] === "--repo") {
+      const name = args[++i];
+      if (name === undefined) throw new Error("--repo needs a repo name\nusage: sync [--repo NAME ...] [--all] [--full] [--per-repo] [--poll] [--reserve N] [--keep N] [--restart]");
+      opts.only.push(name);
+    }
     else if (args[i] === "--poll") poll = true;
     else if (args[i] === "--full") opts.full = true;
     else if (args[i] === "--all") opts.all = true;
