@@ -1,5 +1,6 @@
 // A Task Runner that keeps giving its bound calls back cools off; a busy one keeps its calls and is not counted. One refreshing its
-// login or holding for its reserve until a known time keeps them until then, and the model queue names that wait.
+// login or holding for its reserve until a known time keeps them until then, and the model queue names that wait. A turn whose
+// runner stays full until its queue limit goes back without counting as an infra failure.
 import assert from "node:assert/strict";
 import { queryDb } from "../src/db/query-db.ts";
 import { dropSnapshotCache } from "../src/data/runners/snapshot-cache.ts";
@@ -7,7 +8,11 @@ import { DROP_DEDUPE_MS, DROP_LIMIT } from "../src/remote/cooloff.ts";
 import { GIVE_BACK_AFTER_MS, giveBackCheck } from "../src/runner/core-route.ts";
 import { both, NOW, seedCall, seedRunners } from "./data/runners-helpers.ts";
 import { createToken } from "../src/dash/mcp/tokens.ts";
-import { enqueueCall } from "../src/remote/calls.ts";
+import { awaitCall, enqueueCall } from "../src/remote/calls.ts";
+import { allocation, GivenBackError, WaitLimitError } from "../src/agents/call.ts";
+import { CALL_WAIT_LIMIT } from "../src/data/jobs/index.ts";
+import { resetTries, retryRule } from "../src/task/retry.ts";
+import { GIVEN_BACK } from "../src/task/contract.ts";
 import { parseStatus, storeStatus } from "../src/remote/helpers.ts";
 import { queueView } from "../src/remote/queue-view.ts";
 
@@ -146,4 +151,68 @@ both("a bound call whose runner holds for its usage limit until a known time nam
   const held = await why();
   assert.match(held, /olga's Task Runner \(usage limit until \d\d:\d\d UTC\)/, "the hold and when it ends");
   assert.doesNotMatch(held, /not ready/);
+});
+
+both("a turn whose bound runner stays full until its queue limit is given back and retried at once; one whose runner had room ends at the wait limit naming its state", async ({ db }) => {
+  const q = queryDb(db);
+  const HOLD = 30 * 60_000, LIMIT = 5 * 60_000, poll = allocation.pollMs;
+  allocation.pollMs = 10;
+  try {
+    const [fullToken, roomy] = await seedRunners(db, 2);
+    // Fresh in real time, since awaitCall reads Date.now(): u0's one slot runs another call, u1 has room and claims nothing.
+    const fresh = async () => {
+      const now = Date.now();
+      await q.run(q.k.updateTable("main.remote_helpers").set({ reported_at: now, idle_claim_at: now }).where("token_id", "=", roomy!));
+      await q.run(q.k.updateTable("main.remote_helpers").set({ reported_at: now }).where("token_id", "=", fullToken!));
+      await q.run(q.k.updateTable("main.remote_calls").set({ heartbeat_at: now, leased_at: now - 5000 }).where("state", "=", "leased"));
+      dropSnapshotCache(db);
+    };
+    await q.run(q.k.updateTable("main.remote_helpers").set({ slots: 1 }).where("token_id", "=", fullToken!));
+    await seedCall(db, { state: "leased", tokenId: fullToken!, userLogin: "u0", tier: "top" });
+    const turn = async (login: string) => {
+      const id = await enqueueCall(db, { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [{ repo: "org/b", number: 1 }], level: 0, maxAttempts: 1, forLogin: login, boundSlot: true,
+        bundle: { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 3600, maxTurns: null, stdin: "x", system: null, mounts: [], mcpServers: [], keepSession: false, hints: {} } });
+      // It has waited past the limit already.
+      await q.run(q.k.updateTable("main.remote_calls").set({ queued_ms: LIMIT + 60_000 }).where("id", "=", id));
+      return id;
+    };
+    const ended = async (id: number) => q.get(q.k.selectFrom("main.remote_calls").select(["state", "error"]).where("id", "=", id));
+
+    // The full runner: the call goes back, uncounted, and the try is retried at once with the infra count unchanged.
+    await fresh();
+    const busyCall = await turn("u0");
+    const busy = giveBackCheck(db, "u0", "org/b", "top", "slots", HOLD);
+    const e = await awaitCall(db, busyCall, { log: () => {}, maxWaitMs: LIMIT, giveBack: busy }).then(() => null, (x: unknown) => x);
+    assert.ok(e instanceof GivenBackError, `given back, not ${String(e)}`);
+    assert.match(e.message, /u0's Task Runner stayed full/);
+    assert.equal(busy.full(), true);
+    const row = await ended(busyCall);
+    assert.equal(row?.state, "failed");
+    assert.match(row?.error ?? "", /^given back: /);
+    assert.equal(await q.get(q.k.selectFrom("main.remote_runner_cooloffs").select("token_id").where("token_id", "=", fullToken!)), undefined, "a full runner does not cool off");
+    const tries = { ...resetTries("h1", null), infra: 3 }, at = new Date().toISOString();
+    const d = retryRule(tries, { end: "infra", layer: "runner", error: `${GIVEN_BACK} ${e.message}` }, at);
+    assert.ok(d.type === "backoff" && d.until === at && d.infraFailures === tries.infra, JSON.stringify(d));
+
+    // The runner with room that did not take it: the wait limit, naming its state.
+    await fresh();
+    const roomCall = await turn("u1");
+    const ok = giveBackCheck(db, "u1", "org/b", "top", "slots", HOLD);
+    const w = await awaitCall(db, roomCall, { log: () => {}, maxWaitMs: LIMIT, giveBack: ok }).then(() => null, (x: unknown) => x);
+    assert.ok(w instanceof WaitLimitError, `the wait limit, not ${String(w)}`);
+    assert.ok(w.message.startsWith(CALL_WAIT_LIMIT));
+    assert.match(w.message, /u1's runner: ok/);
+    assert.equal(ok.full(), false);
+
+    // A person's own-lane call uses no slots: at full slots it is never judged full, so it ends at the wait limit, not given back.
+    await fresh();
+    const ownCall = await turn("u0");
+    const own = giveBackCheck(db, "u0", "org/b", "top", "own", HOLD);
+    const o = await awaitCall(db, ownCall, { log: () => {}, maxWaitMs: LIMIT, giveBack: own }).then(() => null, (x: unknown) => x);
+    assert.ok(o instanceof WaitLimitError, `the wait limit, not ${String(o)}`);
+    assert.match(o.message, /u0's runner: ok/);
+    assert.equal(own.full(), false);
+  } finally {
+    allocation.pollMs = poll;
+  }
 });
