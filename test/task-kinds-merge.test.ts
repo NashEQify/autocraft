@@ -331,7 +331,7 @@ test("a ci-fix on a fork's branch, seeded at a merge that brings in workflow cha
     await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(head);
     // The session's edit of the merged tree: first b.txt, which the head has as the merge does; then a.txt, which the merge changed.
     const edits: Record<string, string>[] = [{ "b.txt": "z\n" }, { "a.txt": "ONE!\n" }];
-    const seeds: Seed[] = [], gated: GateInput[] = [];
+    const seeds: Seed[] = [], gated: GateInput[] = [], prompts: string[] = [];
     const workspace: WorkspaceDeps = {
       async workspaceFor(_db, s, seed) { seeds.push(seed); return { id: "1", repo: s.item.repo, head: seed.ref! }; },
       async placeInputs() {},
@@ -343,7 +343,7 @@ test("a ci-fix on a fork's branch, seeded at a merge that brings in workflow cha
       async releaseWorkspace() {},
     };
     const session: SessionDeps = {
-      async turn() { return { callId: "1", report: { outcome: "pushed", summary: "Fix the test" } satisfies SessionReport, cost: 0 }; },
+      async turn(o: TurnRequest) { prompts.push(o.prompt); return { callId: "1", report: { outcome: "pushed", summary: "Fix the test" } satisfies SessionReport, cost: 0 }; },
       taskState: async () => "running",
       workspace,
       recordGate: async () => {},
@@ -386,10 +386,20 @@ test("a ci-fix on a fork's branch, seeded at a merge that brings in workflow cha
     assert.deepEqual((await git.must(["rev-list", "--parents", "-n1", sha])).trim().split(" ").slice(1), [head]);
     assert.equal(await git.must(["cat-file", "blob", `${sha}:b.txt`]), "z\n");
     assert.equal(await git.must(["cat-file", "blob", `${sha}:${ci}`]), "v1\n", "none of the default branch's workflow changes is pushed");
+    // The session is told that only its change goes onto the head, not the merge it works on.
+    assert.ok(prompts.length > 0);
+    for (const p of prompts) {
+      assert.doesNotMatch(p, /pushes that merge/, "the prompt does not say the merged tree is pushed");
+      assert.match(p, /applies only your change to the pull request's head/);
+    }
 
+    // A change to lines the default branch brought in cannot apply on the head: a second try from the same seed meets the same
+    // head, so the try ends with a cannot the reducer carries or asks about at once.
     const failed = await runCiFix(db, fixTask, run, deps);
     assert.ok(failed.end === "outcome" && failed.outcome === "failed");
     assert.match(failed.why, /does not apply cleanly.*a\.txt/);
+    assert.equal(failed.cannot?.rule, "fork-workflows");
+    assert.match(failed.cannot?.detail ?? "", /a\.txt/);
     assert.equal(gated.length, 1);
   } finally {
     await t.close();

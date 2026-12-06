@@ -18,13 +18,20 @@ const cut = (s: string, n: number): string => (s.length > n ? `${s.slice(0, n)}\
 const ref = (i: SessionInput): string => `${i.task.item.repo}#${i.task.item.number}`;
 export const listOf = (ns: readonly (number | string)[]): string => ns.length <= 1 ? ns.join("") : `${ns.slice(0, -1).join(", ")} and ${ns.at(-1)}`;
 
-/** The tree the session starts from and where the pull request's diff is. */
-function treeLines(i: SessionInput, merged?: { branch: string; sha: string; batch?: number }): string[] {
+/**
+ * The tree the session starts from and where the pull request's diff is. `onHead`: the merged tree's push would bring CI workflow
+ * changes to a branch on the author's fork, so only the session's change is applied, on the pull request's head (ci-fix.ts
+ * onHeadSession).
+ */
+function treeLines(i: SessionInput, merged?: { branch: string; sha: string; batch?: number }, onHead = false): string[] {
   const head = i.task.headAtStart ? ` at ${i.task.headAtStart}` : "";
   const tested = merged?.batch === undefined ? "the tree its pull_request CI run tested"
     : i.task.trigger.onMain ? `its head since merge batch ${merged.batch} failed` : `as merge batch ${merged.batch} tested its changes on ${merged.branch}`;
+  const pushed = onHead
+    ? ` The pull request's branch is on the author's fork, and this merge brings in CI workflow changes, which GitHub lets no app push to a fork: AutoCraft applies only your change to the pull request's head, without the merge. Lines that ${merged?.branch ?? "the default branch"} brought in are not on the head and cannot be changed; a change to them does not apply there.`
+    : "; AutoCraft pushes that merge with your change.";
   const tree = merged
-    ? `/work/src holds the pull request's head${head} merged with ${merged.branch} at ${merged.sha}, ${tested}, committed as a clean tree; AutoCraft pushes that merge with your change.`
+    ? `/work/src holds the pull request's head${head} merged with ${merged.branch} at ${merged.sha}, ${tested}, committed as a clean tree${onHead ? "." : ""}${pushed}`
     : `/work/src holds the pull request's head${head}, a clean tree.`;
   return [
     `${tree}${i.diff !== null ? ` The pull request's diff against its base is at ${PR_DIFF_PATH}.` : ""}`,
@@ -89,9 +96,9 @@ export function fixText(i: SessionInput): string {
 
 /**
  * The ci-fix task (task.ci-fix): read the failing logs, find the cause and fix it. `redMain`: the pull request exists to fix the default
- * branch's failing tests, so the failure is never "not the PR's".
+ * branch's failing tests, so the failure is never "not the PR's". `onHead`: only the change is applied, on the head (treeLines).
  */
-export function ciFixText(i: SessionInput, o: { redMain: boolean; merged?: { branch: string; sha: string; batch?: number }; car?: number }): string {
+export function ciFixText(i: SessionInput, o: { redMain: boolean; merged?: { branch: string; sha: string; batch?: number }; onHead?: boolean; car?: number }): string {
   const trigger = i.task.trigger;
   if (o.car !== undefined) return carFixText(i, o.car);
   // A merge batch the PR failed alone in: its own CI passes at this head, and the failure is on the batch commit.
@@ -120,7 +127,7 @@ export function ciFixText(i: SessionInput, o: { redMain: boolean; merged?: { bra
       ? `This pull request exists to fix the default branch. Its own CI does not show the failures; the checks below fail on the default branch at ${at.slice(0, 12)}.`
       : "This pull request exists to fix the default branch: the checks below fail there too."] : []),
     "",
-    ...treeLines(i, o.merged),
+    ...treeLines(i, o.merged, o.onHead === true && o.merged !== undefined),
     "",
     ...batchLines,
     `Failing checks: ${checks.length ? checks.join(", ") : "(not named)"}.${tests.length ? ` Failing tests: ${tests.join(", ")}.` : ""}`,
