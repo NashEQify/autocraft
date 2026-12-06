@@ -239,34 +239,42 @@ const runRef = (r: Run): Ref => ({ repo: r.repo, number: r.number });
 /** A run that ended because its Task Runner gave the call back (src/runner/core-route.ts giveBackCheck). */
 const givenBack = (r: Run): boolean => r.endKind === "infra" && r.layer === "runner" && (r.error ?? "").startsWith(GIVEN_BACK);
 
+/** A run that ended because its task was cancelled: the runner layer's end for a stopped job (src/runner/core-steps.ts). */
+const stopped = (r: Run): boolean => r.endKind === "infra" && r.layer === "runner" && (r.error ?? "").startsWith("the job was stopped:");
+
 /**
  * Whether a given-back run counts as a failure of its step: the designed hand-off retries the task at once on whichever runner can
- * take it (src/task/retry.ts), so it counts only when the task's next try was not claimed within the first infra backoff
+ * take it (src/task/retry.ts), so it counts only when the task's next run was not claimed within the first infra backoff
  * (INFRA_BACKOFF_MS) of its end, judged once that time has passed, or when it is one of giveBacksInRow or more give-backs of the
- * task in a row (by try, with no other end between them). `runs`: the task's runs.
+ * task in a row (with no other end between them). A give-back does not raise the task's try count, so the runs are in claim order,
+ * not try order. `runs`: the task's runs by claim (claimedAt, then id); `i`: the index of the run in them.
  */
-function giveBackCounts(r: Run, runs: readonly Run[], now: number): boolean {
-  const end = Date.parse(r.endedAt!), slack = INFRA_BACKOFF_MS[0]!;
-  const byTry = [...runs].sort((a, b) => a.try - b.try);
-  const next = byTry.find((x) => x.try > r.try);
+function giveBackCounts(runs: readonly Run[], i: number, now: number): boolean {
+  const end = Date.parse(runs[i]!.endedAt!), slack = INFRA_BACKOFF_MS[0]!;
+  const next = runs[i + 1];
   if (next ? Date.parse(next.claimedAt) - end > slack : now - end > slack) return true;
-  const i = byTry.indexOf(r);
   let from = i, to = i;
-  while (from > 0 && givenBack(byTry[from - 1]!)) from--;
-  while (to < byTry.length - 1 && givenBack(byTry[to + 1]!)) to++;
+  while (from > 0 && givenBack(runs[from - 1]!)) from--;
+  while (to < runs.length - 1 && givenBack(runs[to + 1]!)) to++;
   return to - from + 1 >= EVAL_LIMITS.giveBacksInRow;
 }
 
 /**
  * step-failing (task runs that failed with the same error) and retries (one task run again and again) over the item core's task
  * runs. A run its Task Runner gave back is a step failure only as giveBackCounts says: a burst of give-backs whose tries went on
- * elsewhere is no failure.
+ * elsewhere is no failure. A run that ended because its task was cancelled is none either.
  */
 function taskRunDetectors(out: Map<string, Group>, f: Facts, day: number, now: number): void {
   const L = EVAL_LIMITS;
   const byTask = groupBy(f.taskRuns, (r) => String(r.taskId));
+  // Each task's runs once, in claim order, with each run's place in it.
+  const place = new Map<Run, { runs: Run[]; i: number }>();
+  for (const rows of byTask.values()) {
+    const runs = [...rows].sort((a, b) => Date.parse(a.claimedAt) - Date.parse(b.claimedAt) || a.id - b.id);
+    runs.forEach((r, i) => place.set(r, { runs, i }));
+  }
   const failed = f.taskRuns.filter((r) => r.error && r.endedAt && Date.parse(r.endedAt) >= day && (r.endKind === "infra" || r.outcome === "failed")
-    && (!givenBack(r) || giveBackCounts(r, byTask.get(String(r.taskId))!, now)));
+    && !stopped(r) && (!givenBack(r) || giveBackCounts(place.get(r)!.runs, place.get(r)!.i, now)));
   for (const [k, rows] of groupBy(failed, (r) => `${r.kind}\u0000${normalizeError(r.error!)}`)) {
     if (rows.length < L.failuresPerDay) continue;
     const [kind, norm] = k.split("\u0000") as [string, string];

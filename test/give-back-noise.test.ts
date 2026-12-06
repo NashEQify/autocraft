@@ -1,5 +1,6 @@
 // autocraft#988: a burst of give-backs from one Task Runner whose calls are retried elsewhere is no step failure, a task that keeps
-// being given back is, and the give-back reason names the readiness the runner reported.
+// being given back is, runs of cancelled tasks are none, and the give-back reason names the readiness the runner reported.
+// A give-back does not raise the task's try count, so the fixtures give its retry the same try, as the claim does.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { EvalFacts } from "../src/data/eval/index.ts";
@@ -37,30 +38,39 @@ test("step-failing: give-backs whose next try started at once are no step failur
   for (let t = 1; t <= 25; t++) {
     const end = NOW - 3 * H + t * 2_000;
     burst.back(t, 1, end);
-    burst.run(t, 2, end + 1_000, { endedAt: iso(end + 20 * M), endKind: "outcome", outcome: "done" });
+    burst.run(t, 1, end + 1_000, { endedAt: iso(end + 20 * M), endKind: "outcome", outcome: "done" });
   }
   assert.deepEqual(stepFailing(burst.runs), [], "a retried burst of give-backs is no step failure");
 
   // One task given back 3 times in a row is a problem, even when each next try started at once.
   const stuck = runsOf();
-  for (let n = 1; n <= 3; n++) stuck.back(99, n, NOW - 2 * H + n * 11 * M);
-  stuck.run(99, 4, NOW - 2 * H + 3 * 11 * M + 1_000, {});
+  for (let n = 1; n <= 3; n++) stuck.back(99, 1, NOW - 2 * H + n * 11 * M);
+  stuck.run(99, 1, NOW - 2 * H + 3 * 11 * M + 1_000, {});
   assert.equal(stepFailing(stuck.runs).length, 1, "a task that keeps being given back is reported");
 
   // Two give-backs in a row, each retried at once, stay below the streak.
   const twice = runsOf();
   for (const t of [1, 2]) {
-    for (let n = 1; n <= 2; n++) twice.back(t, n, NOW - 2 * H + t * M + n * 11 * M);
-    twice.run(t, 3, NOW - 2 * H + t * M + 2 * 11 * M + 1_000, { endedAt: iso(NOW - H), endKind: "outcome", outcome: "done" });
+    for (let n = 1; n <= 2; n++) twice.back(t, 1, NOW - 2 * H + t * M + n * 11 * M);
+    twice.run(t, 1, NOW - 2 * H + t * M + 2 * 11 * M + 1_000, { endedAt: iso(NOW - H), endKind: "outcome", outcome: "done" });
   }
   assert.deepEqual(stepFailing(twice.runs), [], "give-backs broken by a try that ran are no streak");
+});
+
+test("step-failing: runs of cancelled tasks are no step failure", () => {
+  const cancelled = runsOf();
+  for (let t = 1; t <= 6; t++) {
+    const end = NOW - 3 * H + t * M;
+    cancelled.run(t, 1, end - 10 * M, { endedAt: iso(end), endKind: "infra", layer: "runner", error: `the job was stopped: task ${t} is cancelled` });
+  }
+  assert.deepEqual(stepFailing(cancelled.runs), [], "a stopped job of a cancelled task is no failure of its step");
 });
 
 test("step-failing: a give-back whose next try did not start within the infra backoff counts, once that time has passed", () => {
   const late = runsOf();
   // Three tasks given back once each: one retried only after the backoff, two never retried, all long ago.
   late.back(1, 1, NOW - 2 * H);
-  late.run(1, 2, NOW - 2 * H + INFRA_BACKOFF_MS[0]! + M, {});
+  late.run(1, 1, NOW - 2 * H + INFRA_BACKOFF_MS[0]! + M, {});
   late.back(2, 1, NOW - 2 * H + M);
   late.back(3, 1, NOW - 2 * H + 2 * M);
   assert.equal(stepFailing(late.runs).length, 1, "give-backs whose tries did not go on are reported");
