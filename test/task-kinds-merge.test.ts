@@ -401,6 +401,39 @@ test("a ci-fix on a fork's branch, seeded at a merge that brings in workflow cha
     assert.equal(failed.cannot?.rule, "fork-workflows");
     assert.match(failed.cannot?.detail ?? "", /a\.txt/);
     assert.equal(gated.length, 1);
+
+    // A change to lines the merge brought in that the head already holds makes no difference there: the same cannot.
+    edits.push({ "a.txt": "one\n" });
+    const same = await runCiFix(db, fixTask, run, deps);
+    assert.ok(same.end === "outcome" && same.outcome === "failed");
+    assert.match(same.why, /makes no difference/);
+    assert.equal(same.cannot?.rule, "fork-workflows");
+    assert.match(same.cannot?.detail ?? "", /makes no difference/);
+    assert.equal(gated.length, 1);
+
+    // A failed end that has nothing to do with the head stays a plain failed end, which a retry follows. The first turn is cut and
+    // its note reads a change that conflicts on the head; the session reverts it, and the gate then refuses the clean change.
+    edits.push({ "a.txt": "ONE!\n" }, { "b.txt": "v\n" }, { "b.txt": "v\n" }, { "b.txt": "v\n" });
+    let turns = 0;
+    const refused: GateInput[] = [];
+    const refusing: SessionDeps = {
+      ...session,
+      async turn(o: TurnRequest) {
+        prompts.push(o.prompt);
+        if (turns++ === 0) return { callId: "1", report: null, cost: 0, stopped: { limit: "turns", error: "cut", lastText: null } };
+        return { callId: "1", report: { outcome: "pushed", summary: "Fix the test" } satisfies SessionReport, cost: 0 };
+      },
+      gate: async (_d, input) => {
+        refused.push(input);
+        return { pass: false, step: "lint", problems: [{ step: "lint", code: "lint-script", detail: "lint failed" }] };
+      },
+    };
+    const refusedEnd = await runCiFix(db, fixTask, run, { ...deps, session: refusing });
+    assert.ok(refusedEnd.end === "outcome" && refusedEnd.outcome === "failed", JSON.stringify(refusedEnd));
+    assert.match(refusedEnd.why, /the gate refused the change/);
+    assert.equal(refusedEnd.cannot, undefined, "a failure that is not the change's on the head is no fork-workflows cannot");
+    assert.equal(refused.length, 3);
+    assert.equal(edits.length, 0);
   } finally {
     await t.close();
     rmSync(root, { recursive: true, force: true });

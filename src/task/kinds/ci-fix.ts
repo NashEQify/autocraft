@@ -161,7 +161,8 @@ function onHeadSession(task: Task, m: { git: Git; head: string }, deps: CiFixDep
         const change = await w.readChange(d, ws, base, message);
         if (!change || !("commit" in change)) return change;
         const onHead = await changeOnHead(m.git, base, change.commit, m.head, message, await identity(d, task.item.repo));
-        if ("fails" in onHead) failed.fails = onHead.fails;
+        // Every read sets it: a cut turn's note reads the change too, and the try goes on in the same tree, so only the read that ended the try counts.
+        failed.fails = "fails" in onHead ? onHead.fails : null;
         return onHead;
       },
     },
