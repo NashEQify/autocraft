@@ -1024,10 +1024,30 @@ export async function ghRerunMainFailed(w: Writer, g: GuardedRepo, exec: Exec, o
 /** Workflow run states GitHub gives a run that has not ended. */
 const RUN_OPEN = new Set(["queued", "in_progress", "waiting", "requested", "pending"]);
 
+/** What a cancel of a run that had already completed gives: nothing was left to cancel. */
+const COMPLETED: ExecResult = { code: 0, stdout: "completed", stderr: "" };
+
+/**
+ * Cancels one workflow run, made once per job (`ci-cancel`, keyed by the run). A run that completed between the read and the cancel
+ * (GitHub answers HTTP 409 "Cannot cancel a workflow run that is completed") counts as done, recorded with `completed: true` and no
+ * error; `completed` says so. Every other failure is recorded as failed.
+ */
+async function cancelRun(w: Writer, identity: string, exec: Exec, o: { repo: string; target: string; runId: number; head: string }, details: Details): Promise<{ r: ExecResult; completed: boolean }> {
+  const r = await recorded(w, identity, "ci-cancel", o.target, { ...details, run: o.runId, head: o.head },
+    async () => {
+      const x = await exec("gh", ["api", "-X", "POST", `repos/${slugOf(o.repo)}/actions/runs/${o.runId}/cancel`], identity === "legacy" ? { inherit: true } : undefined);
+      return x.code !== 0 && httpStatus(x) === 409 && /completed/i.test(`${x.stderr} ${x.stdout}`) ? COMPLETED : x;
+    },
+    (x) => (x === COMPLETED ? { completed: true } : {}),
+    (x) => (x.code === 0 ? null : oneLine(x.stderr || x.stdout) || `exit code ${x.code}`),
+    { key: onceKey("cancel", o.runId), replay: (d) => (d.completed === true ? COMPLETED : ghReplay(d)) });
+  return { r, completed: r === COMPLETED };
+}
+
 /**
  * Cancels the workflow runs still open at the tip of one of AutoCraft's own batches that ended (a superseded or closed car): its CI no
  * longer decides anything. Part of the close-own cleanup, so a close-own grant makes it too. A run waiting for a maintainer's approval
- * uses no runner and is left alone.
+ * uses no runner and is left alone. A run that completed before its cancel counts as done and is not in `cancelled`.
  */
 export async function ghCancelOwnRuns(w: Writer, g: Grant, exec: Exec, b: { id: number; repo: string; commit_sha: string }, details: Details = {}): Promise<{ cancelled: number[] } | { off: ExecResult }> {
   covers(g, b.repo, undefined, { closeOwn: true });
@@ -1046,9 +1066,9 @@ export async function ghCancelOwnRuns(w: Writer, g: Grant, exec: Exec, b: { id: 
   const open = (reply.workflow_runs ?? []).filter((x) => x.head_sha === o.head && RUN_OPEN.has(x.status ?? ""));
   const cancelled: number[] = [];
   for (const run of open) {
-    const c = await viaGh(w, identity, exec, "ci-cancel", `${o.repo}:${o.head.slice(0, 8)}`, { ...details, run: run.id, head: o.head },
-      ["api", "-X", "POST", `repos/${slugOf(o.repo)}/actions/runs/${run.id}/cancel`], undefined, onceKey("cancel", run.id));
-    if (c.code !== 0) return { off: c };
+    const c = await cancelRun(w, identity, exec, { repo: o.repo, target: `${o.repo}:${o.head.slice(0, 8)}`, runId: run.id, head: o.head }, details);
+    if (c.completed) continue;
+    if (c.r.code !== 0) return { off: c.r };
     cancelled.push(run.id);
   }
   return { cancelled };
@@ -1057,7 +1077,8 @@ export async function ghCancelOwnRuns(w: Writer, g: Grant, exec: Exec, b: { id: 
 /**
  * Restarts CI at a PR's head commit that never reported a check (design 5.1): each first-attempt workflow run still open is
  * cancelled, and each first-attempt run that ended cancelled is rerun in full, once (the rerun is attempt 2, which a later call
- * leaves alone). A run whose cancel has not ended yet is left in `waiting`: the caller sends again. Runs waiting for a
+ * leaves alone). A run that completed before its cancel counts as done: it is not in `cancelled`, and it is rerun only if it
+ * ended cancelled. A run whose cancel has not ended yet is left in `waiting`: the caller sends again. Runs waiting for a
  * maintainer's approval are left to the fork-run approval.
  */
 export async function ghRestartRuns(w: Writer, exec: Exec, g: Guarded<"cifix">, details: Details = {}): Promise<{ runs: number; cancelled: number[]; rerun: number[]; waiting: number[] } | { off: ExecResult }> {
@@ -1074,13 +1095,16 @@ export async function ghRestartRuns(w: Writer, exec: Exec, g: Guarded<"cifix">, 
   if ("off" in before) return before;
   const first = before.filter((x) => x.attempt === 1);
   const cancelled: number[] = [], rerun: number[] = [], waiting: number[] = [];
+  let asked = false;
   for (const run of first.filter((x) => RUN_OPEN.has(x.status))) {
-    const r = await viaGh(w, identity, exec, "ci-cancel", refOf(g.repo, g.number), { ...details, run: run.id, head: g.head },
-      ["api", "-X", "POST", `repos/${slugOf(g.repo)}/actions/runs/${run.id}/cancel`], undefined, onceKey("cancel", run.id));
-    if (r.code !== 0) return { off: r };
+    const c = await cancelRun(w, identity, exec, { repo: g.repo, target: refOf(g.repo, g.number), runId: run.id, head: g.head }, details);
+    asked = true;
+    if (c.completed) continue;
+    if (c.r.code !== 0) return { off: c.r };
     cancelled.push(run.id);
   }
-  const after = cancelled.length ? await read() : before;
+  // A run that completed before its cancel still reads as open in `before`: read again whenever a cancel was asked.
+  const after = asked ? await read() : before;
   if ("off" in after) return after;
   for (const run of after.filter((x) => x.attempt === 1 && (x.status === "completed" ? x.conclusion === "cancelled" : RUN_OPEN.has(x.status)))) {
     if (run.status !== "completed") { waiting.push(run.id); continue; }
