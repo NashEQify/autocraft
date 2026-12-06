@@ -48,9 +48,12 @@ export const steerReviewDeps: SteerReviewDeps = {
 
 const short = (sha: string): string => sha.slice(0, 8);
 
-/** The heads the run's steers sent the review to before `to`: a record that replaces another keeps them (ReviewSteer.earlier). */
+/**
+ * The heads the run's steers sent the review to before `to`: a record that replaces another keeps them (ReviewSteer.earlier). A
+ * record that cannot be read throws, so the steer stops rather than save a record without them.
+ */
 async function earlierHeads(db: Db, runId: number, to: string): Promise<{ earlier?: string[] }> {
-  const prev = await loadSteerRecord(db, runId).catch(() => null);
+  const prev = await loadSteerRecord(db, runId);
   const earlier = prev ? [...new Set([...(prev.earlier ?? []), prev.to])].filter((h) => h !== to) : [];
   return earlier.length ? { earlier } : {};
 }
@@ -99,13 +102,14 @@ export async function steerReview(db: Db, taskId: number, to: string, deps: Stee
   const work = await liveWorkOf(db, task);
   const run = work.runs.at(-1);
   if (!run) return null;
+  const earlier = await earlierHeads(db, run.id, to);
   const d = await deps.delta(db, task, from, to);
   if ("unseparated" in d) {
     deps.log(`review task ${taskId} not steered to ${short(to)}: the commits after ${short(from)} cannot be told apart from the rest of the pull request (${d.unseparated})`);
     return null;
   }
   if (!d.delta) {
-    const record: ReviewSteer = { from, to, at: deps.now(), calls: [], missed: [], ...(await earlierHeads(db, run.id, to)), done: true, unchanged: true };
+    const record: ReviewSteer = { from, to, at: deps.now(), calls: [], missed: [], ...earlier, done: true, unchanged: true };
     return (await saveSteerRecord(db, run.id, record)) ? record : null;
   }
   const ws = run.workspaceId ?? work.sessions.find((s) => s.workspaceId !== null)?.workspaceId ?? null;
@@ -118,7 +122,7 @@ export async function steerReview(db: Db, taskId: number, to: string, deps: Stee
     return null;
   }
   await deps.place(db, { id: ws, repo: task.item.repo, head: from }, task, [{ path: NEW_COMMITS_PATH, text: d.delta }]);
-  const record: ReviewSteer = { from, to, at: deps.now(), calls: [], missed: [], ...(await earlierHeads(db, run.id, to)) };
+  const record: ReviewSteer = { from, to, at: deps.now(), calls: [], missed: [], ...earlier };
   if (!(await saveSteerRecord(db, run.id, record))) return null;
   const { callIds } = await liveWorkOf(db, task);
   const text = steerNote(record, task.scope);

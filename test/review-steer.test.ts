@@ -157,6 +157,21 @@ test("a later push's record keeps the heads earlier steers sent the review to, s
   assert.deepEqual(record?.earlier, [B], "the first steer's head is kept");
   assert.deepEqual(await reviewLintDeps.heads(db, twice.task, twice.run.id), [A, B, C], "the location lint reads all three");
   for (const c of twice.calls) await end(c.secret);
+
+  // A record that cannot be read stops the steer: a new one saved without the earlier heads would lose them.
+  const unread = await review();
+  await steerReview(db, unread.task.id, B, deps().d);
+  const failing = new Proxy(db, { get(t, k) {
+    const v = Reflect.get(t, k, t);
+    if (k !== "get") return typeof v === "function" ? v.bind(t) : v;
+    return (q: { compile?: () => { sql: string } }, ...rest: unknown[]) => {
+      if (/^select "steer_record"/.test(q.compile?.().sql ?? "")) throw new Error("the record cannot be read");
+      return (v as (...a: unknown[]) => unknown).call(t, q, ...rest);
+    };
+  } }) as typeof db;
+  await assert.rejects(steerReview(failing, unread.task.id, C, deps().d), /cannot be read/);
+  assert.equal((await loadSteerRecord(db, unread.run.id))?.to, B, "the record and its head stay");
+  for (const c of unread.calls) await end(c.secret);
 });
 
 test("with no live call, the review covers the new head only through a call that took the note; one queued while the steer was written does not", async () => {
