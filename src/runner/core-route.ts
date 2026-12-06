@@ -126,8 +126,8 @@ export type RunnerCheck = { tokenId: number; label: string | null; helperVersion
 
 /**
  * Whether the login's runners can take a task needing `tiers` (the first is its turn's) on `repo` now, and the room they have
- * for it; else the first reason in the order a person fixes them: offline, not ready (cooling off, quota-held, its harness
- * login about to refresh, or reporting but not claiming), no claude runner with a model of each needed tier (a turn is a
+ * for it; else the first reason in the order a person fixes them: offline, not ready (quota-held, its harness login refreshing
+ * or about to refresh, another readiness, or reporting but not claiming; a runner cooling off is named by the readiness it reports), no claude runner with a model of each needed tier (a turn is a
  * workspace session, which only the claude harness leases: src/remote/calls.ts leaseOne), its claude runners too old for
  * workspace sessions (`version`: calls.ts WORKSPACE_HELPER), or no room: no free slot (`busy`), free slots but their own Max calls
  * at once used up (`at-limit`), or free slots that the runs bound to it without a call yet will take (`reserved`). On the
@@ -155,7 +155,8 @@ function loginRead(v: RouteView, login: string, repo: string, tiers: readonly Ti
   if (!canWriteOf(s)(login, repo)) return no("not-ready", { denied: true });
   const ready = fresh.filter((r) => freshReady(s, r, now));
   if (!ready.length) {
-    const why = fresh.some((r) => s.cooled.has(r.tokenId)) ? "not-ready" : fresh.some((r) => r.readiness === "quota-held") ? "quota-held" : fresh.some((r) => r.readiness === "login-refresh") ? "login-refresh" : "not-ready";
+    // The readiness the runners report names the reason, also while they cool off; a cooled-off runner that reports ready is not ready.
+    const why = fresh.some((r) => r.readiness === "quota-held") ? "quota-held" : fresh.some((r) => r.readiness === "login-refresh") ? "login-refresh" : "not-ready";
     return no(why, why !== "login-refresh" ? { fault: fault(fresh) } : {});
   }
   // A harness login that renews soon leaves every core turn (an hour's limit) for after its refresh (src/remote/view.ts LOGIN_CUT_MIN_MS).
@@ -881,7 +882,8 @@ const GIVE_BACK_CHECK_MS = 15_000;
 
 /**
  * For a turn queued for `login`'s runners: a check that returns why the call goes back (none of the login's runners can take
- * it: offline, not ready, quota-held, its harness login refreshing, not claiming, or without the turn's model) once that has
+ * it: offline, not ready, quota-held, its harness login refreshing, not claiming, or without the turn's model; the readiness the
+ * runner reports, also while it cools off) once that has
  * held for GIVE_BACK_AFTER_MS, else null. Busy runners keep the call on every lane: a slot frees (the own lane is never full). On
  * the interactive lane a runner that no longer runs one, or a user who set their Interactive slots to 0, gives it back. A
  * runner refreshing its login or holding for its reserve (quota-held) with a known end (heldUntil) keeps the call instead, with
