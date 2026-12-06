@@ -501,6 +501,15 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       const task = ctx.task;
       const end = ctx.end;
       if (!task || !end || !endsTry(task, event.runId, ctx.newest)) break;
+      // A review of a head the PR has left whose run ended on the github layer (a head move no head-moved event cancelled it for:
+      // someone's push on top of its start head, or an own push) is not tried again: every retry would read the diff at the stale
+      // head and fail the same way. The task is cancelled, as a head move cancels it, with no try and no infra failure counted,
+      // and the review of the live head follows from next().
+      if (f?.kind === "pr" && end.end === "infra" && end.layer === "github" && task.kind === "review" && !task.pushes && task.scope !== "post-merge"
+        && task.headAtStart !== null && f.github.head !== task.headAtStart) {
+        it.moves.push(cancelMove(task.id, event.at));
+        break;
+      }
       onRunEnd(it, task, end, triesOf(f, task), event.at, fns, ctx.startAccepted ?? (task.headAtStart !== null && task.headAtStart === row0.acceptedHead), ctx.stops ?? NO_STOPS, prDefaultHead(f), carryCtx(f), prHead(f), f?.kind === "pr" && f.github.ownPr === true);
       // A review that was kept through someone else's push ends at its start head while the PR is already at a newer one: its
       // question is asked at the head the PR has now, or the same step would withdraw it (causeHolds). The delta review of the

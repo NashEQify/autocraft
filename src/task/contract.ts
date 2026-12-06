@@ -499,12 +499,31 @@ export type StoppedEnd = { end: "stopped"; limit: SessionLimit; error: string; n
  */
 export type FaultEnd = { end: "fault"; error: string };
 /**
- * The PR's diff at `head` could be read from neither GitHub nor git (a review, before its seed): no work try and no layer's
- * failure. The task is tried again after INFRA_BACKOFF_MS and the item's wait names the reason; the DIFF_UNREAD_MAX-th such end
- * at one head asks a person `cannot` (rule `diff-unread`). A new head or an answer starts the count again.
+ * The PR's diff at `head` could be read from neither GitHub nor git while the PR was still at `head` (a review, before its seed):
+ * no work try and no layer's failure. The task is tried again after INFRA_BACKOFF_MS and the item's wait names the reason; the
+ * DIFF_UNREAD_MAX-th such end at one head asks a person `cannot` (rule `diff-unread`). A new head or an answer starts the count
+ * again. A head that moved since the task started is no UnreadEnd and does not count toward DIFF_UNREAD_MAX: the read throws
+ * HeadMovedError (headMovedEnd).
  */
 export type UnreadEnd = { end: "unread"; head: string; error: string };
 export type RunEnd = OutcomeEnd | FailedEnd | InfraEnd | StoppedEnd | FaultEnd | UnreadEnd;
+
+/**
+ * The PR's head is no longer the one the task started at (`from`): no retry at `from` reads its diff. When the head-moved event
+ * cancelled the task, runTask rethrows its stop (TaskStoppedError), which the job records as a runner-layer end that the
+ * reducer ignores as the task no longer runs: no try. Otherwise runTask ends the run with headMovedEnd (src/task/session.ts),
+ * a github-layer infra end; for a review whose head the PR has left, the reducer cancels the task on that end instead of
+ * retrying it at the stale head, and the review of the live head follows.
+ */
+export class HeadMovedError extends Error {
+  readonly from: string;
+  readonly head: string;
+  constructor(from: string, head: string) {
+    super(`the head moved to ${head.slice(0, 7)} since ${from.slice(0, 7)}`);
+    this.from = from;
+    this.head = head;
+  }
+}
 
 export type TaskRun = {
   id: number;
