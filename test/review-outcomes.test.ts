@@ -4,6 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { findingsOf } from "../src/task/kinds/review.ts";
 import { reviewBeforeRun, type ReviewContextDeps } from "../src/task/review/context.ts";
+import { orGit } from "../src/task/review/own-diffs.ts";
 import { reviewPrompt } from "../src/task/review/prompts.ts";
 import { PR_DIFF_PATH } from "../src/task/workspace.ts";
 import { liftPostMergeTrips } from "../src/item/merge-breaker.ts";
@@ -21,7 +22,7 @@ import { causeHolds, next, queuedHold, UNCOVERED_REASON } from "../src/item/next
 import { applyIntent } from "../src/item/reduce.ts";
 import { waitLine } from "../src/item/line.ts";
 import { AUTO_RULE, type ItemEvent, type ItemRow, type PrFacts, type Question } from "../src/item/contract.ts";
-import type { FindingClass, RunEnd, SessionInput, Task, TaskResult } from "../src/task/contract.ts";
+import { HeadMovedError, type FindingClass, type RunEnd, type SessionInput, type Task, type TaskResult } from "../src/task/contract.ts";
 import type { Db } from "../src/db/index.ts";
 
 const NOW = "2026-11-29T10:00:00.000Z";
@@ -229,6 +230,14 @@ test("a diff neither GitHub nor git gives backs off with its reason named, and t
   const ask = third.asks[0];
   assert.ok(ask?.kind === "cannot" && ask.cause.kind === "cannot" && ask.cause.rule === "diff-unread" && ask.text.includes(error), "the third failure asks a person, naming the reason");
   assert.equal(third.moves.find((m) => m.id === review.id)?.patch.state, "done");
+});
+
+test("a PR diff read whose head moved since the task started throws HeadMovedError instead of ending as unread", async () => {
+  // GitHub's read at a head the PR has left, through the git fallback the review reads with: no git read, and the move stays marked.
+  const ghMoved = async () => ({ ok: false as const, tooLarge: false, error: `head moved to ${HEAD.slice(0, 7)} since ${LATER.slice(0, 7)}`, moved: HEAD });
+  const prDiff = async () => await orGit(ghMoved, async () => { throw new Error("git is not read for a moved head"); })(REPO, 7, LATER);
+  // No RunEnd comes back, so nothing adds to tries.unread and no `cannot` question is asked; runTask ends it as a head move.
+  await assert.rejects(reviewBeforeRun({} as Db, task(), deps({ prDiff })), (e: unknown) => e instanceof HeadMovedError && e.from === LATER && e.head === HEAD);
 });
 
 test("changed files a review did not read keep a head off the automatic rule until a later review reads them all; a person's approval merges", () => {

@@ -4,7 +4,7 @@
 // size: a diff GitHub does not serve is read from git, and one over a read's size gets a file index in the prompt
 // (src/task/review/prompts.ts). Commits that cannot be told apart from the rest of the PR are judged in the whole diff.
 import type { Db } from "../../db/index.ts";
-import { isIssueReview, type KindContext, type RunEnd, type Task } from "../contract.ts";
+import { HeadMovedError, isIssueReview, type KindContext, type RunEnd, type Task } from "../contract.ts";
 import { issueOfPr } from "../../data/item/index.ts";
 import { tasksOf } from "../../data/task/index.ts";
 import { investigationLines, latestInvestigation } from "../investigate.ts";
@@ -108,7 +108,9 @@ async function deltaOf(db: Db, task: Task, deps: ReviewContextDeps): Promise<Del
 
 /**
  * Before a review's seed, with no pod: the diff a pull request's review judges (the PR's at the head, or what a merge landed) is read, and one that
- * neither GitHub nor git gives ends the run as UnreadEnd (the item's named wait, then a `cannot` question). For a delta review,
+ * neither GitHub nor git gives at the head ends the run as UnreadEnd (the item's named wait, then a `cannot` question). A head that
+ * moved since the task started is no unread diff: the read throws HeadMovedError, which runTask ends as a stop with no try when the
+ * head-moved event cancelled the task, or as headMovedEnd's github-layer end. For a delta review,
  * commits that leave the PR's own diff as it was (a merge of the base branch, a rebase) are accepted with no model call (owner,
  * 11-26). Every other review runs, whatever the size of its change.
  */
@@ -117,6 +119,7 @@ export async function reviewBeforeRun(db: Db, task: Task, deps: ReviewContextDep
   // An issue review judges the issue against the default branch at `head`: there is no pull request diff to read.
   if (head && !isIssueReview(task)) {
     const r = task.scope === "post-merge" ? await deps.merged(task.item.repo, task.item.number) : await deps.prDiff(db, task);
+    if (r && !r.ok && "moved" in r && typeof r.moved === "string") throw new HeadMovedError(head, r.moved);
     if (r && !r.ok) return { end: { end: "unread", head, error: r.error } };
   }
   if (task.scope !== "delta") return { task };

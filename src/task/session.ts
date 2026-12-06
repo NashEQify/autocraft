@@ -46,7 +46,7 @@ import { prDiffOrGit } from "./review/own-diffs.ts";
 import { exec, fixupDir, Git } from "../github/git.ts";
 import { ownPushLanded, readConfig, SETTINGS } from "../data/control/index.ts";
 import {
-  GATE_REFUSALS_MAX, GATE_STEPS, GATE_STAGE_PREFIX, GIVEN_BACK, HARNESS_KINDS, isIssueReview, NO_ROOM, REPORT_LOST, LOGIN_CUTS_MAX, OUTCOMES, deniedPush, SESSION_LIMIT_DEFAULTS, STOPS_CONTINUED_MAX,
+  GATE_REFUSALS_MAX, GATE_STEPS, GATE_STAGE_PREFIX, GIVEN_BACK, HARNESS_KINDS, HeadMovedError, isIssueReview, NO_ROOM, REPORT_LOST, LOGIN_CUTS_MAX, OUTCOMES, deniedPush, SESSION_LIMIT_DEFAULTS, STOPS_CONTINUED_MAX,
   type CannotBlock, type OutcomeEnd, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type ItemStanding, type KindModule, type PassContext, type PassPlan, type PassRecord, type RunEnd, type SessionForm, type SessionInput, type StoppedEnd, type TurnCut, type TurnStopLimit,
   type SessionReport, type Task, type TaskRun, type TaskState, type TextProblem,
 } from "./contract.ts";
@@ -522,17 +522,6 @@ export class TaskStoppedError extends StoppedError {
  * with this error named and lists it on health. (contract-requests.md, T1.5 fix: a RunEnd for it.)
  */
 export class HarnessFault extends Error {}
-
-/** The PR's head is no longer the one the task started at (`from`): no retry at `from` reads its diff (headMovedEnd). */
-export class HeadMovedError extends Error {
-  readonly from: string;
-  readonly head: string;
-  constructor(from: string, head: string) {
-    super(`the head moved to ${head.slice(0, 7)} since ${from.slice(0, 7)}`);
-    this.from = from;
-    this.head = head;
-  }
-}
 
 /**
  * The end of a run whose task's head moved. A push of this task's own that landed there is the task's push: the head-moved event
