@@ -47,13 +47,17 @@ export type ReviewLintDeps = {
   /** The heads the review read: the task's head and, for a review steered to a later push, that push's head. */
   heads(db: Db, task: Task, runId: number | undefined): Promise<string[]>;
   /**
-   * The lines of `path` at the first of `heads` that has it; null when every head was read and none has it; undefined when it
-   * cannot be told (no head could be read, or the file is there but cannot be read), so the location is not refused.
+   * The most lines `path` has at any of `heads`, so a line any head has counts; null when every head was read and none has it;
+   * undefined when it cannot be told (a head or the file at one cannot be read), so the location is not refused.
    */
   lines(repo: string, heads: readonly string[], path: string): Promise<number | null | undefined>;
 };
 
-const lineCount = (text: string): number => (text.endsWith("\n") ? text.split("\n").length - 1 : text.split("\n").length);
+const lineCount = (text: string): number => (text === "" ? 0 : text.endsWith("\n") ? text.split("\n").length - 1 : text.split("\n").length);
+
+/** A finding's file as findingsOf (src/task/kinds/review.ts) keeps it: whitespace collapsed, at most 300 characters, no leading /work/src/ or ./. */
+export const findingPath = (v: unknown): string =>
+  (typeof v === "string" ? v.replace(/\s+/g, " ").trim().slice(0, 300) : "").replace(/^\/?work\/src\//, "").replace(/^\.?\//, "");
 
 export const reviewLintDeps: ReviewLintDeps = {
   dir: referenceDir,
@@ -68,16 +72,17 @@ export const reviewLintDeps: ReviewLintDeps = {
     try {
       const g = new Git(exec, fixupDir(), repo);
       await g.init();
-      let read = false;
+      let most: number | null = null;
       for (const head of heads) {
-        if (!(await g.fetchCommit(owner, repo, head))) continue;
-        read = true;
+        if (!(await g.fetchCommit(owner, repo, head))) return undefined;
         const t = await g.git(["ls-tree", head, "--", path]);
-        if (t.code !== 0 || !t.stdout.trim()) continue;
+        if (t.code !== 0) return undefined;
+        if (!t.stdout.trim()) continue;
         const f = await g.file(head, path);
-        return f.ok ? lineCount(f.content) : undefined;
+        if (!f.ok) return undefined;
+        most = Math.max(most ?? 0, lineCount(f.content));
       }
-      return read ? null : undefined;
+      return most;
     } catch {
       return undefined;
     }
@@ -94,8 +99,8 @@ export async function locationProblems(task: Task, report: SessionReport, heads:
   const out: TextProblem[] = [];
   for (const [i, f] of findings.entries()) {
     const o = obj(f);
-    // The same normalising findingsOf (src/task/kinds/review.ts) applies, so the path checked is the one the item keeps.
-    const file = (str(o?.file) ?? "").trim().replace(/^\/?work\/src\//, "").replace(/^\.?\//, "");
+    // The path checked is the one the item keeps.
+    const file = findingPath(o?.file);
     if (!file) continue;
     const line = typeof o?.line === "number" && Number.isInteger(o.line) && o.line > 0 ? o.line : undefined;
     const n = await count(file);

@@ -10,6 +10,7 @@ import { test } from "node:test";
 import type { Db } from "../src/db/index.ts";
 import { loadOwners } from "../src/owners.ts";
 import type { SessionReport, Task } from "../src/task/contract.ts";
+import { findingsOf } from "../src/task/kinds/review.ts";
 import { lintReview, reviewLintDeps, stripReview, type ReviewLintDeps } from "../src/task/review/lint.ts";
 
 const HEAD = "a".repeat(40), PUSHED = "b".repeat(40);
@@ -17,16 +18,15 @@ const task = { id: 1, item: { repo: "demo", number: 7 }, headAtStart: HEAD } as 
 const db = {} as Db;
 const opts = { stage: "first" as const, statements: [], login: null };
 
-/** A tree per head: path → lines; `unread` heads cannot be read. */
+/** A tree per head: path → lines; a head with no tree cannot be read. */
 const deps = (trees: Record<string, Record<string, number>>, heads = [HEAD]): ReviewLintDeps => ({
   dir: () => undefined,
   semantic: () => { throw new Error("no reference documentation"); },
   heads: async () => heads,
   lines: async (_repo, hs, path) => {
-    const read = hs.filter((h) => trees[h]);
-    if (!read.length) return undefined;
-    for (const h of read) if (trees[h]![path] !== undefined) return trees[h]![path]!;
-    return null;
+    if (hs.some((h) => !trees[h])) return undefined;
+    const counts = hs.map((h) => trees[h]![path]).filter((n): n is number => n !== undefined);
+    return counts.length ? Math.max(...counts) : null;
   },
 });
 
@@ -51,6 +51,12 @@ test("a location is checked at the pushed head a steered review also read, and a
   assert.deepEqual(await lintReview(db, task, r, opts, deps({})), [], "no head could be read: the location is not refused");
 });
 
+test("the path is checked as the item keeps it: whitespace collapsed, as findingsOf does", async () => {
+  const r = report([{ title: "Spaced", detail: "a path with a run of spaces", blocking: false, file: "src/my   file.rs", line: 2 }]);
+  assert.deepEqual(await lintReview(db, task, r, opts, deps({ [HEAD]: { "src/my file.rs": 5 } })), [], "the collapsed path is the one looked up");
+  assert.equal(findingsOf(r.findings)[0]?.file, "src/my file.rs", "and the one the item keeps");
+});
+
 test("a location the fix turn left is removed and the finding keeps its text", () => {
   const r = report([
     { title: "Wrong file", detail: "cited a file the PR does not have", blocking: true, file: "src/missing.rs", line: 3 },
@@ -63,12 +69,16 @@ test("a location the fix turn left is removed and the finding keeps its text", (
   assert.equal(second?.file, "src/lib.rs", "another finding keeps its location");
 });
 
-test("the default lookup reads AutoCraft's clone at the head: a missing file is null, a file its line count", async (t) => {
+test("the default lookup reads AutoCraft's clone at the heads: a missing file is null, a file the most lines any head has, an unreadable head undefined", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "review-locations-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const prev = process.env.AUTOCRAFT_FIXUP_DIR;
-  process.env.AUTOCRAFT_FIXUP_DIR = join(root, "fixups");
-  t.after(() => { if (prev === undefined) delete process.env.AUTOCRAFT_FIXUP_DIR; else process.env.AUTOCRAFT_FIXUP_DIR = prev; });
+  // The clone, and a fetch of a head it lacks sent to a folder that does not exist rather than to GitHub.
+  const env: Record<string, string> = { AUTOCRAFT_FIXUP_DIR: join(root, "fixups"), GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `url.${join(root, "nowhere")}/.insteadOf`, GIT_CONFIG_VALUE_0: "https://github.com/" };
+  for (const [k, v] of Object.entries(env)) {
+    const prev = process.env[k];
+    process.env[k] = v;
+    t.after(() => { if (prev === undefined) delete process.env[k]; else process.env[k] = prev; });
+  }
   loadOwners(() => ({ rows: [{ name: "demo", owner: "acme" }], home: null }));
   const work = join(root, "work");
   const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } }).trim();
@@ -78,9 +88,17 @@ test("the default lookup reads AutoCraft's clone at the head: a missing file is 
   git(work, "add", ".");
   git(work, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--quiet", "-m", "one");
   const head = git(work, "rev-parse", "HEAD");
+  writeFileSync(join(work, "src", "lib.rs"), "fn a() {}\nfn b() {}\nfn c() {}\nfn d() {}\nfn e() {}\n");
+  writeFileSync(join(work, "src", "empty.rs"), "");
+  git(work, "add", ".");
+  git(work, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--quiet", "-m", "two");
+  const pushed = git(work, "rev-parse", "HEAD");
   git(root, "init", "--bare", "--quiet", join(root, "fixups", "demo"));
   git(work, "push", "--quiet", join(root, "fixups", "demo"), `HEAD:refs/heads/main`);
   assert.equal(await reviewLintDeps.lines("demo", [head], "src/lib.rs"), 3);
+  assert.equal(await reviewLintDeps.lines("demo", [head, pushed], "src/lib.rs"), 5, "a line only the longer steered version has counts");
+  assert.equal(await reviewLintDeps.lines("demo", [pushed], "src/empty.rs"), 0, "an empty file has no lines");
   assert.equal(await reviewLintDeps.lines("demo", [head], "src/missing.rs"), null);
+  assert.equal(await reviewLintDeps.lines("demo", [head, "f".repeat(40)], "src/missing.rs"), undefined, "a head that cannot be read refuses nothing");
   assert.equal(await reviewLintDeps.lines("unknown-repo", [head], "src/lib.rs"), undefined, "a repo with no known owner is not looked up");
 });
