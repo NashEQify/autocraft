@@ -9,6 +9,7 @@ import type { SessionReport, Task, TaskSpec } from "../src/task/contract.ts";
 import { conflictKind } from "../src/task/kinds/conflict.ts";
 import { applyIntent } from "../src/item/reduce.ts";
 import { availableEntries } from "../src/skills/registry.ts";
+import { failedTwiceAsk } from "../src/item/next.ts";
 
 const ITEM = { repo: "photocraft", number: 12 };
 const AT = "2026-11-29T10:00:00.000Z";
@@ -640,4 +641,38 @@ test("free text answering a plan question changes the plan on every surface, wit
   const n = await send(words, none, {}, { readers });
   assert.equal(n.kind, "ambiguous");
   assert.ok(asked > 0, "the router read it");
+});
+
+test("try again and retry on a failed-twice question answer it with a yes, no reader asked, and keep the goal, approval and weight", async () => {
+  const p = parse("review, implement and merge", { repo: "photocraft" });
+  assert.ok(p.kind !== "ambiguous");
+  const by = { login: "mira", at: AT, via: "github" as const };
+  const started = { ...applyCommands(rowOf({ kind: "issue" }), commandsOf(p, { repo: "photocraft", parts: null }), by, { question: null, head: null, live: { pushing: null, readOnly: [] } }).row, state: "asking" as const };
+  assert.deepEqual([started.goal, started.afterReview, started.approved?.login], ["review", "implement", "mira"], "the item is started as review, implement and merge");
+  const asked = failedTwiceAsk({ kind: "review", scope: "issue", instruction: null, trigger: {}, headAtStart: "fff0000" }, 7);
+  const failedTwice = (options = asked.options ?? []): Question => ({ ...asked, options, id: 30, item: ITEM, taskId: 7, askedAt: AT, inbox: ["mira"], state: "open" });
+  const issue = (q: Question) => {
+    const w = world(started, q);
+    w.store.facts = async () => ({ ...factsOf(w.now().row, w.now().question), kind: "issue", plan: null, implementationPr: null }) as unknown as Facts;
+    return w;
+  };
+  const readers = { choose: async () => assert.fail("no reader"), translate: async () => assert.fail("no reader"), score: async () => assert.fail("no reader") };
+  const stored = failedTwice([{ label: "Try again", commands: [] }, { label: "Hold", commands: [{ word: "hold" }] }]);
+  for (const [text, q] of [["try again", failedTwice()], ["Retry", failedTwice()], ["@autocraftbot run it again, please", failedTwice()], ["Try again.", stored]] as const) {
+    const w = issue(q);
+    const r = await send(text, w, {}, { readers, slug: "autocraftbot" });
+    assert.equal(r.kind, "applied", text);
+    assert.equal(w.events.length, 1, text);
+    const e = w.events[0]!;
+    assert.ok(e.kind === "answer" && e.questionId === 30, `${text}: answers the question`);
+    assert.deepEqual(e.kind === "answer" && e.commands, [{ word: "yes" }], text);
+    assert.equal(e.kind === "answer" && e.read?.reader, "parser", text);
+    const row = w.now().row;
+    assert.deepEqual([row.goal, row.afterReview, row.approved?.login, row.weight], [started.goal, started.afterReview, started.approved?.login, started.weight], text);
+  }
+  // On the dashboard, which reads unclear text later, the option applies at once.
+  const dash = issue(failedTwice());
+  const d = await request(null as never, { actor: { login: "mira", githubId: 1 }, on: ITEM, items: [], text: "try again", via: "dashboard" }, { ...DASHBOARD, store: dash.store, now: () => AT, readers });
+  assert.equal(d.kind, "applied");
+  assert.deepEqual(dash.events.map((x) => x.kind), ["answer"]);
 });

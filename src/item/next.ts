@@ -572,8 +572,8 @@ function afterNotOurs(f: PrFacts, ownSide: boolean): Next | null {
 /**
  * The question after CI fixes at a head that holds the default branch (an update for its current head ran there) found the
  * failure not the PR's: the newest found the same tests as the one before it, after the failed jobs ran again, or NOT_OURS_MAX
- * did. Its cause is `failed-twice` of ci-fix, so a yes runs the CI fix again with the counts reset; it ends when the default
- * branch moves on (an update follows) or CI turns green. Null while the steps before it are not done.
+ * did. Its cause is `failed-twice` of ci-fix, so a yes (its Try again option) runs the CI fix again with the counts reset; it
+ * ends when the default branch moves on (an update follows) or CI turns green. Null while the steps before it are not done.
  */
 function notOursAsk(f: PrFacts): Ask | null {
   const ends = f.tries["ci-fix"]?.notOurs ?? [];
@@ -592,7 +592,7 @@ function notOursAsk(f: PrFacts): Ask | null {
     kind: "failed-twice",
     text: `The CI fix found ${ends.length} times that ${what} at ${head} are not the PR's to fix. ${holds}, and the failed jobs ran again and failed. Try the CI fix again, or answer with instructions?`,
     recommendation: [],
-    options: [{ label: "Try again", commands: [] }, { label: "Hold", commands: [{ word: "hold" }] }],
+    options: [{ label: "Try again", commands: [{ word: "yes" }] }, { label: "Hold", commands: [{ word: "hold" }] }],
     cause: { kind: "failed-twice", head: f.github.head, task: "ci-fix", taskId: last.taskId, ...(f.ci.failingChecks.length ? { trigger: [...f.ci.failingChecks].sort().join(", ") } : {}) },
   };
 }
@@ -1398,7 +1398,7 @@ export const KIND_WORDS: Record<TaskKind, string> = {
 /**
  * The failed-twice question (design 3.5), asked by next() before a third try and by the reducer when a task's second try
  * fails: a yes tries once more (an answer resets the counts); a do task's yes sends its instruction again, and a plan task's its
- * changes to the plan. `own`: every try
+ * changes to the plan. Its Try again (Batch again) option is that yes, so the goal, approval and weight stay. `own`: every try
  * failed for AutoCraft's own fault, so the question also ends when new code is deployed (Tries.own).
  */
 export function failedTwiceAsk(task: Pick<Task, "kind" | "scope" | "instruction" | "trigger" | "headAtStart">, taskId: number, why?: string, own = false): Ask {
@@ -1418,7 +1418,7 @@ export function failedTwiceAsk(task: Pick<Task, "kind" | "scope" | "instruction"
       ? `${what} failed twice at ${at}${why ? `: ${why}` : ""}.${whose} The PR failed alone in merge batch ${batch.id}. Batch it again, or answer with instructions?`
       : `${what} failed twice at ${at}${why ? `: ${why}` : ""}.${whose} Try again, or answer with instructions?`,
     recommendation: again,
-    options: [{ label: batch ? "Batch again" : "Try again", commands: again }, { label: "Hold", commands: [{ word: "hold" }] }],
+    options: [{ label: batch ? "Batch again" : "Try again", commands: [{ word: "yes" }] }, { label: "Hold", commands: [{ word: "hold" }] }],
     cause: { kind: "failed-twice", head: task.headAtStart, task: task.kind, taskId, ...(checks?.length ? { trigger: checks.join(", ") } : {}), ...(task.kind === "ci-fix" && task.trigger.onMain ? { onMain: true as const } : {}), ...(batch ? { batch: batch.id } : {}) },
   };
 }

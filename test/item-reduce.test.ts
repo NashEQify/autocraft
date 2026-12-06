@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { itemId } from "../src/item/contract.ts";
-import type { Ask, Facts, ItemEvent, ItemKey, ItemRow, Next, Question, Recommendation, Wait } from "../src/item/contract.ts";
+import type { Ask, Facts, IssueFacts, ItemEvent, ItemKey, ItemRow, Next, Question, Recommendation, Wait } from "../src/item/contract.ts";
 import type { RunEnd, SessionReport, Task, TaskRun, TaskSpec } from "../src/task/contract.ts";
 import { doKind } from "../src/task/kinds/do.ts";
 import type { Effect } from "../src/effects/contract.ts";
@@ -12,7 +12,7 @@ import type { Command } from "../src/commands/contract.ts";
 import { applyIntent, reduce, reduceItem, recheckItem, type ReduceDeps } from "../src/item/reduce.ts";
 import { applyCommands } from "../src/commands/apply.ts";
 import { afterUpdateOf, ownEdges, reviewFacts } from "../src/item/facts.ts";
-import { next } from "../src/item/next.ts";
+import { failedTwiceAsk, next } from "../src/item/next.ts";
 import { loadItemRow, openQuestion, questionsOf, writeItemRow } from "../src/data/item/index.ts";
 import { endRun, insertRun, insertTask, loadRun, moveTask, newestRunOf, runsOf, stopsOfRuns, tasksOf, triesAt } from "../src/data/task/index.ts";
 import { loadCoreHealth, releaseFaults } from "../src/runner/core-health.ts";
@@ -971,4 +971,27 @@ test("a merge car's CI fix that cannot go on ends failed and asks nobody: the ca
     assert.equal(it.asks.length, 0, "nobody is asked");
     assert.ok(it.moves.some((m) => m.id === 7 && m.patch.state === "done" && m.patch.outcome === "failed"), "the fix ends failed");
   }
+});
+
+test("Try again on a failed-twice review of an issue started with review, implement and merge reruns the review with its goal, approval and weight", () => {
+  const by = { login: "mira", at: T0, via: "github" as const };
+  const started = applyCommands(rowOf(9, { kind: "issue" }), [{ word: "implement", reviewFirst: true, thenMerge: true }], by, { question: null, head: null, live: { pushing: null, readOnly: [] } }).row;
+  const row = { ...started, state: "asking" as const, weight: 8 };
+  const ready = { first: "mira", ready: true };
+  const issueFacts = (r: ItemRow, question: Question | null): IssueFacts => ({
+    kind: "issue", item: key(9), row: r, now: at(5), question, live: { pushing: null, readOnly: [] }, tries: {},
+    runner: { review: ready, implement: ready, plan: ready }, ownRunners: {}, repins: {}, pods: { workspace: true, build: true }, paused: {}, infra: {},
+    github: { state: "open", author: "lee", authorActiveAt: null, defaultBranch: "main", defaultHead: "fff0000" },
+    reviewDone: false, reviewEnded: false, review: null, investigates: false, implementationPr: null, plan: null, closeRefused: null,
+  });
+  const asked = failedTwiceAsk({ kind: "review", scope: "issue", instruction: null, trigger: {}, headAtStart: "fff0000" }, 7);
+  const q: Question = { ...asked, options: asked.options ?? [], id: 30, item: key(9), taskId: 7, askedAt: T0, inbox: ["mira"], state: "open" };
+  const tryAgain = q.options[0]!;
+  const answer: ItemEvent = { item: key(9), at: at(5), kind: "answer", by: { ...by, at: at(5) }, questionId: 30, text: tryAgain.label, commands: tryAgain.commands };
+  const out = applyIntent(row, answer, { facts: issueFacts(row, q) });
+  assert.ok(!out.refused, "the answer is taken");
+  assert.deepEqual([out.row.goal, out.row.afterReview, out.row.approved?.login, out.row.weight], [row.goal, row.afterReview, row.approved?.login, row.weight]);
+  assert.equal(out.row.triesSince, at(5), "the answer resets the tries");
+  const n = next(issueFacts(out.row, null));
+  assert.ok(n.type === "start-task" && n.task.kind === "review" && n.task.scope === "issue", `the review runs again: ${JSON.stringify(n)}`);
 });

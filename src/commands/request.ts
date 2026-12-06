@@ -51,6 +51,7 @@ import { refsIn, readRecordOf, routeMessage, readingRuns, READ_BACKGROUND_WAIT_M
 import type { ChoiceItem } from "./read-choice.ts";
 import { AGAIN, type ReadItem } from "./read-ask.ts";
 import { partsMatching } from "./parts.ts";
+import { YES_TRAILERS } from "./vocab.ts";
 
 /** The data request() reads and the reducer it hands events to; tests replace them. */
 export type RequestStore = {
@@ -369,6 +370,42 @@ const planFeedback = (req: Request, o: RequestOptions, targets: readonly Target[
   return commands.length ? commands : null;
 };
 
+/** Words that ask for the retry option of a failed-twice question, beside its label. */
+const RETRY_WORDS: readonly string[] = ["retry", "try again", "try it again", "run it again"];
+const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const OPTION_TRAILER = new RegExp(String.raw`[\s,]+(?:${[...YES_TRAILERS, "pls"].map(escapeRe).join("|")})$`);
+const OPTION_LEAD = /^(?:please|pls)(?![\w-])[\s,]*/;
+
+/** Words as an option label is compared with them: lower case, one space, without politeness or end punctuation. */
+function optionWords(text: string): string {
+  let s = text.toLowerCase().replace(/\s+/g, " ").trim();
+  for (let before = ""; before !== s;) {
+    before = s;
+    s = s.replace(OPTION_LEAD, "").replace(/[\s.!?,]+$/, "").replace(OPTION_TRAILER, "");
+  }
+  return s;
+}
+
+/**
+ * The commands of the open question's option the text names by its label ("Try again", "hold."), on a message to one item; else
+ * null. On a failed-twice question its retry option (the first) is also named by RETRY_WORDS, and runs a yes when it was stored
+ * with no commands (questions asked before the option carried its yes).
+ */
+const optionAnswer = (req: Request, o: RequestOptions, targets: readonly Target[]): Command[] | null => {
+  const q = targets.length === 1 && targets[0]!.facts.question?.state === "open" ? targets[0]!.facts.question : null;
+  if (!q?.options.length) return null;
+  const said = optionWords(commentLines(o.slug ? withoutMention(req.text, o.slug) : req.text).filter(Boolean).join(" "));
+  if (!said) return null;
+  const retry = q.cause.kind === "failed-twice" ? q.options[0]! : null;
+  for (const option of q.options) {
+    const isRetry = option === retry;
+    if (optionWords(option.label) !== said && !(isRetry && RETRY_WORDS.includes(said))) continue;
+    if (option.commands.length) return option.commands.map((c) => ({ ...c }));
+    return isRetry ? [{ word: "yes" }] : null;
+  }
+  return null;
+};
+
 /** What the readers see of one item, from its facts (read.ts ReadContext). */
 function readItemOf(f: Facts, veiled: boolean): { read: ReadItem; choice: ChoiceItem } {
   const row = f.row;
@@ -464,6 +501,9 @@ async function readTargets(db: Db, req: Request, s: RequestStore, o: RequestOpti
     const items = plain.items.map((i) => ({ repo: i.repo.split("/").pop()!, number: i.number }));
     return { kind: "commands", commands: commandsOf(plain.parsed, { repo: repo ?? "", parts: one, planned: targets.length === 1 && plannedIssue(targets[0]!.facts) }), items, reader: "parser" };
   }
+  // An option of the open question named by its label ("Try again") runs that option's commands, which no model needs to read.
+  const option = optionAnswer(req, o, targets);
+  if (option) return { kind: "commands", commands: option, items: [], reader: "parser" };
   // After a plan, free text is feedback on it: a new revision with the words, which no model needs to read.
   const change = planFeedback(req, o, targets);
   if (change) return { kind: "commands", commands: change, items: [], reader: "parser" };
@@ -579,8 +619,8 @@ export async function request(db: Db, req: Request, o: RequestOptions = {}): Pro
   const { targets, results, by, now, login } = g;
 
   // A surface that takes a late reply never waits on a model reading: the message is recorded now and its `read` job reads it.
-  // Feedback on a plan needs no model and applies at once.
-  if (o.replyLater && o.readers !== false && !req.commands && classifyOf(req.text, { ...o, notes: false }, targets[0]!.key.repo).kind === "ambiguous" && !planFeedback(req, o, targets)) {
+  // Feedback on a plan and an option named by its label need no model and apply at once.
+  if (o.replyLater && o.readers !== false && !req.commands && classifyOf(req.text, { ...o, notes: false }, targets[0]!.key.repo).kind === "ambiguous" && !optionAnswer(req, o, targets) && !planFeedback(req, o, targets)) {
     // A copy of a message whose plan change applied already (its plan question is answered now) is not recorded as a new message.
     if (req.replyTo && await s.applied(db, targets[0]!.key, saidKey(req, "said"))) return refused("already-answered", t("This message was applied already. Nothing runs again."));
     const talk = await s.talk(db, login, targets.map((x) => x.key));
