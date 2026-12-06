@@ -1,5 +1,5 @@
 // CI and merge state of PR heads: one GraphQL query per chunk of PRs, stored in pr_checks.
-import { MERGE_CHECK_NAME } from "../item/contract.ts";
+import { CHECKS_PER_QUERY, MERGE_CHECK_NAME } from "../item/contract.ts";
 import { emitChecks } from "../mirror-events.ts";
 import { ownerOf } from "../owners.ts";
 import type { Querier } from "../mirror.ts";
@@ -10,8 +10,7 @@ import { learnFlakes, passedChecks, passedSince, testsOf } from "../merge/flakes
 import { githubIdentity } from "../github/identity.ts";
 import { listItems, loadChecks, saveChecks as saveCheckRows, SAVE_CHECKS_ROWS } from "../data/mirror/index.ts";
 
-/** PRs per query: 100 check contexts each keeps a query well under GitHub's node limit. */
-export const CHECKS_PER_QUERY = 40;
+export { CHECKS_PER_QUERY };
 /** Check contexts read per PR head: a reading with this many may lack some. */
 const CONTEXTS_READ = 100;
 

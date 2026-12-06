@@ -1396,7 +1396,7 @@ describe("review, implement and merge on an issue", () => {
 describe("next() is total", () => {
   test("every combination of the deciding facts gives one of the five variants", () => {
     const goals = [null, "review", "merge"] as const;
-    const ciStates = ["pending", "unreported", "green", "red"] as const;
+    const ciStates = ["pending", "unread", "unreported", "green", "red"] as const;
     let n = 0;
     for (const goal of goals) for (const ci of ciStates) for (let bits = 0; bits < 1 << 9; bits++) {
       const on = (i: number) => (bits & (1 << i)) !== 0;

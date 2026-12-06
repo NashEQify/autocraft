@@ -454,6 +454,8 @@ function settledLate(f: PrFacts): { facts: PrFacts; why: string } | null {
   const kept = out ? { facts: f, why: out } : null;
   if (!h || f.ci.running > 0 || Date.parse(f.now) < Date.parse(h.since) + h.boundMs) return kept;
   if (!f.ci.forkRunsAwaiting && f.ci.state !== "pending") return kept;
+  // No reading at the head: there are no stored checks to go on with, so the item waits for the read (ownCi).
+  if (h.state === "unread") return kept;
   // Fork runs waiting with no approval sent for them yet: ownCi sends it first.
   if (f.ci.forkRunsAwaiting && !f.ci.forkRunsApprovalSent) return kept;
   const hours = Math.round(h.boundMs / 360_000) / 10;
@@ -476,6 +478,9 @@ function ownCi(f: PrFacts, ownSide: boolean): Next | null {
   // 15. A repo with no CI: AutoCraft's build and test is the head's check (design Q5), when the head has the build it runs.
   if (ci.build?.state === "unread") return githubWait(f, { what: "mirror", head, reason: `Whether ${short(head)} has a build AutoCraft runs is not read yet` }, "The repo has no CI and the head's build is not read yet");
   if (ci.build?.state === "none") return requestBuild(f, ci.build);
+  // No reading of the head's checks yet: nothing is known of its CI, so nothing is restarted and nobody is asked (the reading's
+  // checks-changed event and the wait's re-check plan it again).
+  if (ci.state === "unread") return githubWait(f, { what: "mirror", head, reason: `CI at ${short(head)} is not read yet` }, `The checks at ${short(head)} are not read yet`);
   if (ci.state === "pending" || ci.state === "unreported") {
     if (noCheckReported(ci)) return unreported(f);
     return wait(ciWait(f, ci.rerunsAtHead || undefined), [], ci.build ? `AutoCraft builds and tests ${short(head)}` : `CI at ${short(head)} is ${ci.state}`);
@@ -937,7 +942,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "package-sources": return f.github.head === c.head && (c.defaultHead === undefined || f.github.defaultHead === c.defaultHead);
         // Until the head moves, AutoCraft CI there reports or is run again by other means, or an answer reset the tries after it was asked.
         case "ci-unrun": return f.github.head === c.head && !!f.ci.ownCiUnrun && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
-        // Until a check reports at the head (or AutoCraft's own build takes its place), or the head moves.
+        // While a reading at the head shows no check: until a check reports there (or AutoCraft's own build takes its place), the
+        // head moves, or the reading is missing (an unread head is not one where CI never started).
         case "ci-silent": return f.github.head === c.head && noCheckReported(f.ci);
         // Until the stuck checks end or start again (CiFacts.stuck), or the head moves.
         case "ci-stuck": return f.github.head === c.head && stuckHeld(f.ci).length > 0;

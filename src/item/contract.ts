@@ -307,6 +307,11 @@ export function delayedAfter(wait: Wait): WaitBound {
   return WAIT_TABLE[wait.kind].delayedAfter;
 }
 
+/** PRs per checks query: 100 check contexts each keeps a query well under GitHub's node limit (src/github/pr-checks.ts). */
+export const CHECKS_PER_QUERY = 40;
+/** PRs the CI read takes per repo in one pass: two checks queries (src/item/ci-poll.ts). */
+export const CI_READ_PER_REPO = 2 * CHECKS_PER_QUERY;
+
 /** The least time CI at a head may take to report a first check before AutoCraft restarts its runs (design 5.1). */
 export const CI_REPORT_MIN_MS = 30 * 60_000;
 
@@ -316,9 +321,10 @@ export function ciReportBoundMs(medianMs: number | null | undefined): number {
 }
 
 /**
- * No check reported at the head (design 5.1): no reading there, a reading held pending with no check, or checks that were all
- * skipped, which is what GitHub shows where no workflow ran (a conflicting PR runs none). A repo with no CI reads green instead,
- * and AutoCraft's build and test (`build`) is never this.
+ * No check reported at the head (design 5.1): a reading at the head with no check, held pending with no check, or with checks
+ * that were all skipped, which is what GitHub shows where no workflow ran (a conflicting PR runs none). A head with no reading
+ * at all (`unread`) is not this: nothing is known of its CI yet. A repo with no CI reads green instead, and AutoCraft's build
+ * and test (`build`) is never this.
  */
 export function noCheckReported(ci: Pick<CiFacts, "state" | "total" | "build">): boolean {
   return !ci.build && (ci.state === "unreported" || (ci.total === 0 && ci.state === "pending"));
@@ -758,7 +764,11 @@ export type Pause =
   | { ref: `limit:${string}`; by: "limit"; step?: string; until: string }
   | { ref: Exclude<WaitRefs["paused"], `limit:${string}` | `dry-run:${string}`>; by: "switch" | "breaker" | "surge"; step?: string; until?: never };
 
-export type CiState = "pending" | "unreported" | "green" | "red";
+/**
+ * CI at a head. `unread`: the checks reader has no reading at the head (no pr_checks row, or one for an older head), so whether
+ * CI reported is not known yet. `unreported`: a reading at the head shows no check reported.
+ */
+export type CiState = "pending" | "unread" | "unreported" | "green" | "red";
 export type CiFacts = {
   head: string;
   state: CiState;
