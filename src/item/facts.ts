@@ -549,12 +549,13 @@ export type StoredChecksRow = { head: string; overall: string; checks: StoredChe
 
 /**
  * The CI summary at `head` (design 2.7 checks 15–18) from the stored checks, with the repo's optional checks read as if
- * they had not run. `unreported`: no reading at this head, or nothing ran on a repo that has CI. `pending`: a check still
- * runs, or runs we approved there have not reported. `transient`: every failing check ended with a transient conclusion.
- * The comparison with the default branch and the fork-run facts are the caller's.
+ * they had not run. `unread`: no reading at this head (no row, or a row read at an older head). `unreported`: a reading at
+ * this head where nothing ran, on a repo that has CI. `pending`: a check still runs, or runs we approved there have not
+ * reported. `transient`: every failing check ended with a transient conclusion. The comparison with the default branch and
+ * the fork-run facts are the caller's.
  */
 export function ciSummary(o: { head: string; stored: StoredChecksRow | null; optional: readonly string[]; noCi: boolean; approvedRunsPending: boolean }): Pick<CiFacts, "head" | "state" | "total" | "running" | "failing" | "failingChecks" | "failingRunIds" | "transient"> {
-  if (!o.stored || o.stored.head !== o.head) return { head: o.head, state: "unreported", total: 0, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false };
+  if (!o.stored || o.stored.head !== o.head) return { head: o.head, state: "unread", total: 0, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false };
   const isOptional = optionalMatcher(o.optional);
   const checks = o.stored.checks.filter((c) => !isOptional(c.name));
   const failed = checks.filter((c) => c.state === "failure");
