@@ -774,7 +774,7 @@ export type KindModule = {
    * The lint of the texts a report would post: problems go back to the session as one fix turn (`stage` first), and what the fix
    * turn left (`stage` fix) is removed with `strip`.
    */
-  lint?(db: Db, task: Task, report: SessionReport, o: { stage: "first" | "fix"; statements: string[]; login: string | null }): Promise<TextProblem[]>;
+  lint?(db: Db, task: Task, report: SessionReport, o: { stage: "first" | "fix"; statements: string[]; login: string | null; runId?: number }): Promise<TextProblem[]>;
   /** The report without the texts of `problems`. */
   strip?(report: SessionReport, problems: TextProblem[]): SessionReport;
   /** The kind's own run when it is more than a seed and a prompt (`update`, `conflict`); the task step dispatches `run ?? runTask`. */
