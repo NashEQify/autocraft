@@ -116,7 +116,7 @@ describe("worker pool", () => {
     await until(async () => (await job(spin)).state === "cancelled");
     assert.ok(lines.some((l) => /worker 0 .* restarts: job \d+ did not stop/.test(l)), lines.join("\n"));
     // The sibling resumed after the restart, under its id, in a new worker.
-    await until(async () => (await job(sibling)).state === "running" && await resumes(sibling) >= 1 && pidOf(sibling) !== undefined);
+    await until(async () => (await job(sibling)).state === "running" && await resumes(sibling) >= 1 && pidOf(sibling) !== undefined && pidOf(sibling) !== first);
     assert.notEqual(pidOf(sibling), first);
     await requestCancel(db, sibling, "boss");
     await until(async () => (await job(sibling)).state === "cancelled");
