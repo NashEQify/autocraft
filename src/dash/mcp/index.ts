@@ -233,6 +233,8 @@ const GITHUB_STATES = ["open", "closed", "merged"];
 const AUTOCRAFT_SEARCH_STATES: string[] = AUTOCRAFT_STATES.filter((s) => s !== "none");
 const STEP_VALUES = Object.keys(STEPS) as StepValue[];
 
+const FORMAT = { type: "string", enum: ["text", "json"], description: "text (default) or json: one JSON object, for scripts." } as const;
+
 export const TOOLS = [
   {
     name: "list_repos",
@@ -267,12 +269,13 @@ export const TOOLS = [
   },
   {
     name: "monitor",
-    description: "What is wrong right now and where, across the repositories you can see, from the same detectors as the hourly self-evaluation (no model call): each current problem ranked by impact (the items it blocks times how long), with its rule, the items blocked, first seen, last seen, how many pieces of evidence and the newest with their dashboard links, and the problems it causes folded under it (items behind a stalled merge car, questions after a failing step). Detectors: stalled items, tasks, jobs, model calls and merge train cars past a bound from history (waits on people left out), rate drops of model calls, tasks and jobs, repeated and flip-flopping questions, stale CI waits, infrastructure retries and merge droughts, beside the eval's own. Also each merge train's line (last landing, open cars, oldest red car, ejections in 24 hours) and, for staff, the capacity line (Task Runners, call slots, calls waiting and the oldest, build and workspace pods). Problems tied to no repository are staff only.",
+    description: "What is wrong right now and where, across the repositories you can see, from the same detectors as the hourly self-evaluation (no model call), in a compact text: each current problem ranked by impact (the items it blocks times how long), with its key, impact, how many items it blocks and which, how long and how often it was seen, each distinct evidence note once with its count and items, and the problems it causes folded under it as one line each with their key and counts (items behind a stalled merge car, questions after a failing step). Detectors: stalled items, tasks, jobs, model calls and merge train cars past a bound from history (waits on people left out), rate drops of model calls, tasks and jobs, repeated and flip-flopping questions, stale CI waits, infrastructure retries and merge droughts, beside the eval's own. Also each merge train's line (last landing, open cars, oldest red car, ejections in 24 hours) and, for staff, the capacity line (Task Runners, call slots, calls waiting and the oldest, build and workspace pods). Problems tied to no repository are staff only. Format json gives the full report instead: every problem's rule, evidence with times and dashboard links, first and last seen.",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
         repo: { type: "string", description: "Only this repository, e.g. photocraft." },
         since: { type: "string", description: "Only problems last seen at or after this: an ISO time or a duration before now, such as 90m, 6h or 2d." },
+        format: FORMAT,
       },
     },
     annotations: { readOnlyHint: true },
@@ -598,8 +601,6 @@ export const TOKEN_MAKE_TOOLS = [
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
 ] as const;
-
-const FORMAT = { type: "string", enum: ["text", "json"], description: "text (default) or json: one JSON object, for scripts." } as const;
 
 const WS_ID = { type: "integer", description: "The workspace id workspace_open gave." } as const;
 
@@ -1692,21 +1693,25 @@ async function overview(env: McpEnv, raw: unknown): Promise<ToolResult> {
   return show(header, "overview", { ...o, link: link(env, "/overview") });
 }
 
-/** monitor: GET /api/v2/monitor. */
+/** monitor: the monitor's read (src/dash/api/v2/monitor.ts), as compact text (the report's lines in a frame) or the report as JSON. */
 async function monitor(env: McpEnv, raw: unknown): Promise<ToolResult> {
-  const a = args(raw, { repo: "repo", since: "id" });
+  const o = objectArgs(raw, ["repo", "since", "format"]);
+  const format = formatOf(o);
+  const { format: _format, ...rest } = o;
+  const a = args(rest, { repo: "repo", since: "id" });
   spend(env);
   const user = await env.user(false);
   const req = reqOf(user, { query: { repo: a.repo as string | undefined, since: a.since as string | undefined } });
   if (a.repo !== undefined) await needVisible(env.db, req, a.repo as string);
   const m = await v2Monitor.get(env.db, req);
+  if (format === "json") return asJson(m);
   const top = m.findings[0];
   const nowMs = Date.parse(m.now);
-  const header = [`${m.findings.length} problem${m.findings.length === 1 ? "" : "s"}${m.repo ? ` on ${m.repo}` : ""}${m.since ? ` last seen since ${m.since}` : ""}${top ? `; the top one: ${top.key}, ${top.blockedCount} blocked for ${Math.round(top.ageMs / 60_000)} min` : ""}.`,
-    ...monitorLines(m, nowMs),
-    ...(m.capacity ? [`capacity: ${m.capacity.runners} Task Runners, ${m.capacity.slots.busy} of ${m.capacity.slots.total} call slots busy, ${m.capacity.waiting} calls waiting${m.capacity.oldestWait ? ` (oldest since ${m.capacity.oldestWait})` : ""}, build pods ${m.capacity.buildPods.inUse} of ${m.capacity.buildPods.slots}, workspace pods ${m.capacity.workspacePods.inUse} of ${m.capacity.workspacePods.slots}`] : []),
-    "Links are dashboard paths."].join("\n");
-  return show(header, "monitor", { ...m, link: link(env, "/overview") });
+  const header = `${m.findings.length} problem${m.findings.length === 1 ? "" : "s"}${m.repo ? ` on ${m.repo}` : ""}${m.since ? ` last seen since ${m.since}` : ""}${top ? `; the top one: ${top.key}, ${top.blockedCount} blocked for ${Math.round(top.ageMs / 60_000)} min` : ""}.`;
+  const lines = monitorLines(m, nowMs);
+  // The evidence notes carry text from items and logs: they stay inside the frame, as untrusted text.
+  return { text: [header, ...(lines.length ? [frame("monitor", lines.join("\n"))] : []),
+    ...(m.capacity ? [`capacity: ${m.capacity.runners} Task Runners, ${m.capacity.slots.busy} of ${m.capacity.slots.total} call slots busy, ${m.capacity.waiting} calls waiting${m.capacity.oldestWait ? ` (oldest since ${m.capacity.oldestWait})` : ""}, build pods ${m.capacity.buildPods.inUse} of ${m.capacity.buildPods.slots}, workspace pods ${m.capacity.workspacePods.inUse} of ${m.capacity.workspacePods.slots}`] : [])].join("\n") };
 }
 
 // ---- repository settings ------------------------------------------------------------

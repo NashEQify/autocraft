@@ -1,4 +1,4 @@
-// The monitor (`autocraft monitor`, MCP `monitor`, the Overview's Monitor block): what is wrong right now and where, ranked by impact,
+// The monitor (`autocraft monitor`, MCP `monitor`): what is wrong right now and where, ranked by impact,
 // with no model call. It runs every detector (detectAll: the hourly eval's and its own) over the records as they are now, the
 // eval over all of them and the report over those its reader may see.
 import type { Db } from "../db/index.ts";
@@ -206,16 +206,39 @@ function trainLines(m: MonitorFacts, nowMs: number, visible: ReadonlySet<string>
 
 const UNREAD_NAME: Record<MonitorUnread, string> = { records: "stall, rate, question and train records", health: "health checks", "runner-waits": "Task Runner waits" };
 
-/** The report's lines for a person: what could not be read, each finding (folded ones indented) with its impact, age, first and last seen and newest evidence, then the train lines. */
+/** Item references as `repo#n, …`, with how many more there are beyond those listed. */
+const refList = (xs: readonly string[], more: number): string => `${xs.join(", ")}${more > 0 ? `${xs.length ? " and " : ""}${more} more` : ""}`;
+
+/**
+ * The report's lines for an agent, compact: what could not be read; each finding with its key, impact, items blocked, age and how
+ * often it was seen, the items it blocks, and each distinct evidence note once with its count and items; the findings folded under
+ * it one line each with their key and counts and only the items not listed above, no evidence; then the train lines. The rule,
+ * summary, evidence ids, links and times stay in the JSON report.
+ */
 export function monitorLines(r: { findings: MonitorFinding[]; trains: MonitorTrain[]; unread: MonitorUnread[] }, nowMs: number): string[] {
   const ago = (t: string | null): string => (t === null ? "never" : `${dur(nowMs - Date.parse(t))} ago`);
   const lines: string[] = r.unread.length ? [`Not read, so problems may be missing: ${r.unread.map((u) => UNREAD_NAME[u]).join(", ")}.`] : [];
-  const one = (f: MonitorFinding, pad: string): void => {
-    lines.push(`${pad}${f.key}  impact ${f.impact}  ${f.blockedCount} blocked  for ${dur(f.ageMs)}  first seen ${ago(f.firstSeen)}, last ${ago(f.lastSeen)}, ${f.count} seen`);
-    for (const e of f.evidence.slice(0, 3)) lines.push(`${pad}  - ${e.id} ${e.note}${e.link ? `  ${e.link}` : ""}`);
-    for (const x of f.folded) one(x, `${pad}    `);
-  };
-  for (const f of r.findings) one(f, "");
+  const head = (f: MonitorFinding): string => `${f.key}  impact ${f.impact}  ${f.blockedCount} blocked  for ${dur(f.ageMs)}  ${f.count} seen`;
+  const folded = (f: MonitorFinding): MonitorFinding[] => f.folded.flatMap((x) => [x, ...folded(x)]);
+  for (const f of r.findings) {
+    const listed = new Set(f.blocked.map(refKey));
+    lines.push(head(f));
+    if (f.blockedCount) lines.push(`  blocks ${refList([...listed], f.blockedCount - f.blocked.length)}`);
+    const notes = new Map<string, { n: number; refs: Set<string> }>();
+    for (const e of f.evidence) {
+      const g = notes.get(e.note) ?? { n: 0, refs: new Set<string>() };
+      g.n++;
+      if (e.ref) g.refs.add(refKey(e.ref));
+      notes.set(e.note, g);
+    }
+    for (const [note, g] of notes) lines.push(`  - ${g.n > 1 ? `${g.n}x ` : ""}${note}${g.refs.size ? `  (${[...g.refs].join(", ")})` : ""}`);
+    for (const x of folded(f)) {
+      const own = x.blocked.map(refKey).filter((k) => !listed.has(k));
+      for (const k of own) listed.add(k);
+      const more = x.blockedCount - x.blocked.length;
+      lines.push(`  folded: ${head(x)}${own.length || more > 0 ? `  also blocks ${refList(own, more)}` : ""}`);
+    }
+  }
   for (const t of r.trains) lines.push(`train ${t.repo}: last landing ${ago(t.lastLanding)}, ${t.cars} car${t.cars === 1 ? "" : "s"}, oldest red car ${t.oldestRed ? `red for ${dur(nowMs - Date.parse(t.oldestRed))}` : "none"}, ${t.ejections} ejected in 24 h`);
   return lines;
 }

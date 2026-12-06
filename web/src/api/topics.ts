@@ -19,8 +19,6 @@ const RULES: [prefix: string, topics: Topic[]][] = [
   // Task Runners and their calls, build environments and workspaces. Its service numbers come from runner marks no topic moves,
   // so the page also reads again on a timer.
   ["v2:overview", ["core", "items", "queue", "jobs", "limits", "remote-helpers", "remote-calls", "agents", "envs", "tasks", "workspaces"]],
-  // The monitor reads a day of rows: it follows no topic, only its page's timer.
-  ["v2:monitor", []],
   // The merge queue also follows its train: cars, their members and merges (the `queue` topic).
   ["v2:queue", ["core", "items", "queue"]],
   // An item's log also lists AutoCraft's GitHub writes (audit rows), the mirror's comments and its timeline events (trace). While a try

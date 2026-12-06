@@ -5861,9 +5861,10 @@ const N_LOCAL = "a server in the user-local inference mode";
  * A server command. `args`: the tool arguments its positional words fill, in order; `flags`: CLI flag → tool argument;
  * `files`: CLI flag → tool argument filled with the text of the local file the flag names;
  * `why`: one line on why the credential is not offered the tool; `needs`: who may use it, when not everyone; `example`: a copyable line;
- * `lists`: the command that lists the valid values, which a usage error prints.
+ * `lists`: the command that lists the valid values, which a usage error prints; `jsonFormat`: --json asks the tool for
+ * `format: "json"` and prints its text as it is, without the MCP result around it.
  * Options not named here pass through as `--<argument>`. Help is built from these entries (see COMMAND_DOCS).
- * @typedef {{ path: string[], tool: string, usage: string, summary: string, needs?: string, example?: string, lists?: string, args?: string[], rest?: string, images?: boolean, flags?: Record<string, string>, files?: Record<string, string>, why?: (has: Set<string>) => string }} CliCommand
+ * @typedef {{ path: string[], tool: string, usage: string, summary: string, needs?: string, example?: string, lists?: string, args?: string[], rest?: string, images?: boolean, jsonFormat?: true, flags?: Record<string, string>, files?: Record<string, string>, why?: (has: Set<string>) => string }} CliCommand
  */
 /** @type {readonly CliCommand[]} */
 export const CLI_COMMANDS = [
@@ -5918,7 +5919,7 @@ export const CLI_COMMANDS = [
   { path: ["repos", "resume-breaker"], tool: "resume_breaker", args: ["breaker"], usage: "merge:<repo>|outside-surge", summary: "resume a tripped circuit breaker (outside-surge: operators only)", why: repoWhy, needs: N_REPO, example: `autocraft repos resume-breaker merge:designcraft` },
   { path: ["stats"], tool: "stats", usage: "", summary: "items per state and repository, tasks running now, and the last 7 days of tasks" },
   { path: ["overview"], tool: "overview", usage: "", summary: "AutoCraft health: capacity, flow of work, throughput, merge trains, queues and service" },
-  { path: ["monitor"], tool: "monitor", usage: "[--repo R] [--since T]", summary: "what is wrong right now and where: current problems ranked by impact, merge train lines and capacity (--since: an ISO time or 90m, 6h, 2d)", example: `autocraft monitor --since 2h` },
+  { path: ["monitor"], tool: "monitor", jsonFormat: true, usage: "[--repo R] [--since T] [--json]", summary: "what is wrong right now and where: current problems ranked by impact, merge train lines and capacity, with --json the report as JSON (--since: an ISO time or 90m, 6h, 2d)", example: `autocraft monitor --since 2h` },
   { path: ["tokens"], tool: "list_tokens", usage: "", summary: "your MCP Connector tokens" },
   { path: ["tokens", "revoke"], tool: "revoke_token", args: ["id"], usage: "<id>", summary: "revoke one of your tokens (make one on the Connect page)" },
   { path: ["runners"], tool: "list_runners", usage: "", summary: "your Task Runners: id, name, machine, readiness, last seen, Max calls at once" },
@@ -6273,6 +6274,11 @@ async function cmdServer(group, argv) {
   }
   const { argv: rest, dir } = cmd.images ? takeSave(sub ? argv.slice(1) : argv) : { argv: sub ? argv.slice(1) : argv, dir: null };
   const { args, json } = parseToolArgs(tool, rest, cmd);
+  if (json && cmd.jsonFormat) {
+    const r = await client.call(tool.name, { ...args, format: "json" });
+    (r?.isError ? console.error : console.log)(contentText(r?.content));
+    return r?.isError ? 1 : 0;
+  }
   const r = await client.call(tool.name, args);
   if (cmd.tool === "list_merge_queue" && !json && !r?.isError) {
     const sum = queueSummary(contentText(r?.content));

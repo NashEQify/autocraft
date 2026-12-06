@@ -3,7 +3,7 @@ import type { Api } from "../client";
 import { nowMs } from "../../lib/format";
 import { mockRole } from "./mockApi";
 import { parseItemQuery, PRESETS } from "../../../../src/core/item-query.ts";
-import type { CostResponse, HeadlineResponse, HomeResponse, MonitorResponse, OverviewResponse, RatesResponse, SpendTotals, ItemEntry, ItemEventsResponse, ItemResponse, ItemsResponse, ItemsRow, CarFeedEntry, CarLanding, QueueCarShape, QueueCheckShape, QueueEntryShape, QueueResponse, QuestionShape, RequestResult, RowFacts, ViewLabel } from "../v2";
+import type { CostResponse, HeadlineResponse, HomeResponse, OverviewResponse, RatesResponse, SpendTotals, ItemEntry, ItemEventsResponse, ItemResponse, ItemsResponse, ItemsRow, CarFeedEntry, CarLanding, QueueCarShape, QueueCheckShape, QueueEntryShape, QueueResponse, QuestionShape, RequestResult, RowFacts, ViewLabel } from "../v2";
 
 const wait = <T,>(v: T, ms = 60) => new Promise<T>((r) => setTimeout(() => r(structuredClone(v)), ms));
 const LABELS: ViewLabel[] = ["Not started", "Working", "Waiting for author", "Waiting", "Needs answer", "On hold", "Backlog", "Merged", "Closed"];
@@ -192,7 +192,6 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
       statsCost: (days) => (mockRole() === "viewer" ? Promise.reject(new Error("operators and maintainers only")) : wait(mockCost(days))),
       statsRates: (window) => wait(mockRates(window)),
       overview: () => wait(mockOverview(mockRole() !== "viewer")),
-      monitor: () => wait(mockMonitor(mockRole() !== "viewer")),
       request: (b) => {
         const text = b.text.trim();
         // Mock: a message containing "fail" shows the failed send.
@@ -336,38 +335,6 @@ function mockRates(window: "24h" | "7d"): RatesResponse {
       const runs = Math.round(per * (hourly ? 1 : 24) * wobble(i, k));
       return { t: new Date(start + i * step).toISOString(), runs, items: Math.round(runs * (s === "triage" ? 4 : 1)), failed: (i + k) % 7 === 3 ? 1 : 0 };
     }) })),
-  };
-}
-
-/** The monitor's read (src/dash/api/v2/monitor.ts): a red car stalled on photocraft with the merge drought it causes folded under it, and a rate drop for staff. */
-function mockMonitor(staff: boolean): MonitorResponse {
-  const now = nowMs();
-  const ago = (min: number) => new Date(now - min * 60_000).toISOString();
-  const pr = (n: number) => ({ repo: "photocraft", number: n });
-  const drought = {
-    key: "drought:photocraft", detector: "merge-drought", rule: "A repo's approved PRs wait in its merge queue longer than twice its landed cars' 7-day p95 (at least 2 hours) and no car has landed since the oldest of them was queued.",
-    summary: "2 pieces of evidence", impact: 7.5, blocked: [pr(12090), pr(12091)], blockedCount: 2, ageMs: 225 * 60_000, firstSeen: ago(225), lastSeen: ago(130), count: 2,
-    evidence: [{ id: "item:photocraft#12091", at: ago(130), note: "photocraft#12091 queued to merge 2 h 10 min (bound 2 h 0 min); last landing 4 h 5 min ago", ref: pr(12091), link: "/items/photocraft/12091" }],
-    link: "/items/photocraft/12091", folded: [],
-  };
-  const car = {
-    key: "car-stalled:photocraft", detector: "car-stalled", rule: "An open merge train car with nothing running on it or below it: its first failure is older than twice the repo's car CI p95 (at least 30 minutes) with no CI run, build or fix started after it, or it has not changed for twice that p95 (at least 45 minutes).",
-    summary: "1 piece of evidence", impact: 52, blocked: [pr(12088), pr(12089), pr(12090), pr(12091)], blockedCount: 4, ageMs: 195 * 60_000, firstSeen: ago(190), lastSeen: ago(195), count: 1,
-    evidence: [{ id: "car:812", at: ago(195), note: "car 812 of photocraft (open, 2 PRs) red since 3 h 15 min (build (macos-14)) with no run, build or fix after it; nothing runs on it; 1 car and 2 PRs above it wait", ref: null, link: "/merge-train?repo=photocraft" }],
-    link: "/merge-train?repo=photocraft", folded: [drought],
-  };
-  const rate = {
-    key: "rate-drop:call:review:claude", detector: "rate-drop", rule: "Model calls of one step and harness, item tasks of one kind or jobs of one step finish far fewer per hour than their 24-hour rate while they fail, or succeed far less often, over the last 15 or 60 minutes.",
-    summary: "12 pieces of evidence", impact: 0.3, blocked: [], blockedCount: 0, ageMs: 16 * 60_000, firstSeen: ago(16), lastSeen: ago(1), count: 12,
-    evidence: [{ id: "agent-run:9921", at: ago(1), note: "review model calls on claude: 2 done and 12 failed in the last 15 min against 85 done expected from 24 h (98% succeeded); this one: stopped after 900 s without progress", ref: null, link: "/agents" }],
-    link: "/agents", folded: [],
-  };
-  return {
-    now: new Date(now).toISOString(), repo: null, since: null,
-    findings: staff ? [car, rate] : [car],
-    trains: [{ repo: "photocraft", link: "/merge-train?repo=photocraft", lastLanding: ago(245), cars: 2, oldestRed: ago(195), ejections: 1 }],
-    unread: [],
-    capacity: staff ? { runners: 5, slots: { total: 40, busy: 17 }, waiting: 3, oldestWait: ago(7), buildPods: { inUse: 5, slots: 12 }, workspacePods: { inUse: 3, slots: 8 } } : null,
   };
 }
 
