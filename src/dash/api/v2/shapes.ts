@@ -393,11 +393,13 @@ export type MonitorEvidence = { id: string; at: string; note: string; ref: ItemK
  * One current problem (src/eval/monitor.ts): a detector's group with its rule. `impact` ranks it: the items it blocks (at least 1)
  * times its age in hours. `blocked` lists at most 50 of the `blockedCount` items; `firstSeen` is its oldest evidence, from which
  * the age counts; `lastSeen` its newest evidence; `count` its pieces of evidence, of which the newest 10 are
- * in `evidence`. `folded`: the findings it causes (items behind a stalled car, asks after a failing step), shown under it.
+ * in `evidence`. `folded`: the findings it causes (items behind a stalled car, asks after a failing step), folded under it.
+ * `outside`, on a folded finding only: the items it blocks that the finding it is folded under (the top one) does not, at most 50 of `count`.
  */
 export type MonitorFinding = {
   key: string; detector: string; rule: string; summary: string; impact: number; blocked: ItemKey[]; blockedCount: number; ageMs: number;
   firstSeen: string; lastSeen: string; count: number; evidence: MonitorEvidence[]; link: string | null; folded: MonitorFinding[];
+  outside?: { items: ItemKey[]; count: number };
 };
 /** A read of the monitor that failed: the stall, rate, question and train records, the health checks or the Task Runner waits. */
 export type MonitorUnread = "records" | "health" | "runner-waits";
@@ -409,7 +411,7 @@ export type MonitorCapacity = {
   buildPods: { inUse: number; slots: number }; workspacePods: { inUse: number; slots: number };
 };
 /**
- * `GET /api/v2/monitor?repo=&since=`: the current problems across the repos the reader sees, ranked by impact (no model call), each
+ * The MCP `monitor` tool's read (`repo`, `since`; src/dash/api/v2/monitor.ts): the current problems across the repos the reader sees, ranked by impact (no model call), each
  * repo's train line and, for staff, the capacity line. Findings tied to no repo (health), rate drops, Task Runner waits and
  * capacity are staff only. `unread`: what could not be read for this answer, so problems may be missing.
  */

@@ -1,4 +1,4 @@
-// The monitor (`autocraft monitor`, MCP `monitor`, the Overview's Monitor block): what is wrong right now and where, ranked by impact,
+// The monitor (`autocraft monitor`, MCP `monitor`): what is wrong right now and where, ranked by impact,
 // with no model call. It runs every detector (detectAll: the hourly eval's and its own) over the records as they are now, the
 // eval over all of them and the report over those its reader may see.
 import type { Db } from "../db/index.ts";
@@ -109,7 +109,7 @@ function linkOf(e: EvalEvidence): string | null {
 }
 
 /** A finding before folding, with what folding reads. */
-type Ranked = MonitorFinding & { all: Set<string>; marks: Set<string>; causes: string[] };
+type Ranked = MonitorFinding & { all: Map<string, Ref>; marks: Set<string>; causes: string[] };
 
 export type MonitorOptions = {
   nowMs: number;
@@ -153,7 +153,7 @@ export async function findProblems(db: Db, o: MonitorOptions, log: (l: string) =
       firstSeen: oldest, lastSeen, count: evidence.length,
       evidence: evidence.slice(0, EVIDENCE_SHOWN).map((e): MonitorEvidence => ({ id: e.id, at: e.at, note: e.note, ref: e.ref ?? null, link: linkOf(e) })),
       link: linkOf(evidence[0]!), folded: [],
-      all: new Set(blocked.keys()), marks: new Set([g.key, ...(g.marks ?? [])]), causes: g.causes ?? [],
+      all: blocked, marks: new Set([g.key, ...(g.marks ?? [])]), causes: g.causes ?? [],
     });
   }
   ranked.sort((a, b) => b.impact - a.impact || a.key.localeCompare(b.key));
@@ -175,19 +175,22 @@ export async function findProblems(db: Db, o: MonitorOptions, log: (l: string) =
   for (const f of ranked) {
     const root = rootOf(f);
     if (root !== f) { root.folded.push(f); continue; }
-    const parent = top.find((p) => f.all.size > 0 && p.all.size >= f.all.size && [...f.all].every((k) => p.all.has(k)));
+    const parent = top.find((p) => f.all.size > 0 && p.all.size >= f.all.size && [...f.all.keys()].every((k) => p.all.has(k)));
     if (parent) parent.folded.push(f); else top.push(f);
   }
   const reach = (f: MonitorFinding): number => Math.max(f.impact, ...f.folded.map(reach));
   top.sort((a, b) => reach(b) - reach(a) || a.key.localeCompare(b.key));
   // Health checks and runner waits only give staff findings: other readers miss nothing when those reads fail.
-  return { findings: top.map(strip), trains: monitor ? trainLines(monitor, o.nowMs, visible) : [], unread: unread.filter((u) => o.staff || u === "records") };
+  return { findings: top.map((f) => strip(f)), trains: monitor ? trainLines(monitor, o.nowMs, visible) : [], unread: unread.filter((u) => o.staff || u === "records") };
 }
 
 /** A finding as the reader gets it: without what folding read, its folded ones the same, ranked. */
-const strip = (f: MonitorFinding): MonitorFinding => {
-  const { all: _a, marks: _m, causes: _c, ...rest } = f as Ranked;
-  return { ...rest, folded: rest.folded.map(strip).sort((a, b) => b.impact - a.impact || a.key.localeCompare(b.key)) };
+const strip = (f: MonitorFinding, top?: Ranked): MonitorFinding => {
+  const { all, marks: _m, causes: _c, ...rest } = f as Ranked;
+  const root = top ?? (f as Ranked);
+  const outside = top ? [...all.values()].filter((r) => !top.all.has(refKey(r))) : [];
+  const kept = top ? { outside: { items: outside.slice(0, BLOCKED_SHOWN), count: outside.length } } : {};
+  return { ...rest, ...kept, folded: rest.folded.map((x) => strip(x, root)).sort((a, b) => b.impact - a.impact || a.key.localeCompare(b.key)) };
 };
 
 /** Each visible repo's train line: the repos with open cars, PRs queued to merge, or a landing or ejection in the last day. */
@@ -206,16 +209,42 @@ function trainLines(m: MonitorFacts, nowMs: number, visible: ReadonlySet<string>
 
 const UNREAD_NAME: Record<MonitorUnread, string> = { records: "stall, rate, question and train records", health: "health checks", "runner-waits": "Task Runner waits" };
 
-/** The report's lines for a person: what could not be read, each finding (folded ones indented) with its impact, age, first and last seen and newest evidence, then the train lines. */
+/** Item references as `repo#n, …`, with how many more there are beyond those listed. */
+const refList = (xs: readonly string[], more: number): string => `${xs.join(", ")}${more > 0 ? `${xs.length ? " and " : ""}${more} more` : ""}`;
+
+/**
+ * The report's lines for an agent, compact: what could not be read; each finding with its key, impact, items blocked, age and how
+ * often it was seen, the items it blocks, and each distinct evidence note once with its count and items; the findings folded under
+ * it one line each with their key and counts and only the items not listed above, no evidence; then the train lines. The rule,
+ * summary, evidence ids, links and times stay in the JSON report.
+ */
 export function monitorLines(r: { findings: MonitorFinding[]; trains: MonitorTrain[]; unread: MonitorUnread[] }, nowMs: number): string[] {
   const ago = (t: string | null): string => (t === null ? "never" : `${dur(nowMs - Date.parse(t))} ago`);
   const lines: string[] = r.unread.length ? [`Not read, so problems may be missing: ${r.unread.map((u) => UNREAD_NAME[u]).join(", ")}.`] : [];
-  const one = (f: MonitorFinding, pad: string): void => {
-    lines.push(`${pad}${f.key}  impact ${f.impact}  ${f.blockedCount} blocked  for ${dur(f.ageMs)}  first seen ${ago(f.firstSeen)}, last ${ago(f.lastSeen)}, ${f.count} seen`);
-    for (const e of f.evidence.slice(0, 3)) lines.push(`${pad}  - ${e.id} ${e.note}${e.link ? `  ${e.link}` : ""}`);
-    for (const x of f.folded) one(x, `${pad}    `);
-  };
-  for (const f of r.findings) one(f, "");
+  const head = (f: MonitorFinding): string => `${f.key}  impact ${f.impact}  ${f.blockedCount} blocked  for ${dur(f.ageMs)}  ${f.count} seen`;
+  const folded = (f: MonitorFinding): MonitorFinding[] => f.folded.flatMap((x) => [x, ...folded(x)]);
+  for (const f of r.findings) {
+    const listed = new Set(f.blocked.map(refKey));
+    lines.push(head(f));
+    if (f.blockedCount) lines.push(`  blocks ${refList([...listed], f.blockedCount - f.blocked.length)}`);
+    if (f.count > f.evidence.length) lines.push(`  notes of the newest ${f.evidence.length} of ${f.count} pieces:`);
+    const notes = new Map<string, { n: number; refs: Set<string> }>();
+    for (const e of f.evidence) {
+      const g = notes.get(e.note) ?? { n: 0, refs: new Set<string>() };
+      g.n++;
+      if (e.ref) g.refs.add(refKey(e.ref));
+      notes.set(e.note, g);
+    }
+    for (const [note, g] of notes) lines.push(`  - ${g.n > 1 ? `${g.n}x ` : ""}${note}${g.refs.size ? `  (${[...g.refs].join(", ")})` : ""}`);
+    for (const x of folded(f)) {
+      // `outside`: the items the finding it is folded under does not block, all of them, not the 50 kept of the parent's.
+      const items = x.outside ?? { items: x.blocked, count: x.blockedCount };
+      const own = items.items.map(refKey).filter((k) => !listed.has(k));
+      for (const k of own) listed.add(k);
+      const more = items.count - items.items.length;
+      lines.push(`  folded: ${head(x)}${own.length || more > 0 ? `  also blocks ${refList(own, more)}` : ""}`);
+    }
+  }
   for (const t of r.trains) lines.push(`train ${t.repo}: last landing ${ago(t.lastLanding)}, ${t.cars} car${t.cars === 1 ? "" : "s"}, oldest red car ${t.oldestRed ? `red for ${dur(nowMs - Date.parse(t.oldestRed))}` : "none"}, ${t.ejections} ejected in 24 h`);
   return lines;
 }

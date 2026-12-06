@@ -1,5 +1,6 @@
 // The monitor: the current problems across the repos the reader sees, ranked by impact, with each repo's train line and, for staff,
-// the capacity line (src/eval/monitor.ts; no model call). GET /api/v2/monitor?repo=&since=; the MCP and CLI `monitor` read the same.
+// the capacity line (src/eval/monitor.ts; no model call). No HTTP route serves it: the MCP `monitor` tool (and through it
+// `autocraft monitor`) calls `get` directly.
 import { loadOverviewFacts } from "../../../data/views/overview.ts";
 import { findProblems } from "../../../eval/monitor.ts";
 import type { Req } from "../../types.ts";
@@ -22,7 +23,10 @@ export function sinceOf(raw: string | null | undefined, nowMs: number): number |
   return t;
 }
 
-/** The monitor for the reader: findings and train lines over the repos they see; the capacity line and findings tied to no repo for staff only. */
+/**
+ * The monitor for the reader, as the MCP `monitor` tool reads it (`repo`, `since` in the query): findings and train lines over the
+ * repos they see; the capacity line and findings tied to no repo for staff only.
+ */
 export async function get(db: Db, req: Req): Promise<MonitorResponse> {
   const [repos, readable, r] = await Promise.all([visibleRepos(db, req), allVisibleRepos(db, req), reader(db, req)]);
   const nowMs = Date.now();
